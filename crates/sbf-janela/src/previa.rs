@@ -19,6 +19,7 @@
 //! montadas em memória a partir do chaveiro aberto; sem regra, mostra "Protegido por senha"
 //! e o atalho Nova regra.
 
+use bancada_casca::Tom;
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -1020,7 +1021,7 @@ impl Previas {
                 });
             });
         if let Some(a) = &self.aviso {
-            componentes::aviso(ui, "error", a, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", a, Tom::Perigo);
         }
         ui.add_space(6.0);
         let largura = if estado.caber {

@@ -127,13 +127,25 @@ impl Banco {
             .expect("rascunho")
     }
 
+    /// A última mensagem avisada: na fila da janela (ainda não despachada) ou já como
+    /// Notificação da casca (Perigo = erro). Devolve `(texto, erro)`.
     fn mensagem(&self) -> Option<(String, bool)> {
+        if let Some(m) = self.casca.app.janela().mensagem.as_ref() {
+            return Some((m.texto.clone(), m.erro));
+        }
         self.casca
-            .app
-            .janela()
-            .mensagem
-            .as_ref()
-            .map(|m| (m.texto.clone(), m.erro))
+            .estado
+            .notificacoes
+            .pilhas()
+            .iter()
+            .flat_map(|p| p.folhas.iter())
+            .max_by_key(|f| f.id)
+            .map(|f| {
+                (
+                    f.notificacao.texto.clone(),
+                    f.notificacao.tom == bancada_casca::Tom::Perigo,
+                )
+            })
     }
 }
 

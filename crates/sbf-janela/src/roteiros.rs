@@ -9,6 +9,7 @@
 //!
 //! Nada aqui mostra senha: as senhas de sites mostram só o rótulo.
 
+use bancada_casca::Tom;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -619,9 +620,9 @@ impl Roteiros {
             ui.add_space(8.0);
             if let Some((t, erro)) = &self.aviso {
                 if *erro {
-                    componentes::aviso(ui, "error", t, p.perigo_sutil, p.borda, p.perigo);
+                    componentes::aviso(ui, "error", t, Tom::Perigo);
                 } else {
-                    componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info);
+                    componentes::aviso(ui, "help", t, Tom::Info);
                 }
                 ui.add_space(6.0);
             }
@@ -791,9 +792,7 @@ impl Roteiros {
                         ui,
                         "route",
                         &format!("A IA propõe: {}. {explicacao}", texto_do_passo(passo)),
-                        p.info_sutil,
-                        p.info_borda,
-                        p.info,
+                        Tom::Info,
                     );
                     if !alvo.is_empty() {
                         ui.label(
@@ -832,9 +831,7 @@ impl Roteiros {
                         ui,
                         "help",
                         &format!("A IA pede a sua vez no navegador: {motivo}"),
-                        p.aviso_sutil,
-                        p.aviso_borda,
-                        p.aviso,
+                        Tom::Aviso,
                     );
                     ui.horizontal(|ui| {
                         if ui.button("Passar a vez ao navegador").clicked() {
@@ -850,12 +847,8 @@ impl Roteiros {
                 }
                 (_, Some(r)) => {
                     match r {
-                        Ok(t) => {
-                            componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info)
-                        }
-                        Err(e) => {
-                            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo)
-                        }
+                        Ok(t) => componentes::aviso(ui, "help", t, Tom::Info),
+                        Err(e) => componentes::aviso(ui, "error", e, Tom::Perigo),
                     }
                     fechar = ui.button("Fechar").clicked();
                 }
@@ -1003,9 +996,7 @@ impl Roteiros {
                 ui,
                 "help",
                 "A IA propôs um conserto para este roteiro.",
-                p.aviso_sutil,
-                p.aviso_borda,
-                p.aviso,
+                Tom::Aviso,
             );
             return;
         };
@@ -1016,9 +1007,7 @@ impl Roteiros {
                 "O site mudou e a IA propôs um conserto (versão {}): {} Ele só vale se você aprovar.",
                 prop.numero, prop.motivo
             ),
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
         for linha in &diff {
             let cor = if linha.starts_with('!') {

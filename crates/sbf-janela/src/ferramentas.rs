@@ -6,6 +6,7 @@
 //! fica "não respondendo". Nenhum segredo passa por log, banco ou tela: a senha-mestra e a
 //! senha da cópia vivem num `Segredo` e o campo de texto é limpo assim que a tarefa começa.
 
+use bancada_casca::Tom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, channel};
@@ -695,7 +696,7 @@ impl Ferramentas {
                         ));
                     }
                     Some(Resultado::SenhaNovaDaCopia(senha)) => {
-                        componentes::aviso(ui, "warning", AVISO_DA_SENHA, p.aviso_sutil, p.aviso_borda, p.aviso);
+                        componentes::aviso(ui, "warning", AVISO_DA_SENHA, Tom::Aviso);
                         ui.label("A senha da cópia de segurança (aparece só agora):");
                         let mut texto = senha.expor().to_owned();
                         ui.add(
@@ -714,7 +715,7 @@ impl Ferramentas {
                         }
                     }
                     Some(Resultado::PedirSenhaDaCopia) => {
-                        componentes::aviso(ui, "warning", AVISO_DA_SENHA, p.aviso_sutil, p.aviso_borda, p.aviso);
+                        componentes::aviso(ui, "warning", AVISO_DA_SENHA, Tom::Aviso);
                         ui.label("Senha da cópia de segurança");
                         ui.add(egui::TextEdit::singleline(&mut self.senha_da_copia).password(true));
                         if ui
@@ -725,7 +726,7 @@ impl Ferramentas {
                         }
                     }
                     Some(Resultado::Erro(e)) => {
-                        componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                        componentes::aviso(ui, "error", e, Tom::Perigo);
                     }
                     None => {}
                 }
@@ -833,9 +834,7 @@ impl Ferramentas {
                     "O chaveiro guarda o mesmo que {}. Apagar o arquivo antigo?",
                     o.caminho().display()
                 ),
-                p.info_sutil,
-                p.info_borda,
-                p.info,
+                Tom::Info,
             );
             ui.horizontal(|ui| {
                 apagar = ui.button("Apagar o cofre.enc antigo").clicked();

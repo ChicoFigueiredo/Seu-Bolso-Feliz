@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use bancada_casca::{
     Aba as AbaCasca, Acao as AcaoCasca, AppCasca, Atalho as AtalhoCasca, ConfigCasca,
     Destino as DestinoPaleta, Elo, FamiliaDeIcones, Grupo, GrupoNavegacao, ItemNavegacao, Local,
-    PainelDock, Preferencias, Rota, SecaoBastidores, SegmentoStatus, Textos, Tom, ids,
+    Notificacao, PainelDock, Preferencias, Resposta, Rota, SecaoBastidores, SegmentoStatus, Textos,
+    TipoResposta, Tom, ids,
 };
 use egui::{RichText, Ui};
 use sbf_inventario::consulta::{Area, Filtro, PedidoDeTabela};
@@ -78,10 +79,6 @@ pub struct AppSbf {
     paineis_visiveis: BTreeMap<String, bool>,
     tema_atual: String,
     textos: Textos,
-    /// O zoom do egui no último quadro (o Ctrl + e o Ctrl − mudam ele sem avisar a casca).
-    zoom_visto: f32,
-    /// Um zoom guardado que a casca ainda não aplicou: enquanto isso, nada é gravado.
-    zoom_restaurando: Option<f32>,
     /// As preferências da casca lidas do arquivo, à espera de o integrador aplicá-las.
     casca_a_aplicar: Option<Preferencias>,
 }
@@ -98,6 +95,9 @@ impl std::fmt::Debug for AppSbf {
 const PREFIXO_FONTE: &str = "inicio.fonte.";
 const PREFIXO_FONTE_TODAS: &str = "inicio.fonte-todas";
 const PREFIXO_TEMA: &str = "exibir.tema.";
+
+/// O Botão da Notificação do Controle que recarrega a grade (linha mudada por fora).
+const BOTAO_RECARREGAR_CONTROLE: &str = "controle.recarregar";
 
 /// O id (egui) do painel lateral que a casca desenha.
 const ID_DA_LATERAL: &str = "casca.dock";
@@ -180,16 +180,13 @@ impl AppSbf {
             paineis_visiveis,
             tema_atual: tema::TEMA_PADRAO.to_owned(),
             textos: Textos::pt_br(),
-            zoom_visto: 1.0,
-            zoom_restaurando: None,
             casca_a_aplicar: None,
         }
     }
 
-    /// Lembra entre aberturas o zoom e o jeito do Controle mensal. Roda a cada quadro do
+    /// Lembra entre aberturas a janela e o jeito do Controle mensal (o zoom é a escala da casca). Roda a cada quadro do
     /// centro; só toca o disco quando algo mudou.
     fn guardar_preferencias(&mut self, ctx: &egui::Context) {
-        let zoom = ctx.zoom_factor();
         let j = self.janela.get_mut();
         if !j.guardador.resolvido() {
             // Sem as Ferramentas (demonstração, capturas) não há pasta de dados: nada a guardar.
@@ -198,7 +195,8 @@ impl AppSbf {
             }
             let arquivo = j.arquivo_das_preferencias();
             let lidas = j.restaurar(arquivo);
-            let guardado = lidas.zoom_valido();
+            // Arquivo antigo: o zoom guardado fora da casca entra na escala (uma vez só).
+            let zoom_antigo = lidas.zoom_a_migrar();
             self.casca_a_aplicar = lidas.casca_para_aplicar();
             if let Some(l) = lidas.largura_valida() {
                 // A casca lê este estado ao desenhar a lateral no próximo quadro.
@@ -214,39 +212,16 @@ impl AppSbf {
                     );
                 });
                 ctx.request_repaint();
-                // Neste quadro o estado ainda pode ser o de fábrica: só lê a partir do próximo.
-                self.zoom_visto = zoom;
-                if let Some(z) = guardado
-                    && (z - zoom).abs() > 1e-3
-                {
-                    self.zoom_restaurando = Some(z);
+                if let Some(z) = zoom_antigo {
                     bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(z));
                 }
                 return;
             }
-            self.zoom_visto = zoom;
-            if let Some(z) = guardado
-                && (z - zoom).abs() > 1e-3
-            {
-                self.zoom_restaurando = Some(z);
+            if let Some(z) = zoom_antigo {
                 bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(z));
                 ctx.request_repaint();
                 return;
             }
-        }
-        if let Some(z) = self.zoom_restaurando {
-            if (zoom - z).abs() > 1e-3 {
-                ctx.request_repaint();
-                return;
-            }
-            self.zoom_restaurando = None;
-            self.zoom_visto = zoom;
-        }
-        if (zoom - self.zoom_visto).abs() > 1e-3 {
-            // O Ctrl + e o Ctrl − mexem no zoom do egui; a casca precisa saber, senão ela o
-            // desfaz na próxima troca de tema.
-            bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(zoom));
-            self.zoom_visto = zoom;
         }
         if let Some(estado) =
             egui::containers::panel::PanelState::load(ctx, egui::Id::new(ID_DA_LATERAL))
@@ -269,7 +244,7 @@ impl AppSbf {
             )
         });
         j.estado_da_janela = j.estado_da_janela.depois_de(&obs);
-        let atual = j.preferencias_atuais(zoom);
+        let atual = j.preferencias_atuais();
         let gravou = j
             .guardador
             .quadro_com_espera(&atual, std::time::Instant::now(), botao);
@@ -282,6 +257,28 @@ impl AppSbf {
                 texto: "Não deu para guardar as preferências da janela.".to_owned(),
                 erro: true,
             });
+        }
+    }
+
+    /// Na casca, as mensagens guardadas (da Janela, do Controle e das Regras) viram
+    /// Notificações, com o Assunto da área. Os pontos que não têm o `ctx` (comandos, integrador,
+    /// `avisar`) só deixam a mensagem nos campos: esta é a fila, despachada no desenho.
+    fn despachar_mensagens(&mut self, ctx: &egui::Context, destino: &Destino) {
+        let j = self.janela.get_mut();
+        let tom = |erro: bool| if erro { Tom::Perigo } else { Tom::Sucesso };
+        if let Some(m) = j.mensagem.take() {
+            let assunto = areas::assunto_do_destino(destino);
+            bancada_casca::notificar(ctx, Notificacao::nova(assunto, tom(m.erro), m.texto));
+        }
+        if let Some((texto, erro)) = j.controle.mensagem.take() {
+            let mut n = Notificacao::nova("Controle", tom(erro), texto.clone());
+            if erro && texto.contains("recarregue") {
+                n = n.botao(BOTAO_RECARREGAR_CONTROLE, "Recarregar");
+            }
+            bancada_casca::notificar(ctx, n);
+        }
+        if let Some((erro, texto)) = j.regras.tomar_mensagem() {
+            bancada_casca::notificar(ctx, Notificacao::nova("Regras", tom(erro), texto));
         }
     }
 
@@ -753,7 +750,9 @@ impl AppCasca for AppSbf {
             })
             .collect();
         let mut grupos = vec![
-            GrupoNavegacao::novo("Dinheiro", dinheiro).selo("fatia 2"),
+            GrupoNavegacao::novo("Dinheiro", dinheiro)
+                .selo("fatia 2")
+                .recolhivel(),
             GrupoNavegacao::novo("Documentos", {
                 // As Regras de reconhecimento (spec 13) já funcionam: sem selo de fatia.
                 // A Caixa de entrada funciona quando está ligada ao reconhecimento: sem
@@ -771,8 +770,11 @@ impl AppCasca for AppSbf {
                     "rule",
                 ));
                 v
-            }),
-            GrupoNavegacao::novo("Inventário", inventario).selo("fatia 1"),
+            })
+            .recolhivel(),
+            GrupoNavegacao::novo("Inventário", inventario)
+                .selo("fatia 1")
+                .recolhivel(),
             GrupoNavegacao::novo("Fontes", {
                 // Conexões (Telegram, Pluggy, pastas) e Roteiros (spec 10, C1) já funcionam: os
                 // itens não levam o selo de fatia.
@@ -780,8 +782,9 @@ impl AppCasca for AppSbf {
                 v.extend(futuras(&["alertas"]));
                 v.push(ItemNavegacao::novo("roteiros", "Roteiros", "route"));
                 v
-            }),
-            GrupoNavegacao::novo("Estação", estacao),
+            })
+            .recolhivel(),
+            GrupoNavegacao::novo("Estação", estacao).recolhivel(),
             GrupoNavegacao::novo("Análise", {
                 // Perguntar e Pontos de atenção funcionam (spec 10); Destinatários chega depois.
                 let mut v: Vec<ItemNavegacao> = ["perguntar", "pontos"]
@@ -791,7 +794,8 @@ impl AppCasca for AppSbf {
                     .collect();
                 v.extend(futuras(&["destinatarios"]));
                 v
-            }),
+            })
+            .recolhivel(),
         ];
         // O Controle mensal é o primeiro grupo quando o planejamento está ligado.
         if self.janela.borrow().planejamento.is_some() {
@@ -807,7 +811,8 @@ impl AppCasca for AppSbf {
                             "account_balance",
                         ),
                     ],
-                ),
+                )
+                .recolhivel(),
             );
         }
         grupos
@@ -891,15 +896,14 @@ impl AppCasca for AppSbf {
                 ui,
                 "help",
                 &format!("Página desconhecida: {rota}"),
-                tema::paleta(&ctx).aviso_sutil,
-                tema::paleta(&ctx).aviso_borda,
-                tema::paleta(&ctx).aviso,
+                Tom::Aviso,
             );
             return;
         };
         if local == Local::Centro {
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
+            self.despachar_mensagens(&ctx, &destino);
         }
         let AppSbf {
             janela,
@@ -910,7 +914,6 @@ impl AppCasca for AppSbf {
         let janela = janela.get_mut();
         match local {
             Local::Centro => {
-                janela.mensagem_ui(ui);
                 janela.desenhar_destino(ui, consulta.as_ref(), &destino, None);
                 janela.dialogos_ui(&ctx, consulta.as_ref());
                 janela.ferramentas_ui(&ctx);
@@ -924,6 +927,7 @@ impl AppCasca for AppSbf {
         }
         if local == Local::Centro {
             self.processar(&ctx);
+            self.despachar_mensagens(&ctx, &destino);
         }
     }
 
@@ -1279,6 +1283,14 @@ impl AppCasca for AppSbf {
         }
     }
 
+    fn ao_responder_notificacao(&mut self, _ctx: &egui::Context, resposta: Resposta) {
+        if let TipoResposta::Botao(id) = resposta.tipo
+            && id == BOTAO_RECARREGAR_CONTROLE
+        {
+            self.janela.get_mut().controle.recarregar();
+        }
+    }
+
     fn ao_mudar_preferencias(&mut self, preferencias: &Preferencias) {
         // Enquanto as lidas esperam para ser aplicadas, o que chega é o de fábrica.
         if self.casca_a_aplicar.is_none() {
@@ -1363,7 +1375,8 @@ pub fn opcoes_da_previa(ui: &mut Ui, previas: &mut crate::previa::Previas) {
     }
 }
 
-/// Mensagem curta no topo da página (para o integrador mostrar um aviso seu).
+/// Mensagem curta para o integrador mostrar um aviso seu: fica na fila da janela e vira
+/// Notificação no próximo desenho (o integrador não tem o `ctx`).
 pub fn avisar(app: &AppSbf, texto: impl Into<String>, erro: bool) {
     app.janela().mensagem = Some(Mensagem {
         texto: texto.into(),

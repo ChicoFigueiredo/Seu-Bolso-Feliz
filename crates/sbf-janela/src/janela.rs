@@ -5,6 +5,7 @@
 //! [`Pedido`]s. As escritas acontecem em [`Janela::processar`], depois do desenho, com
 //! `&mut dyn Comandos`; nenhuma transação atravessa um quadro (spec 06, LICOES.md).
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 
 use egui::{Align, Context, Id, Layout, PointerButton, RichText, Ui};
@@ -361,13 +362,10 @@ impl Janela {
         }
     }
 
-    /// As preferências de agora: o zoom que o egui está usando e o jeito do Controle.
-    pub fn preferencias_atuais(
-        &self,
-        zoom: f32,
-    ) -> crate::preferencias_da_janela::PreferenciasDaJanela {
+    /// As preferências de agora: o jeito do Controle, a casca (com o zoom na escala) etc.
+    pub fn preferencias_atuais(&self) -> crate::preferencias_da_janela::PreferenciasDaJanela {
         crate::preferencias_da_janela::PreferenciasDaJanela {
-            zoom: Some(zoom),
+            zoom_antigo: None,
             controle: self.controle.preferencias(),
             casca: self.casca_guardada.clone(),
             largura_da_lateral: self.largura_da_lateral,
@@ -388,10 +386,10 @@ impl Janela {
             .map(|a| a.with_file_name(crate::preferencias_da_janela::NOME_DO_ARQUIVO))
     }
 
-    /// Lê o que foi guardado, restaura o Controle e devolve o zoom guardado (se valer).
-    /// Chame uma vez, quando o arquivo já puder ser decidido.
+    /// Lê o que foi guardado, restaura o Controle e devolve o zoom legado a migrar (se
+    /// valer). Chame uma vez, quando o arquivo já puder ser decidido.
     pub fn restaurar_preferencias(&mut self, arquivo: Option<std::path::PathBuf>) -> Option<f32> {
-        self.restaurar(arquivo).zoom_valido()
+        self.restaurar(arquivo).zoom_a_migrar()
     }
 
     /// Como `restaurar_preferencias`, mas devolve tudo o que foi lido (a casca e a largura
@@ -876,14 +874,13 @@ impl Janela {
 
     /// A mensagem da última Ação, no topo da página.
     pub fn mensagem_ui(&mut self, ui: &mut Ui) {
-        let p = tema::paleta(ui.ctx());
         if let Some(m) = &self.mensagem {
-            let (fundo, borda, cor, icone) = if m.erro {
-                (p.perigo_sutil, p.borda, p.perigo, "error")
+            let (tom, icone) = if m.erro {
+                (Tom::Perigo, "error")
             } else {
-                (p.sucesso_sutil, p.destaque_borda, p.sucesso, "check_circle")
+                (Tom::Sucesso, "check_circle")
             };
-            componentes::aviso(ui, icone, &m.texto, fundo, borda, cor);
+            componentes::aviso(ui, icone, &m.texto, tom);
         }
         ui.add_space(4.0);
     }
@@ -1150,7 +1147,7 @@ impl Janela {
                         Some(altura),
                         false,
                     ) {
-                        componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo);
+                        componentes::aviso(ui, "error", &e, Tom::Perigo);
                     }
                     ui.add_space(6.0);
                     componentes::rotulo_de_secao(ui, areas::rotulo_da_area(*area));
@@ -1189,12 +1186,10 @@ impl Janela {
                             None,
                             true,
                         ) {
-                            componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo);
+                            componentes::aviso(ui, "error", &e, Tom::Perigo);
                         }
                     }
-                    Err(e) => {
-                        componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo)
-                    }
+                    Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
                 }
             }
             // A Caixa de entrada do reconhecimento local; os rascunhos do servidor (spec 08)
