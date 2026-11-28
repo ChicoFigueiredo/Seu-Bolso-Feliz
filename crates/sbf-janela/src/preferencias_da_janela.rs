@@ -403,6 +403,7 @@ mod testes {
                 tela_cheia: false,
                 modo_foco: true,
                 dock: None,
+                ..Default::default()
             }),
             largura_da_lateral: Some(410.0),
             janela: EstadoDaJanela {

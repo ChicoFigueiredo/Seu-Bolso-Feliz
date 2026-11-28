@@ -16,10 +16,10 @@ sha2 = "0.11"
 # Chamar o `claude` sob a regra única de processo externo (ADR-012).
 sbf-processo = { path = "../sbf-processo" }
 # Portão de rede da bancada (HTTPS só para o catálogo, chave vinda de um Segredo).
-bancada-rede = { path = "../../../bancada/crates/bancada-rede" }
+bancada-rede = { workspace = true }
 
 [dev-dependencies]
-bancada-rede = { path = "../../../bancada/crates/bancada-rede", features = ["testes"] }
+bancada-rede = { workspace = true, features = ["testes"] }
 tempfile = { workspace = true }
 
 [lints]

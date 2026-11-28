@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Verificação de ponta a ponta: fmt, clippy, testes Rust, testes Bun do worker e build release.
 # Roda tudo, não para na primeira falha, e imprime um resumo. Saída 0 só se tudo passou.
+# A bancada vem por git com rev fixo (Cargo.toml); não precisa de checkout irmão.
+# Para testar mudança local dela, use [patch."https://github.com/ChicoFigueiredo/bancada"] (ver CLAUDE.md), sem commitar.
 # Uso: scripts/desktop/conferir.sh
 set -o pipefail
 cd "$(dirname "$0")/../.."
