@@ -443,14 +443,14 @@ fn intervalo_conexao_tema_previa_e_nova_regra() {
         })
         .expect("tabela");
     assert!(!t.linhas.is_empty());
-    // Tema por menu: os 7.
+    // Tema por menu: os 20.
     let acoes = b.casca.app.acoes();
     assert_eq!(
         acoes
             .iter()
             .filter(|a| a.id.starts_with("exibir.tema."))
             .count(),
-        7
+        20
     );
     // Prévia: um painel a mais no dock.
     assert!(b.casca.app.paineis().iter().any(|p| p.id == "previa"));

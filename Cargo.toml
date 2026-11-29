@@ -13,11 +13,11 @@ publish = false
 [workspace.dependencies]
 # A bancada vem por git com rev fixo, o mesmo commit do DAG e do Piano Tutor.
 # Para trocar o rev, mude as cinco linhas juntas.
-bancada-casca = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6" }
-bancada-armazem = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6" }
-bancada-segredos = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6" }
-bancada-navegador = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6" }
-bancada-rede = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6" }
+bancada-casca = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-armazem = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-segredos = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-navegador = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-rede = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
 sbf-inventario = { path = "crates/sbf-inventario" }
 sbf-regras = { path = "crates/sbf-regras" }
 sbf-script = { path = "crates/sbf-script" }
