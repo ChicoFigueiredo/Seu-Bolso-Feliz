@@ -432,6 +432,49 @@ pub fn keytips_das_acoes() -> HashMap<IdAcao, String> {
     v
 }
 
+/// O ícone do botão em que um grupo do Ribbon se recolhe (nomes do conjunto Material Symbols
+/// embutido). Grupo novo sem entrada aqui cai em "tune", nunca no círculo neutro.
+pub fn icone_do_grupo(grupo: &str) -> &'static str {
+    match grupo {
+        "Navegar" => "arrow_back",
+        "Histórico" => "history",
+        "Dados" => "refresh",
+        "Pesquisa" => "search",
+        "Período" => "date_range",
+        "Filtros" => "filter_alt",
+        "Triagem" => "fact_check",
+        "Corrigir" => "edit",
+        "Relacionar" => "link",
+        "Interpretação" => "lightbulb",
+        "Pendência" => "flag",
+        "Lote" => "inventory_2",
+        "Aprovação" => "verified",
+        "Promoção" => "upload_file",
+        "PDF protegido" => "lock",
+        "Estante e cópia" => "backup",
+        "Painéis" => "view_agenda",
+        "Layout de tela" => "dashboard",
+        "Aparência" => "palette",
+        "Original" => "description",
+        "Identidade" => "fingerprint",
+        "Janela" => "computer",
+        "Rastro" => "account_tree",
+        "Sincronização" => "sync",
+        "Movimentação" => "receipt_long",
+        "Alterações" => "edit_note",
+        "Estações" => "computer",
+        "Novo" => "add_circle",
+        "Compromisso" => "event",
+        "Prioridade" => "flag",
+        "Linha" => "table_rows",
+        "Esta ocorrência" => "schedule",
+        "Extrato" => "receipt_long",
+        "Documentos" => "description",
+        "Propostas" => "request_quote",
+        _ => "tune",
+    }
+}
+
 const ABAS: [(Aba, &str, &str, &str); 8] = [
     (Aba::Inicio, "inicio", "Início", "I"),
     (Aba::LivroCaixa, "livro", "Livro-caixa", "K"),
@@ -635,12 +678,18 @@ impl AppCasca for AppSbf {
             }
             if !painel_ids.is_empty() {
                 let refs: Vec<&str> = painel_ids.iter().map(String::as_str).collect();
-                a = a.grupo(Grupo::novo("exibir.paineis", "Painéis", &refs));
-                a = a.grupo(Grupo::novo("exibir.layout", "Layout de tela", &ribbon_ids));
+                a = a.grupo(
+                    Grupo::novo("exibir.paineis", "Painéis", &refs)
+                        .icone(icone_do_grupo("Painéis")),
+                );
+                a = a.grupo(
+                    Grupo::novo("exibir.layout", "Layout de tela", &ribbon_ids)
+                        .icone(icone_do_grupo("Layout de tela")),
+                );
             }
             for (g, ids_do_grupo) in &grupos {
                 let id_grupo = format!("{id}.{}", g.to_lowercase().replace(' ', "-"));
-                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo));
+                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo).icone(icone_do_grupo(g)));
             }
             abas.push(a);
         }
@@ -655,7 +704,7 @@ impl AppCasca for AppSbf {
             }
             for (g, ids_do_grupo) in &grupos {
                 let id_grupo = format!("controle.{}", g.to_lowercase().replace(' ', "-"));
-                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo));
+                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo).icone(icone_do_grupo(g)));
             }
             // A aba do Controle vai primeiro: é a primeira tela.
             abas.insert(0, a);
@@ -1382,4 +1431,24 @@ pub fn avisar(app: &AppSbf, texto: impl Into<String>, erro: bool) {
         texto: texto.into(),
         erro,
     });
+}
+
+#[cfg(test)]
+mod testes_icone_do_grupo {
+    use super::*;
+
+    #[test]
+    fn todo_grupo_do_ribbon_tem_icone_proprio_no_conjunto() {
+        let mut grupos: Vec<&str> = ACOES.iter().map(|d| d.grupo).collect();
+        grupos.extend(["Dados", "Painéis", "Layout de tela"]);
+        grupos.extend(crate::controle::ACOES_DO_CONTROLE.iter().map(|d| d.grupo));
+        for g in grupos {
+            let nome = icone_do_grupo(g);
+            assert_ne!(nome, "tune", "o grupo {g} ficou sem ícone próprio");
+            assert!(
+                crate::icones::caractere(nome).is_some(),
+                "falta {nome} ({g})"
+            );
+        }
+    }
 }

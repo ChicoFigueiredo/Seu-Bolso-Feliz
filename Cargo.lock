@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "bancada-armazem"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177#dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
 dependencies = [
  "rusqlite",
  "serde",
@@ -557,7 +557,7 @@ dependencies = [
 [[package]]
 name = "bancada-casca"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177#dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
 dependencies = [
  "eframe",
  "egui",
@@ -571,7 +571,7 @@ dependencies = [
 [[package]]
 name = "bancada-navegador"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177#dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
 dependencies = [
  "bancada-segredos",
  "base64 0.22.1",
@@ -588,7 +588,7 @@ dependencies = [
 [[package]]
 name = "bancada-rede"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177#dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
 dependencies = [
  "bancada-armazem",
  "bancada-segredos",
@@ -606,7 +606,7 @@ dependencies = [
 [[package]]
 name = "bancada-segredos"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177#dc5e4aa5b5d3e732ba447355036fb0b9ccfe8177"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
 dependencies = [
  "argon2",
  "chacha20poly1305",
