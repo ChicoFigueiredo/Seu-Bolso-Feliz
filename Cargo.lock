@@ -547,7 +547,7 @@ dependencies = [
 [[package]]
 name = "bancada-armazem"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6#6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6"
 dependencies = [
  "rusqlite",
  "serde",
@@ -557,12 +557,13 @@ dependencies = [
 [[package]]
 name = "bancada-casca"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6#6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6"
 dependencies = [
  "eframe",
  "egui",
  "egui_tiles",
  "fluent-bundle",
+ "png",
  "serde",
  "serde_json",
  "unic-langid",
@@ -571,7 +572,7 @@ dependencies = [
 [[package]]
 name = "bancada-navegador"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6#6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6"
 dependencies = [
  "bancada-segredos",
  "base64 0.22.1",
@@ -588,7 +589,7 @@ dependencies = [
 [[package]]
 name = "bancada-rede"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6#6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6"
 dependencies = [
  "bancada-armazem",
  "bancada-segredos",
@@ -606,7 +607,7 @@ dependencies = [
 [[package]]
 name = "bancada-segredos"
 version = "0.1.0"
-source = "git+https://github.com/ChicoFigueiredo/bancada?rev=741d05462933542d5edbb24689d16ba2dbfac443#741d05462933542d5edbb24689d16ba2dbfac443"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6#6fe53e25ad24cdd2ddbe2f5dec7d7d7c4bee57d6"
 dependencies = [
  "argon2",
  "chacha20poly1305",

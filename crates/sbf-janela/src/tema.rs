@@ -471,6 +471,25 @@ mod testes {
     }
 
     #[test]
+    fn todos_os_temas_passam_no_contraste() {
+        use bancada_casca::tema::{CatalogoDeTemas, Paleta as PaletaCasca, verificar_contraste};
+        let catalogo = CatalogoDeTemas::ler(TOKENS, TEMAS).expect("tokens e temas");
+        assert!(!catalogo.temas().is_empty());
+        let mut todas = Vec::new();
+        for tema in catalogo.temas() {
+            let paleta = PaletaCasca::de(tema).expect("paleta");
+            for f in verificar_contraste(&paleta) {
+                todas.push(format!("{}: {f:?}", tema.id));
+            }
+        }
+        assert!(
+            todas.is_empty(),
+            "contraste insuficiente:\n{}",
+            todas.join("\n")
+        );
+    }
+
+    #[test]
     fn tema_herda_da_base_e_troca_so_o_que_difere() {
         let salvia = paleta_do_tema("salvia");
         let ocre = paleta_do_tema("ocre");
