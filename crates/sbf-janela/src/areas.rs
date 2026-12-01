@@ -358,6 +358,30 @@ fn grupo_do_destino(destino: &Destino) -> &'static str {
     }
 }
 
+/// O Assunto (curto) das Notificações sobre o que acontece num destino: a área em que a
+/// pessoa está. Uma Pilha por área na casca.
+pub fn assunto_do_destino(destino: &Destino) -> &'static str {
+    match destino {
+        Destino::Area(Area::Relatorios) => "Relatórios",
+        Destino::Area(Area::Sincronizacao) => "Sincronização",
+        Destino::Area(a) if a.e_do_livro_caixa() => "Dinheiro",
+        Destino::Area(_) | Destino::Item(_) | Destino::Total { .. } => "Inventário",
+        Destino::AreaFutura(id) => match *id {
+            "caixa" => "Caixa",
+            "controle" | crate::contas_ui::ROTA => "Controle",
+            crate::regras_ui::ROTA => "Regras",
+            "conexoes" => "Conexões",
+            "alertas" => "Alertas",
+            "roteiros" => "Roteiros",
+            "sincronizacao" => "Sincronização",
+            "perguntar" => "Perguntar",
+            "pontos" => "Pontos",
+            "destinatarios" => "Destinatários",
+            _ => "Dinheiro",
+        },
+    }
+}
+
 /// O grupo do painel de um destino de área ("Inventário", "Dinheiro"…).
 pub fn grupo_de(destino: &Destino) -> &'static str {
     grupo_do_destino(destino)

@@ -10,6 +10,7 @@
 //! A janela fala com um [`ServicoDeTriagem`]: a fictícia (demonstração) ou a do inventário.
 //! A tela só emite [`Pedido::Triagem`]; quem aplica é `Janela::processar`, fora do quadro.
 
+use bancada_casca::Tom;
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
@@ -451,9 +452,7 @@ pub fn area(ui: &mut Ui, estado: &mut EstadoDaTriagem, pedidos: &mut Vec<Pedido>
             ui,
             "smart_toy",
             "A triagem por IA não está ligada nesta máquina. Configure o provedor em Opções → IA.",
-            cores.info_sutil,
-            cores.info_borda,
-            cores.info,
+            Tom::Info,
         );
         return;
     };

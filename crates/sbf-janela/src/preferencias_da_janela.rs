@@ -1,5 +1,5 @@
-//! O que a janela lembra entre aberturas, fora do que a casca já guarda: o zoom (Ctrl + e
-//! Ctrl −) e o jeito que o Controle mensal foi deixado (cartões, faixa de atrasadas, modo do
+//! O que a janela lembra entre aberturas, fora do que a casca já guarda (o zoom é a `escala`
+//! da casca): o jeito que o Controle mensal foi deixado (cartões, faixa de atrasadas, modo do
 //! período, filtro e grupos recolhidos).
 //!
 //! Vai para um JSON na pasta de dados do app (nunca no cofre), ao lado das preferências das
@@ -174,9 +174,10 @@ impl EstadoDaJanela {
 
 #[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
 pub struct PreferenciasDaJanela {
-    /// O `zoom_factor` do egui; `None` enquanto nada foi guardado.
-    #[serde(default)]
-    pub zoom: Option<f32>,
+    /// Legado: o zoom que versões antigas guardavam aqui. Agora o zoom é a `escala` da casca,
+    /// então o campo só é lido (para migrar) e nunca mais gravado.
+    #[serde(default, rename = "zoom", skip_serializing)]
+    pub zoom_antigo: Option<f32>,
     #[serde(default)]
     pub controle: PreferenciasDoControle,
     /// As preferências da casca (tema, densidade, modo da faixa, painéis visíveis...).
@@ -221,9 +222,9 @@ pub fn limitar_largura(l: f32) -> Option<f32> {
 }
 
 impl PreferenciasDaJanela {
-    /// O zoom guardado, se for um número que a casca aceita.
+    /// O zoom legado, se for um número que a casca aceita.
     pub fn zoom_valido(&self) -> Option<f32> {
-        self.zoom
+        self.zoom_antigo
             .filter(|z| z.is_finite() && (ZOOM_MINIMO..=ZOOM_MAXIMO).contains(z))
     }
 
@@ -232,8 +233,14 @@ impl PreferenciasDaJanela {
         self.largura_da_lateral.and_then(limitar_largura)
     }
 
-    /// As preferências da casca a reaplicar na abertura. O zoom guardado manda na escala
-    /// (ele tem caminho próprio), para os dois não brigarem.
+    /// O zoom legado a pedir à casca quando não há preferências dela para migrá-lo (com
+    /// preferências, ele entra na `escala` em `casca_para_aplicar`).
+    pub fn zoom_a_migrar(&self) -> Option<f32> {
+        self.casca.is_none().then(|| self.zoom_valido()).flatten()
+    }
+
+    /// As preferências da casca a reaplicar na abertura. O zoom legado, se houver, vira a
+    /// `escala` (a partir daí a casca o acompanha e o arquivo deixa de ter o campo).
     pub fn casca_para_aplicar(&self) -> Option<bancada_casca::Preferencias> {
         let mut p = self.casca.clone()?;
         if let Some(z) = self.zoom_valido() {
@@ -365,7 +372,7 @@ mod testes {
         let mut g = Guardador::default();
         g.ligar(Some(arquivo.clone()));
         let p = PreferenciasDaJanela {
-            zoom: Some(1.25),
+            largura_da_lateral: Some(333.0),
             ..Default::default()
         };
         let agora = Instant::now();
@@ -373,7 +380,10 @@ mod testes {
         assert!(g.tem_pendente());
         assert_eq!(g.descarregar(), Ok(true));
         assert!(!g.tem_pendente());
-        assert_eq!(PreferenciasDaJanela::carregar(&arquivo).zoom, Some(1.25));
+        assert_eq!(
+            PreferenciasDaJanela::carregar(&arquivo).largura_da_lateral,
+            Some(333.0)
+        );
         assert_eq!(g.descarregar(), Ok(false));
     }
 
@@ -385,7 +395,7 @@ mod testes {
 
     fn alteradas() -> PreferenciasDaJanela {
         PreferenciasDaJanela {
-            zoom: Some(1.25),
+            zoom_antigo: None,
             controle: PreferenciasDoControle {
                 resumo_aberto: false,
                 atrasadas_abertas: false,
@@ -403,6 +413,7 @@ mod testes {
                 tela_cheia: false,
                 modo_foco: true,
                 dock: None,
+                ..Default::default()
             }),
             largura_da_lateral: Some(410.0),
             janela: EstadoDaJanela {
@@ -432,7 +443,7 @@ mod testes {
         std::fs::create_dir_all(a.parent().expect("pasta")).expect("pasta");
         std::fs::write(&a, r#"{"zoom": 1.5, "conexoes": {"aba": "email"}}"#).expect("escreve");
         let p = PreferenciasDaJanela::carregar(&a);
-        assert_eq!(p.zoom, Some(1.5));
+        assert_eq!(p.zoom_antigo, Some(1.5));
         assert_eq!(p.padroes, PreferenciasDosPadroes::default());
     }
 
@@ -470,7 +481,7 @@ mod testes {
         std::fs::create_dir_all(a.parent().unwrap()).unwrap();
         std::fs::write(&a, r#"{"zoom": 1.5}"#).unwrap();
         let p = PreferenciasDaJanela::carregar(&a);
-        assert_eq!(p.zoom, Some(1.5));
+        assert_eq!(p.zoom_antigo, Some(1.5));
         assert!(p.controle.resumo_aberto);
     }
 
@@ -478,13 +489,13 @@ mod testes {
     fn zoom_fora_da_faixa_nao_vale() {
         for z in [0.1, 9.0, f32::NAN] {
             let p = PreferenciasDaJanela {
-                zoom: Some(z),
+                zoom_antigo: Some(z),
                 ..Default::default()
             };
             assert_eq!(p.zoom_valido(), None);
         }
         let p = PreferenciasDaJanela {
-            zoom: Some(1.1),
+            zoom_antigo: Some(1.1),
             ..Default::default()
         };
         assert_eq!(p.zoom_valido(), Some(1.1));
@@ -526,7 +537,7 @@ mod testes {
         assert_eq!(lidas.controle.aba_do_detalhe, AbaDoDetalhe::Vigencia);
         std::fs::write(&a, r#"{"zoom": 1.5, "controle": {"resumo_aberto": false}}"#).unwrap();
         let antigo = PreferenciasDaJanela::carregar(&a);
-        assert_eq!(antigo.zoom, Some(1.5));
+        assert_eq!(antigo.zoom_antigo, Some(1.5));
         assert!(antigo.casca.is_none() && antigo.largura_da_lateral.is_none());
         assert_eq!(antigo.controle.aba_do_detalhe, AbaDoDetalhe::Resumo);
     }
@@ -534,14 +545,39 @@ mod testes {
     #[test]
     fn restauracao_entrega_a_casca_com_o_zoom_guardado_na_escala() {
         let mut p = alteradas();
-        p.zoom = Some(1.5);
+        p.zoom_antigo = Some(1.5);
         let c = p.casca_para_aplicar().expect("casca");
         assert_eq!(c.escala, 1.5);
         assert!(c.modo_foco);
-        p.zoom = None;
+        p.zoom_antigo = None;
         assert_eq!(p.casca_para_aplicar().unwrap().escala, 1.25);
         p.casca = None;
         assert!(p.casca_para_aplicar().is_none());
+    }
+
+    #[test]
+    fn zoom_legado_so_e_pedido_a_parte_sem_preferencias_da_casca() {
+        let mut p = alteradas();
+        p.zoom_antigo = Some(1.5);
+        // Com preferências da casca, o zoom entra na escala e não há pedido à parte.
+        assert_eq!(p.zoom_a_migrar(), None);
+        p.casca = None;
+        assert_eq!(p.zoom_a_migrar(), Some(1.5));
+        p.zoom_antigo = Some(9.0);
+        assert_eq!(p.zoom_a_migrar(), None);
+    }
+
+    #[test]
+    fn o_zoom_legado_e_lido_mas_nunca_mais_gravado() {
+        let (_t, a) = caminho();
+        std::fs::create_dir_all(a.parent().unwrap()).unwrap();
+        std::fs::write(&a, r#"{"zoom": 1.5}"#).unwrap();
+        let p = PreferenciasDaJanela::carregar(&a);
+        assert_eq!(p.zoom_antigo, Some(1.5));
+        p.salvar(&a).unwrap();
+        let texto = std::fs::read_to_string(&a).unwrap();
+        assert!(!texto.contains("\"zoom\""), "{texto}");
+        assert_eq!(PreferenciasDaJanela::carregar(&a).zoom_antigo, None);
     }
 
     #[test]

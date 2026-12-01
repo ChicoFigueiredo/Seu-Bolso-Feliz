@@ -5,6 +5,7 @@
 //! Ativar, consolidar, reverter e desativar são do usuário: cada um confirma antes (D14).
 //! Um exemplo que falha bloqueia a ativação com a lista do que falhou (D12).
 
+use bancada_casca::Tom;
 use egui::{Align, Layout, RichText, ScrollArea, TextEdit, Ui};
 use sbf_regras::catalogo::{
     Esperado, ExemploDeRegra, RelatorioDosExemplos, ResumoDaRegra, VersaoDeRegra,
@@ -279,6 +280,11 @@ impl Regras {
         });
     }
 
+    /// Tira a mensagem do alto da área (a casca a mostra como Notificação): `(erro, texto)`.
+    pub(crate) fn tomar_mensagem(&mut self) -> Option<(bool, String)> {
+        self.mensagem.take().map(|m| (m.erro, m.texto))
+    }
+
     /// O catálogo está ligado?
     pub fn ligada(&self) -> bool {
         self.fonte.is_some()
@@ -447,7 +453,6 @@ impl Regras {
         let (Some(fonte), Some(n)) = (self.fonte.clone(), self.nova.as_mut()) else {
             return;
         };
-        let p = tema::paleta(ctx);
         let mut criar = false;
         let mut fechar = false;
         let resposta = egui::Modal::new(egui::Id::new("regras-nova")).show(ctx, |ui| {
@@ -486,7 +491,7 @@ impl Regras {
                 });
             if let Some(e) = &n.erro {
                 ui.add_space(4.0);
-                componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", e, Tom::Perigo);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {
@@ -521,20 +526,12 @@ impl Regras {
     }
 
     fn mostrar_mensagem(&self, ui: &mut Ui) {
-        let p = tema::paleta(ui.ctx());
         if let Some(m) = &self.mensagem {
             ui.add_space(6.0);
             if m.erro {
-                componentes::aviso(ui, "error", &m.texto, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", &m.texto, Tom::Perigo);
             } else {
-                componentes::aviso(
-                    ui,
-                    "check_circle",
-                    &m.texto,
-                    p.sucesso_sutil,
-                    p.borda,
-                    p.sucesso,
-                );
+                componentes::aviso(ui, "check_circle", &m.texto, Tom::Sucesso);
             }
         }
     }
@@ -542,7 +539,6 @@ impl Regras {
     // ---- lista ----
 
     fn desenhar_lista(&mut self, ui: &mut Ui) {
-        let p = tema::paleta(ui.ctx());
         ui.horizontal(|ui| {
             componentes::titulo(ui, TITULO, 20.0);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -566,7 +562,7 @@ impl Regras {
         let lista = match &self.lista {
             Some(Ok(l)) => l.clone(),
             Some(Err(e)) => {
-                componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", e, Tom::Perigo);
                 return;
             }
             None => return,
@@ -769,7 +765,6 @@ impl Regras {
         };
         let mut acao: Option<Acao> = None;
         let mut voltar = false;
-        let p = tema::paleta(ui.ctx());
 
         if ui
             .button(format!("{}  Padrões", icones::texto("arrow_back")))
@@ -804,14 +799,7 @@ impl Regras {
                 "O padrão {} acertou {LIMIAR_DE_CONSOLIDACAO} seguidas. Consolidar?",
                 pagina.resumo.nome
             );
-            componentes::aviso(
-                ui,
-                "verified",
-                &texto,
-                p.destaque_sutil,
-                p.destaque_borda,
-                p.destaque_tinta,
-            );
+            componentes::aviso(ui, "verified", &texto, Tom::Sucesso);
             let _ = v;
         }
 

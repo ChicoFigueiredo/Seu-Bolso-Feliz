@@ -2,6 +2,7 @@
 //!
 //! Toda cor vem da [`Paleta`](crate::tema::Paleta) do tema em uso; nada de hex aqui.
 
+use bancada_casca::Tom;
 use egui::{
     Color32, CornerRadius, CursorIcon, FontId, Frame, Margin, Response, RichText, Sense, Stroke, Ui,
 };
@@ -417,16 +418,18 @@ pub fn cartao(ui: &mut Ui, conteudo: impl FnOnce(&mut Ui)) -> Response {
 }
 
 /// Um aviso com ícone (cor nunca é o único sinal).
-pub fn aviso(ui: &mut Ui, icone: &str, texto: &str, fundo: Color32, borda: Color32, cor: Color32) {
+pub fn aviso(ui: &mut Ui, icone: &str, texto: &str, tom: Tom) {
+    // A cor vem do Tema da casca por Tom (um lugar só); sem Tema, dos `Visuals`.
+    let c = bancada_casca::TemaAtivo::cor_do_tom(ui.ctx(), tom);
     Frame::new()
-        .fill(fundo)
-        .stroke(Stroke::new(1.0, borda))
+        .fill(c.fundo)
+        .stroke(Stroke::new(1.0, c.borda))
         .corner_radius(CornerRadius::same(4))
         .inner_margin(Margin::symmetric(10, 6))
         .show(ui, |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(icones::icone_cor(icone, 16.0, cor));
-                ui.label(RichText::new(texto).color(cor));
+                ui.label(icones::icone_cor(icone, 16.0, c.texto));
+                ui.label(RichText::new(texto).color(c.texto));
             });
         });
 }

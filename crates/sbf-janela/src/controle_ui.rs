@@ -6,6 +6,7 @@
 //! [`crate::Janela::processar`] aplica fora do desenho, com `Autor::Usuario`. A decisão do que
 //! mostrar mora em [`crate::controle`], testada sem egui.
 
+use bancada_casca::Tom as TomCasca;
 use std::collections::{HashMap, HashSet};
 
 use egui::{
@@ -1078,7 +1079,7 @@ pub fn area(
             if let Some(c) = &cache {
                 match &c.controle {
                     Err(e) => {
-                        componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                        componentes::aviso(ui, "error", e, TomCasca::Perigo);
                     }
                     Ok(controle) => {
                         if estado.resumo_aberto {
@@ -1284,20 +1285,12 @@ pub(crate) fn mensagem(ui: &mut Ui, estado: &mut EstadoDoControle) {
     let Some((texto, erro)) = estado.mensagem.clone() else {
         return;
     };
-    let p = tema::paleta(ui.ctx());
     ui.add_space(4.0);
     ui.horizontal(|ui| {
         if erro {
-            componentes::aviso(ui, "error", &texto, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", &texto, TomCasca::Perigo);
         } else {
-            componentes::aviso(
-                ui,
-                "check_circle",
-                &texto,
-                p.sucesso_sutil,
-                p.borda,
-                p.sucesso,
-            );
+            componentes::aviso(ui, "check_circle", &texto, TomCasca::Sucesso);
         }
         if erro && texto.contains("recarregue") && ui.button("Recarregar").clicked() {
             estado.recarregar();
@@ -1978,14 +1971,7 @@ fn propostas_ui(ui: &mut Ui, estado: &mut EstadoDoControle, pedidos: &mut Vec<Pe
                         match &v.simulacao {
                             Ok(s) => resumo_da_simulacao(ui, s),
                             Err(e) => {
-                                componentes::aviso(
-                                    ui,
-                                    "warning",
-                                    e,
-                                    p.aviso_sutil,
-                                    p.aviso_borda,
-                                    p.aviso,
-                                );
+                                componentes::aviso(ui, "warning", e, TomCasca::Aviso);
                             }
                         }
                         texto_pequeno(
@@ -2245,7 +2231,7 @@ fn detalhe_ui(ui: &mut Ui, estado: &mut EstadoDoControle, hoje: Data, pedidos: &
     let dados = match &d.dados {
         Ok(v) => v,
         Err(e) => {
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, TomCasca::Perigo);
             return;
         }
     };
@@ -2628,14 +2614,7 @@ fn aba_rubricas(ui: &mut Ui, t: &TabelaDeRubricas, efeitos: &mut Vec<EfeitoDoDet
     ui.add_space(4.0);
     match &t.aviso {
         Some(a) => {
-            componentes::aviso(
-                ui,
-                "warning",
-                &format!("Atenção: {a}."),
-                p.aviso_sutil,
-                p.borda,
-                p.aviso,
-            );
+            componentes::aviso(ui, "warning", &format!("Atenção: {a}."), TomCasca::Aviso);
         }
         None => {
             if t.digitado.is_some() {
@@ -3004,9 +2983,8 @@ pub fn desenhar_dialogo(
         ui.separator();
         previa_ui(ui, &d);
         if let Some(e) = &d.erro {
-            let p = tema::paleta(ui.ctx());
             ui.add_space(4.0);
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, TomCasca::Perigo);
         }
         ui.add_space(10.0);
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3273,7 +3251,7 @@ fn previa_do_novo(ui: &mut Ui, d: &NovoDialogo) {
                 ui.label(RichText::new("Calculando…").color(p.tinta_suave));
             }
             Some(Err(e)) => {
-                componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", e, TomCasca::Perigo);
             }
             Some(Ok(s)) => resumo_da_simulacao(ui, s),
         },
@@ -3338,8 +3316,7 @@ fn desenhar_anexar(
         });
         ui.add_space(4.0);
         if let Some(e) = &s.erro {
-            let p = tema::paleta(ui.ctx());
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, TomCasca::Perigo);
         }
         let visiveis = s.visiveis();
         texto_pequeno(
@@ -3662,7 +3639,7 @@ fn previa_ui(ui: &mut Ui, d: &DialogoDoControle) {
                 ui.label(RichText::new("Calculando…").color(p.tinta_suave));
             }
             Some(Err(e)) => {
-                componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", e, TomCasca::Perigo);
             }
             Some(Ok(s)) => resumo_da_simulacao(ui, s),
         },
@@ -4128,14 +4105,12 @@ mod testes {
         let pasta = tempfile::tempdir().unwrap();
         let arquivo = pasta.path().join("p.json");
         crate::preferencias_da_janela::PreferenciasDaJanela {
-            zoom: Some(1.2),
             controle: p.clone(),
             ..Default::default()
         }
         .salvar(&arquivo)
         .unwrap();
         let lidas = crate::preferencias_da_janela::PreferenciasDaJanela::carregar(&arquivo);
-        assert_eq!(lidas.zoom_valido(), Some(1.2));
         let mut novo = EstadoDoControle::novo(hoje());
         assert!(novo.resumo_aberto && novo.atrasadas_abertas);
         novo.aplicar_preferencias(&lidas.controle);
@@ -4156,17 +4131,19 @@ mod testes {
         j.hoje = HOJE_DA_DEMONSTRACAO.to_owned();
         j.ligar_planejamento(Box::new(PlanejamentoFicticio::novo(hoje())));
         assert_eq!(j.restaurar_preferencias(Some(arquivo.clone())), None);
-        assert_eq!(j.guardador.quadro(&j.preferencias_atuais(1.0)), Ok(true));
+        assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
         // Sem mudar nada, não grava de novo.
-        assert_eq!(j.guardador.quadro(&j.preferencias_atuais(1.0)), Ok(false));
+        assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(false));
         j.controle.resumo_aberto = false;
-        assert_eq!(j.guardador.quadro(&j.preferencias_atuais(1.0)), Ok(true));
-        assert_eq!(j.guardador.quadro(&j.preferencias_atuais(1.3)), Ok(true));
+        assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
+        j.largura_da_lateral = Some(350.0);
+        assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
         // Janela nova, mesmo arquivo.
         let mut k = Janela::nova();
         k.hoje = HOJE_DA_DEMONSTRACAO.to_owned();
         k.ligar_planejamento(Box::new(PlanejamentoFicticio::novo(hoje())));
-        assert_eq!(k.restaurar_preferencias(Some(arquivo)), Some(1.3));
+        assert_eq!(k.restaurar_preferencias(Some(arquivo)), None);
+        assert_eq!(k.largura_da_lateral, Some(350.0));
         assert!(!k.controle.resumo_aberto);
     }
 

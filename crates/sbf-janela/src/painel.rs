@@ -3,6 +3,7 @@
 //! "Livro-caixa" (fatia 2, habilitado com a estação ligada): o mesmo código das
 //! perguntas, só muda a fonte. Os números do livro-caixa não levam "a conferir".
 
+use bancada_casca::Tom;
 use egui::{RichText, Ui};
 use sbf_inventario::consulta::{Filtro, Fonte, Painel, Pergunta};
 
@@ -63,7 +64,7 @@ pub fn desenhar_painel(
 ) {
     let p = tema::paleta(ui.ctx());
     for a in &painel.avisos {
-        componentes::aviso(ui, "warning", a, p.aviso_sutil, p.aviso_borda, p.aviso);
+        componentes::aviso(ui, "warning", a, Tom::Aviso);
         ui.add_space(4.0);
     }
     for (i, s) in painel.secoes.iter().enumerate() {
@@ -102,7 +103,6 @@ pub fn visao_geral(
     vista: &mut Vista,
     pedidos: &mut Vec<Pedido>,
 ) {
-    let p = tema::paleta(ui.ctx());
     match leitor.visao_geral() {
         Ok(painel) => {
             egui::ScrollArea::vertical()
@@ -112,7 +112,7 @@ pub fn visao_geral(
                     desenhar_painel(ui, "visao-geral", &painel, vista, pedidos)
                 });
         }
-        Err(e) => componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo),
+        Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
     }
 }
 
@@ -211,6 +211,6 @@ pub fn relatorios(
                     desenhar_painel(ui, &chave, &painel, vista, pedidos)
                 });
         }
-        Err(e) => componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo),
+        Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
     }
 }

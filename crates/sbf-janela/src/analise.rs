@@ -13,6 +13,7 @@
 //! `sbf`, o fictício na demonstração. Chamadas que podem demorar (a pergunta, o download, a
 //! análise) rodam numa thread, e a tela consulta o resultado a cada quadro.
 
+use bancada_casca::Tom;
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 
@@ -184,9 +185,7 @@ pub fn perguntar(ui: &mut Ui, estado: &mut EstadoDePerguntar, pedidos: &mut Vec<
             ui,
             "forum",
             "Perguntar não está ligado nesta máquina: ele precisa do índice local e de um provedor de IA em Opções → IA.",
-            p.info_sutil,
-            p.info_borda,
-            p.info,
+            Tom::Info,
         );
         return;
     }
@@ -238,7 +237,7 @@ pub fn perguntar(ui: &mut Ui, estado: &mut EstadoDePerguntar, pedidos: &mut Vec<
         });
         if let Some(e) = &estado.erro {
             ui.add_space(4.0);
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, Tom::Perigo);
         }
         return;
     }
@@ -520,9 +519,7 @@ pub fn pontos(ui: &mut Ui, estado: &mut EstadoDePontos, pedidos: &mut Vec<Pedido
             ui,
             "lightbulb",
             "Os pontos de atenção não estão ligados nesta máquina: a análise roda no sbf worker.",
-            p.info_sutil,
-            p.info_borda,
-            p.info,
+            Tom::Info,
         );
         return;
     }
@@ -600,11 +597,11 @@ pub fn pontos(ui: &mut Ui, estado: &mut EstadoDePontos, pedidos: &mut Vec<Pedido
     match &estado.mensagem {
         Some(Ok(m)) => {
             ui.add_space(4.0);
-            componentes::aviso(ui, "check_circle", m, p.sucesso_sutil, p.borda, p.sucesso);
+            componentes::aviso(ui, "check_circle", m, Tom::Sucesso);
         }
         Some(Err(e)) => {
             ui.add_space(4.0);
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, Tom::Perigo);
         }
         None => {}
     }

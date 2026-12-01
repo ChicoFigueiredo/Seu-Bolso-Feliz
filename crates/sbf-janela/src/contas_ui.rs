@@ -4,6 +4,7 @@
 //! confirma cada um; nada é ligado sozinho. Só lê por `&dyn Planejamento`; escrever é um
 //! pedido (`MapearConta`, `DefinirApelidoDaConta`) que a janela aplica fora do desenho.
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 
 use egui::{CornerRadius, Frame, Margin, RichText, ScrollArea, Stroke, TextEdit, Ui};
@@ -100,7 +101,6 @@ pub fn area(
     let geracao = estado.geracao();
     let mut local = std::mem::take(&mut estado.contas);
     local.garantir(plan, geracao);
-    let p = tema::paleta(ui.ctx());
     ScrollArea::vertical()
         .id_salt("contas-do-planejamento")
         .auto_shrink([false, false])
@@ -115,7 +115,7 @@ pub fn area(
             let dados = match local.cache.as_ref().map(|(_, d)| d) {
                 Some(Ok(d)) => d.clone(),
                 Some(Err(e)) => {
-                    componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                    componentes::aviso(ui, "error", e, Tom::Perigo);
                     return;
                 }
                 None => return,

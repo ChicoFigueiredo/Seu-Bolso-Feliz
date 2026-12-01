@@ -889,7 +889,7 @@ pub const ACOES: &[DefinicaoDeAcao] = &[
         None,
         B::Exibir,
         "Aparência",
-        "Escolhe um dos 7 temas do SBF",
+        "Escolhe um dos 20 temas do SBF",
     ),
     definir_acao(
         I::AbrirOriginal,

@@ -7,6 +7,7 @@
 //! ("termina em …") é lido uma vez, quando a aba precisa dele, e relido só depois de guardar ou
 //! apagar essa chave (como `chaves_ia` faz). O OpenRouter usa a mesma chave de Opções → IA.
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -128,9 +129,9 @@ impl IaUi {
         ui.add_space(6.0);
         if let Some((t, erro)) = &self.aviso {
             if *erro {
-                componentes::aviso(ui, "error", t, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", t, Tom::Perigo);
             } else {
-                componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info);
+                componentes::aviso(ui, "help", t, Tom::Info);
             }
             ui.add_space(6.0);
         }

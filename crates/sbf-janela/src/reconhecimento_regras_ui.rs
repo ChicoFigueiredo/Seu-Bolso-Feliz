@@ -3,6 +3,7 @@
 //! diálogos "Testar com este documento" e "Criar regra a partir daqui". O estado e a lógica
 //! estão em [`crate::reconhecimento_regras`].
 
+use bancada_casca::Tom;
 use std::collections::BTreeMap;
 
 use egui::{Context, Id, RichText, ScrollArea, TextEdit, Ui};
@@ -920,7 +921,7 @@ impl crate::janela::Janela {
                 match &t.leitura {
                     Some(Ok(l)) => leitura_em_cartao(ui, &p, l, t.entrada.texto.as_deref()),
                     Some(Err(e)) => {
-                        componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                        componentes::aviso(ui, "error", e, Tom::Perigo);
                     }
                     None => pequeno(ui, "Escolha um padrão para ler o documento.", p.tinta_suave),
                 }
@@ -928,9 +929,9 @@ impl crate::janela::Janela {
             if let Some((erro, m)) = &t.mensagem {
                 ui.add_space(4.0);
                 if *erro {
-                    componentes::aviso(ui, "error", m, p.perigo_sutil, p.borda, p.perigo);
+                    componentes::aviso(ui, "error", m, Tom::Perigo);
                 } else {
-                    componentes::aviso(ui, "check_circle", m, p.sucesso_sutil, p.borda, p.sucesso);
+                    componentes::aviso(ui, "check_circle", m, Tom::Sucesso);
                 }
             }
             ui.add_space(8.0);
@@ -1125,7 +1126,7 @@ impl crate::janela::Janela {
                 });
             if let Some(e) = &c.erro {
                 ui.add_space(4.0);
-                componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", e, Tom::Perigo);
             }
             ui.add_space(8.0);
             ui.horizontal(|ui| {

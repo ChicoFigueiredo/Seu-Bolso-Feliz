@@ -1,4 +1,4 @@
-//! O tema da janela: os papéis de cor dos 7 temas do SBF e as fontes.
+//! O tema da janela: os papéis de cor dos temas do SBF e as fontes.
 //!
 //! É o **único** lugar que traduz os tokens (`docs/design/desktop/{tokens,temas}.json`)
 //! para o egui. A casca (`bancada-casca`) vai assumir os temas depois: basta trocar
@@ -206,9 +206,22 @@ pub fn cor_hex(texto: &str) -> Option<Color32> {
     }
 }
 
-/// Os 7 temas, na ordem do `temas.json`.
+/// Todos os temas do `temas.json` (20), na ordem do arquivo.
 pub fn temas() -> Vec<Tema> {
     catalogo().temas.iter().map(|(t, _)| t.clone()).collect()
+}
+
+/// Os temas agrupados por família, na ordem em que cada família aparece no `temas.json`
+/// (Padrão, Claros, Escuros, Alto contraste) e, dentro dela, na ordem do arquivo.
+pub fn temas_por_familia() -> Vec<(String, Vec<Tema>)> {
+    let mut grupos: Vec<(String, Vec<Tema>)> = Vec::new();
+    for t in temas() {
+        match grupos.iter_mut().find(|(f, _)| *f == t.familia) {
+            Some((_, v)) => v.push(t),
+            None => grupos.push((t.familia.clone(), vec![t])),
+        }
+    }
+    grupos
 }
 
 /// O tema padrão claro (sálvia).
@@ -463,11 +476,64 @@ mod testes {
     use super::*;
 
     #[test]
-    fn os_sete_temas_carregam() {
+    fn os_vinte_temas_carregam() {
         let t = temas();
-        assert_eq!(t.len(), 7);
+        assert_eq!(t.len(), 20);
+        for fam in ["Padrão", "Claros", "Escuros", "Alto contraste"] {
+            assert!(t.iter().any(|t| t.familia == fam), "sem a família {fam}");
+        }
+        assert_eq!(
+            t.iter().filter(|t| t.familia == "Alto contraste").count(),
+            3
+        );
         assert!(t.iter().any(|t| t.id == TEMA_PADRAO && !t.escuro));
         assert!(t.iter().any(|t| t.id == TEMA_ESCURO && t.escuro));
+    }
+
+    #[test]
+    fn temas_agrupam_por_familia_sem_perder_nenhum() {
+        let grupos = temas_por_familia();
+        let nomes: Vec<&str> = grupos.iter().map(|(f, _)| f.as_str()).collect();
+        assert_eq!(nomes, ["Padrão", "Claros", "Escuros", "Alto contraste"]);
+        assert_eq!(grupos.iter().map(|(_, v)| v.len()).sum::<usize>(), 20);
+    }
+
+    #[test]
+    fn todos_os_temas_passam_no_contraste() {
+        use bancada_casca::tema::{
+            CatalogoDeTemas, NivelDeContraste, Paleta as PaletaCasca, verificar_catalogo,
+            verificar_contraste_aaa, verificar_tons_do_catalogo,
+        };
+        let catalogo = CatalogoDeTemas::ler(TOKENS, TEMAS).expect("tokens e temas");
+        assert_eq!(catalogo.temas().len(), 20);
+        // No nível que cada tema declara (AA, ou AAA nos de alto contraste).
+        let mut todas: Vec<String> = verificar_catalogo(&catalogo)
+            .into_iter()
+            .map(|(id, f)| format!("{id}: {f:?}"))
+            .collect();
+        // As cores de Tom (info, sucesso, aviso, perigo, ouro) no mesmo nível.
+        todas.extend(
+            verificar_tons_do_catalogo(&catalogo)
+                .into_iter()
+                .map(|(id, f)| format!("{id} (tom): {f:?}")),
+        );
+        // Os temas `aaa` passam no AAA de verdade, não só no AA.
+        let mut aaa = 0;
+        for (tema, d) in catalogo.temas().iter().zip(catalogo.descricoes()) {
+            if d.nivel_de_contraste() == NivelDeContraste::Aaa {
+                aaa += 1;
+                let paleta = PaletaCasca::de(tema).expect("paleta");
+                for f in verificar_contraste_aaa(&paleta) {
+                    todas.push(format!("{} (aaa): {f:?}", tema.id));
+                }
+            }
+        }
+        assert_eq!(aaa, 3, "esperava 3 temas aaa");
+        assert!(
+            todas.is_empty(),
+            "contraste insuficiente:\n{}",
+            todas.join("\n")
+        );
     }
 
     #[test]
@@ -499,7 +565,7 @@ mod testes {
     }
 
     #[test]
-    fn a_marcacao_e_legivel_e_distinta_nos_sete_temas_claros_e_escuros() {
+    fn a_marcacao_e_legivel_e_distinta_em_todos_os_temas() {
         for t in temas() {
             let p = paleta_do_tema(&t.id);
             for (nome, fundo) in [("verde", p.marca_verde), ("ambar", p.marca_ambar)] {
@@ -520,9 +586,20 @@ mod testes {
                 assert_ne!(fundo, p.destaque_sutil, "{} {nome} some na seleção", t.id);
             }
             assert_ne!(p.marca_verde, p.marca_ambar, "{}", t.id);
-            // Verde é verde (o canal verde domina) e âmbar é quente (vermelho acima do azul).
-            assert!(p.marca_verde.g() > p.marca_verde.b(), "{}", t.id);
-            assert!(p.marca_ambar.r() > p.marca_ambar.b(), "{}", t.id);
+            // Verde é mais verde que a superfície (em fundo azulado o canal verde pode não
+            // dominar, mas ganha em relação ao azul) e âmbar é mais quente (vermelho sobre azul).
+            let g_menos_b = |c: Color32| i32::from(c.g()) - i32::from(c.b());
+            let r_menos_b = |c: Color32| i32::from(c.r()) - i32::from(c.b());
+            assert!(
+                g_menos_b(p.marca_verde) > g_menos_b(p.superficie_1),
+                "{}",
+                t.id
+            );
+            assert!(
+                r_menos_b(p.marca_ambar) > r_menos_b(p.superficie_1),
+                "{}",
+                t.id
+            );
         }
     }
 

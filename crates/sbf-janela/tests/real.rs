@@ -69,6 +69,27 @@ impl Real {
         self.casca.app.consulta()
     }
 
+    /// A última mensagem avisada, na fila da janela ou já como Notificação da casca
+    /// (Perigo = erro). Devolve `(texto, erro)`.
+    fn mensagem(&self) -> Option<(String, bool)> {
+        if let Some(m) = self.casca.app.janela().mensagem.as_ref() {
+            return Some((m.texto.clone(), m.erro));
+        }
+        self.casca
+            .estado
+            .notificacoes
+            .pilhas()
+            .iter()
+            .flat_map(|p| p.folhas.iter())
+            .max_by_key(|f| f.id)
+            .map(|f| {
+                (
+                    f.notificacao.texto.clone(),
+                    f.notificacao.tom == bancada_casca::Tom::Perigo,
+                )
+            })
+    }
+
     fn executar(&mut self, id: IdAcao) {
         bancada_casca::executar(&self.ctx, sbf_janela::acoes::definicao(id).codigo);
         self.quadro();
@@ -138,8 +159,11 @@ fn uma_decisao_pela_janela_grava_no_banco_e_o_desfazer_restaura() {
     };
     r.casca.app.janela().centro.selecao.so(alvo);
     r.executar(IdAcao::Documento);
-    let mensagem = r.casca.app.janela().mensagem.clone();
-    assert!(mensagem.as_ref().is_some_and(|m| !m.erro), "{mensagem:?}");
+    let mensagem = r.mensagem();
+    assert!(
+        mensagem.as_ref().is_some_and(|(_, erro)| !erro),
+        "{mensagem:?}"
+    );
     let depois = r.leitor().contagens().expect("contagens");
     assert_eq!(depois.a_triar, antes.a_triar - 1);
     r.executar(IdAcao::Desfazer);
@@ -201,8 +225,11 @@ fn confirmar_conciliacoes_em_lote_grava_uma_decisao_por_par() {
         r.casca.app.janela().centro.selecao.itens.push(alvo);
     }
     r.executar(IdAcao::ConfirmarConciliacoes);
-    let mensagem = r.casca.app.janela().mensagem.clone();
-    assert!(mensagem.as_ref().is_some_and(|m| !m.erro), "{mensagem:?}");
+    let mensagem = r.mensagem();
+    assert!(
+        mensagem.as_ref().is_some_and(|(_, erro)| !erro),
+        "{mensagem:?}"
+    );
     assert_eq!(conciliacoes(), relacoes_antes + 2);
     assert_eq!(decisoes(), decisoes_antes + 2, "uma decisão por par");
     assert!(
@@ -390,14 +417,7 @@ fn ferramentas_ligadas_ao_banco_real() {
     let achado = sbf_inventario::Ref::nova(sbf_inventario::Tipo::Achado, "nao-existe");
     r.casca.app.janela().centro.selecao.so(achado);
     r.executar(IdAcao::AbrirOriginal);
-    assert!(
-        r.casca
-            .app
-            .janela()
-            .mensagem
-            .as_ref()
-            .is_some_and(|m| m.erro)
-    );
+    assert!(r.mensagem().is_some_and(|(_, erro)| erro));
 }
 
 #[test]

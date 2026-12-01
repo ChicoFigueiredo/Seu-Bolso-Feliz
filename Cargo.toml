@@ -11,9 +11,13 @@ publish = false
 
 # Versões comuns. Crate novo pede `{ workspace = true }`; nenhum agente edita este bloco.
 [workspace.dependencies]
-bancada-armazem = { path = "../bancada/crates/bancada-armazem" }
-bancada-segredos = { path = "../bancada/crates/bancada-segredos" }
-bancada-navegador = { path = "../bancada/crates/bancada-navegador" }
+# A bancada vem por git com rev fixo, o mesmo commit do DAG e do Piano Tutor.
+# Para trocar o rev, mude as cinco linhas juntas.
+bancada-casca = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-armazem = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-segredos = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-navegador = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
+bancada-rede = { git = "https://github.com/ChicoFigueiredo/bancada", rev = "ae735f96a77745c7c9e1f790d29cf2ca2fab7358" }
 sbf-inventario = { path = "crates/sbf-inventario" }
 sbf-regras = { path = "crates/sbf-regras" }
 sbf-script = { path = "crates/sbf-script" }

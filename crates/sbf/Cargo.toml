@@ -14,10 +14,10 @@ modelo-real = ["sbf-indice/modelo-real"]
 
 [dependencies]
 sbf-janela = { path = "../sbf-janela" }
-bancada-casca = { path = "../../../bancada/crates/bancada-casca" }
+bancada-casca = { workspace = true }
 sbf-inventario = { workspace = true }
 sbf-estacao = { path = "../sbf-estacao" }
-bancada-rede = { path = "../../../bancada/crates/bancada-rede" }
+bancada-rede = { workspace = true }
 sbf-disco = { path = "../sbf-disco" }
 eframe = { workspace = true }
 egui = { workspace = true }
@@ -63,7 +63,7 @@ winit = { version = "0.30", default-features = false, features = ["x11"] }
 [dev-dependencies]
 tempfile = { workspace = true }
 rust_xlsxwriter = "0.90"
-bancada-rede = { path = "../../../bancada/crates/bancada-rede", features = ["testes"] }
+bancada-rede = { workspace = true, features = ["testes"] }
 
 [lints]
 workspace = true

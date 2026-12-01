@@ -253,12 +253,16 @@ impl MolduraProvisoria {
                             .map_or(atual.clone(), |t| t.nome),
                     )
                     .show_ui(ui, |ui| {
-                        for t in tema::temas() {
-                            ui.selectable_value(
-                                &mut escolhido,
-                                t.id.clone(),
-                                format!("{} · {}", t.nome, t.familia),
-                            );
+                        for (i, (familia, temas)) in
+                            tema::temas_por_familia().into_iter().enumerate()
+                        {
+                            if i > 0 {
+                                ui.separator();
+                            }
+                            ui.label(RichText::new(familia).size(11.0).color(p.tinta_suave));
+                            for t in temas {
+                                ui.selectable_value(&mut escolhido, t.id.clone(), t.nome);
+                            }
                         }
                     });
                 if escolhido != atual {
