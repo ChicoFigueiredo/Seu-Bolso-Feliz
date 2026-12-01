@@ -36,3 +36,13 @@ Tive um sonho:
   - Ser capaz de atuar como uma worker para o VPS sem precisar de docker
   - Ser compatível com windows / macOS / Linux, garantindo que o aplicativo desktop possa ser executado de forma consistente e eficiente em diferentes sistemas operacionais.
 - Use o harness para me perguntar, mas aproveite o máximo da documentação já existente e vamos evoluir a partir desse ponto agora
+
+---
+
+/mattpocock-skills:grill-with-docs
+Sonho continua:
+Pedia a outra equipe para especificar o que eu quero de tela para meu próximo pagamento, e a partir de @ @ que é minha planilha de controle de gastos atualmente eu quero ter uma visibilidade clara do mês tal como faço na planilha, e o sistema rust permite rastrear todos os registros, fontes e documentos conexos
+Foi gerado o documento @ que foi oriundo da minha conversa e preciso que isso seja gerado ainda hoje, usando a planilha como referência para garantir que todas as informações estejam corretas e atualizadas. Vamos exapandir e achar os itens faltantes e estão ocultos e fazer disso um novo e completo sistema de rastreamento de todas as informações financeiras e documentos relacionados a minha pessoa.
+me surpreenda, use o harness para me questionar sobre qualquer detalhe que possa estar faltando ou que precise de confirmação, garantindo que todas as informações financeiras e documentos relacionados estejam completos e precisos.
+
+---
