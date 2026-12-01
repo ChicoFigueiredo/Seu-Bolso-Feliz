@@ -61,7 +61,7 @@ impl eframe::App for Entrada {
                             );
                         }
                         if let Some(e) = &self.erro {
-                            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+                            componentes::aviso(ui, "error", e, bancada_casca::Tom::Perigo);
                         }
                         ui.add_space(10.0);
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {

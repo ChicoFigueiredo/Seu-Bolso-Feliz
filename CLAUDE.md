@@ -169,13 +169,31 @@ in Portuguese without accents (ADR-018), including mechanical ones.
 | `crates/sbf-inventario`                  | Owns `inventario.sqlite`: migrations (Bun schema "2" = migration 1), append-only decision log, projection, undo, `reprojetar`, lots, the 12 views, §11 reports, relations, totals and rastro. Seams: `referencia.rs` (`Tipo`, `Ref`), `consulta.rs` (`Consulta`), `comando.rs` (`Comandos`). |
 | `crates/sbf-janela`                      | The window content on top of `bancada-casca`: areas, item pages, links, Rastro, §10 actions, lots, reports, tools. `demonstracao` is a fictional in-memory dataset.                                                                                                                          |
 | `crates/sbf`                             | The binary: `sbf --demonstracao` or `sbf --inventario <vault-folder>`.                                                                                                                                                                                                                       |
+| `crates/sbf-roteiros`                    | Roteiros de site (ADR-016, ADR-022): lista de bloqueio, roteiros gravados e escritos em Luau, executor, banco e achados. O motor de navegador (Chrome, página simplificada, host Luau) mora na bancada, no crate `bancada-navegador`.                                                        |
 | `crates/sbf-chaveiro`, `crates/sbf-pdf`  | Keyring import of the old `cofre.enc`; protected PDFs decrypted in memory (never a decrypted copy on disk, never a password in argv).                                                                                                                                                        |
 | `crates/sbf-estante`, `crates/sbf-disco` | Drive shelf and encrypted backup via rclone; unencrypted-disk warning.                                                                                                                                                                                                                       |
 
-The shared shell lives in the sibling repo `/mnt/d/Chico/bancada` (private on GitHub:
-`ChicoFigueiredo/bancada`; `bancada-casca`,
-`bancada-armazem`, `bancada-segredos`), used by path (`../bancada/crates/...`), so the
-SBF worktree must be a sibling of it.
+E-mail is a Connection type with N accounts (`sbf email contas|adicionar|app|entrar|sair|remover|seguir|deixar|rotulos|coletar|estado|importar`; `sbf gmail ...` is the same command). Account config (no secrets) is `email.json` in the app data dir; the OAuth refresh token and the app's client id/secret live in the chaveiro (`email/<id>/...`, `email/<type>/app/...`), looked up chaveiro first, then env, then `.env` (see `crates/sbf-gmail/src/credenciais.rs`). The legacy account `gmail` keeps `entrada/gmail/` and the `gmail:` origin keys; the others use `entrada/email/<id>/`. Outlook is modeled but marked "em breve".
+
+The shared shell lives in the repo `ChicoFigueiredo/bancada` (public on GitHub; `bancada-casca`,
+`bancada-armazem`, `bancada-segredos`, `bancada-rede`, `bancada-navegador`). The SBF no longer uses it by
+sibling path: all five are declared once in the root `[workspace.dependencies]` as
+`{ git = "https://github.com/ChicoFigueiredo/bancada", rev = "<sha>" }` and the crates use `workspace = true`.
+The DAG and the Piano Tutor pin the same rev, so bump the `rev` in the three together. No sibling checkout is needed to build.
+
+To try local changes of the bancada without a commit, temporarily add this to the root `Cargo.toml` (never commit it):
+
+```toml
+[patch."https://github.com/ChicoFigueiredo/bancada"]
+bancada-casca = { path = "../bancada/crates/bancada-casca" }
+bancada-armazem = { path = "../bancada/crates/bancada-armazem" }
+bancada-segredos = { path = "../bancada/crates/bancada-segredos" }
+bancada-navegador = { path = "../bancada/crates/bancada-navegador" }
+bancada-rede = { path = "../bancada/crates/bancada-rede" }
+```
+
+When done, remove the patch, commit the bancada, and bump the `rev`. (`crates/sbf/build.rs` still stamps the
+commit of `../bancada` when that folder exists; without it the stamp is just empty.)
 
 ```bash
 cargo test --workspace            # all Rust tests (fixtures only, never real data)
@@ -186,7 +204,7 @@ cargo run -p sbf -- --demonstracao   # X11/XWayland by default when DISPLAY exis
 cargo run --release -p sbf-inventario --example medir -- <copy.sqlite>  # timings on a COPY
 ```
 
-A CI do GitHub tem o job Rust (`.github/workflows/rust.yml`); ele baixa a bancada privada com o secret `BANCADA_DEPLOY_KEY` (chave privada de uma deploy key só de leitura do repo bancada) e, sem o secret, avisa e pula o cargo.
+A CI do GitHub tem o job Rust (`.github/workflows/rust.yml`); a bancada vem por git com rev fixo (repo público), então a CI não precisa mais do secret `BANCADA_DEPLOY_KEY` nem de checkout irmão.
 
 Each `target/` is 7 to 18 GB and `/mnt/d` also holds the real vault: run `cargo clean`
 in worktrees you are done with. Tests never touch `/mnt/d/Chico/financas/`.

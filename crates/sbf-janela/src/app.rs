@@ -13,7 +13,8 @@ use std::collections::{BTreeMap, HashMap};
 use bancada_casca::{
     Aba as AbaCasca, Acao as AcaoCasca, AppCasca, Atalho as AtalhoCasca, ConfigCasca,
     Destino as DestinoPaleta, Elo, FamiliaDeIcones, Grupo, GrupoNavegacao, ItemNavegacao, Local,
-    PainelDock, Preferencias, Rota, SecaoBastidores, SegmentoStatus, Textos, Tom, ids,
+    Notificacao, PainelDock, Preferencias, Resposta, Rota, SecaoBastidores, SegmentoStatus, Textos,
+    TipoResposta, Tom, ids,
 };
 use egui::{RichText, Ui};
 use sbf_inventario::consulta::{Area, Filtro, PedidoDeTabela};
@@ -78,10 +79,6 @@ pub struct AppSbf {
     paineis_visiveis: BTreeMap<String, bool>,
     tema_atual: String,
     textos: Textos,
-    /// O zoom do egui no último quadro (o Ctrl + e o Ctrl − mudam ele sem avisar a casca).
-    zoom_visto: f32,
-    /// Um zoom guardado que a casca ainda não aplicou: enquanto isso, nada é gravado.
-    zoom_restaurando: Option<f32>,
     /// As preferências da casca lidas do arquivo, à espera de o integrador aplicá-las.
     casca_a_aplicar: Option<Preferencias>,
 }
@@ -99,6 +96,9 @@ const PREFIXO_FONTE: &str = "inicio.fonte.";
 const PREFIXO_FONTE_TODAS: &str = "inicio.fonte-todas";
 const PREFIXO_TEMA: &str = "exibir.tema.";
 
+/// O Botão da Notificação do Controle que recarrega a grade (linha mudada por fora).
+const BOTAO_RECARREGAR_CONTROLE: &str = "controle.recarregar";
+
 /// O id (egui) do painel lateral que a casca desenha.
 const ID_DA_LATERAL: &str = "casca.dock";
 
@@ -111,6 +111,7 @@ pub fn id_do_painel(p: PainelDoDock) -> &'static str {
         PainelDoDock::Historico => "historico",
         PainelDoDock::Previa => "previa",
         PainelDoDock::Reconhecimento => "reconhecimento",
+        PainelDoDock::Rita => "rita",
     }
 }
 
@@ -156,6 +157,11 @@ impl AppSbf {
     ) -> Self {
         let mut janela = janela;
         janela.na_casca = true;
+        // A leitura mostra o rótulo das contas; o planejamento da janela o mantém em dia.
+        let consulta: Box<dyn Consulta> = Box::new(crate::rotulos::ConsultaRotulada::nova(
+            consulta,
+            janela.rotulos.clone(),
+        ));
         let paineis_visiveis = PainelDoDock::TODOS
             .into_iter()
             .map(|p| {
@@ -174,16 +180,13 @@ impl AppSbf {
             paineis_visiveis,
             tema_atual: tema::TEMA_PADRAO.to_owned(),
             textos: Textos::pt_br(),
-            zoom_visto: 1.0,
-            zoom_restaurando: None,
             casca_a_aplicar: None,
         }
     }
 
-    /// Lembra entre aberturas o zoom e o jeito do Controle mensal. Roda a cada quadro do
+    /// Lembra entre aberturas a janela e o jeito do Controle mensal (o zoom é a escala da casca). Roda a cada quadro do
     /// centro; só toca o disco quando algo mudou.
     fn guardar_preferencias(&mut self, ctx: &egui::Context) {
-        let zoom = ctx.zoom_factor();
         let j = self.janela.get_mut();
         if !j.guardador.resolvido() {
             // Sem as Ferramentas (demonstração, capturas) não há pasta de dados: nada a guardar.
@@ -192,7 +195,8 @@ impl AppSbf {
             }
             let arquivo = j.arquivo_das_preferencias();
             let lidas = j.restaurar(arquivo);
-            let guardado = lidas.zoom_valido();
+            // Arquivo antigo: o zoom guardado fora da casca entra na escala (uma vez só).
+            let zoom_antigo = lidas.zoom_a_migrar();
             self.casca_a_aplicar = lidas.casca_para_aplicar();
             if let Some(l) = lidas.largura_valida() {
                 // A casca lê este estado ao desenhar a lateral no próximo quadro.
@@ -208,39 +212,16 @@ impl AppSbf {
                     );
                 });
                 ctx.request_repaint();
-                // Neste quadro o estado ainda pode ser o de fábrica: só lê a partir do próximo.
-                self.zoom_visto = zoom;
-                if let Some(z) = guardado
-                    && (z - zoom).abs() > 1e-3
-                {
-                    self.zoom_restaurando = Some(z);
+                if let Some(z) = zoom_antigo {
                     bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(z));
                 }
                 return;
             }
-            self.zoom_visto = zoom;
-            if let Some(z) = guardado
-                && (z - zoom).abs() > 1e-3
-            {
-                self.zoom_restaurando = Some(z);
+            if let Some(z) = zoom_antigo {
                 bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(z));
                 ctx.request_repaint();
                 return;
             }
-        }
-        if let Some(z) = self.zoom_restaurando {
-            if (zoom - z).abs() > 1e-3 {
-                ctx.request_repaint();
-                return;
-            }
-            self.zoom_restaurando = None;
-            self.zoom_visto = zoom;
-        }
-        if (zoom - self.zoom_visto).abs() > 1e-3 {
-            // O Ctrl + e o Ctrl − mexem no zoom do egui; a casca precisa saber, senão ela o
-            // desfaz na próxima troca de tema.
-            bancada_casca::pedir(ctx, bancada_casca::Pedido::Escala(zoom));
-            self.zoom_visto = zoom;
         }
         if let Some(estado) =
             egui::containers::panel::PanelState::load(ctx, egui::Id::new(ID_DA_LATERAL))
@@ -263,7 +244,7 @@ impl AppSbf {
             )
         });
         j.estado_da_janela = j.estado_da_janela.depois_de(&obs);
-        let atual = j.preferencias_atuais(zoom);
+        let atual = j.preferencias_atuais();
         let gravou = j
             .guardador
             .quadro_com_espera(&atual, std::time::Instant::now(), botao);
@@ -276,6 +257,28 @@ impl AppSbf {
                 texto: "Não deu para guardar as preferências da janela.".to_owned(),
                 erro: true,
             });
+        }
+    }
+
+    /// Na casca, as mensagens guardadas (da Janela, do Controle e das Regras) viram
+    /// Notificações, com o Assunto da área. Os pontos que não têm o `ctx` (comandos, integrador,
+    /// `avisar`) só deixam a mensagem nos campos: esta é a fila, despachada no desenho.
+    fn despachar_mensagens(&mut self, ctx: &egui::Context, destino: &Destino) {
+        let j = self.janela.get_mut();
+        let tom = |erro: bool| if erro { Tom::Perigo } else { Tom::Sucesso };
+        if let Some(m) = j.mensagem.take() {
+            let assunto = areas::assunto_do_destino(destino);
+            bancada_casca::notificar(ctx, Notificacao::nova(assunto, tom(m.erro), m.texto));
+        }
+        if let Some((texto, erro)) = j.controle.mensagem.take() {
+            let mut n = Notificacao::nova("Controle", tom(erro), texto.clone());
+            if erro && texto.contains("recarregue") {
+                n = n.botao(BOTAO_RECARREGAR_CONTROLE, "Recarregar");
+            }
+            bancada_casca::notificar(ctx, n);
+        }
+        if let Some((erro, texto)) = j.regras.tomar_mensagem() {
+            bancada_casca::notificar(ctx, Notificacao::nova("Regras", tom(erro), texto));
         }
     }
 
@@ -427,6 +430,49 @@ pub fn keytips_das_acoes() -> HashMap<IdAcao, String> {
         v.extend(AppSbf::keytips(&ids));
     }
     v
+}
+
+/// O ícone do botão em que um grupo do Ribbon se recolhe (nomes do conjunto Material Symbols
+/// embutido). Grupo novo sem entrada aqui cai em "tune", nunca no círculo neutro.
+pub fn icone_do_grupo(grupo: &str) -> &'static str {
+    match grupo {
+        "Navegar" => "arrow_back",
+        "Histórico" => "history",
+        "Dados" => "refresh",
+        "Pesquisa" => "search",
+        "Período" => "date_range",
+        "Filtros" => "filter_alt",
+        "Triagem" => "fact_check",
+        "Corrigir" => "edit",
+        "Relacionar" => "link",
+        "Interpretação" => "lightbulb",
+        "Pendência" => "flag",
+        "Lote" => "inventory_2",
+        "Aprovação" => "verified",
+        "Promoção" => "upload_file",
+        "PDF protegido" => "lock",
+        "Estante e cópia" => "backup",
+        "Painéis" => "view_agenda",
+        "Layout de tela" => "dashboard",
+        "Aparência" => "palette",
+        "Original" => "description",
+        "Identidade" => "fingerprint",
+        "Janela" => "computer",
+        "Rastro" => "account_tree",
+        "Sincronização" => "sync",
+        "Movimentação" => "receipt_long",
+        "Alterações" => "edit_note",
+        "Estações" => "computer",
+        "Novo" => "add_circle",
+        "Compromisso" => "event",
+        "Prioridade" => "flag",
+        "Linha" => "table_rows",
+        "Esta ocorrência" => "schedule",
+        "Extrato" => "receipt_long",
+        "Documentos" => "description",
+        "Propostas" => "request_quote",
+        _ => "tune",
+    }
 }
 
 const ABAS: [(Aba, &str, &str, &str); 8] = [
@@ -632,12 +678,18 @@ impl AppCasca for AppSbf {
             }
             if !painel_ids.is_empty() {
                 let refs: Vec<&str> = painel_ids.iter().map(String::as_str).collect();
-                a = a.grupo(Grupo::novo("exibir.paineis", "Painéis", &refs));
-                a = a.grupo(Grupo::novo("exibir.layout", "Layout de tela", &ribbon_ids));
+                a = a.grupo(
+                    Grupo::novo("exibir.paineis", "Painéis", &refs)
+                        .icone(icone_do_grupo("Painéis")),
+                );
+                a = a.grupo(
+                    Grupo::novo("exibir.layout", "Layout de tela", &ribbon_ids)
+                        .icone(icone_do_grupo("Layout de tela")),
+                );
             }
             for (g, ids_do_grupo) in &grupos {
                 let id_grupo = format!("{id}.{}", g.to_lowercase().replace(' ', "-"));
-                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo));
+                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo).icone(icone_do_grupo(g)));
             }
             abas.push(a);
         }
@@ -652,7 +704,7 @@ impl AppCasca for AppSbf {
             }
             for (g, ids_do_grupo) in &grupos {
                 let id_grupo = format!("controle.{}", g.to_lowercase().replace(' ', "-"));
-                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo));
+                a = a.grupo(Grupo::novo(id_grupo, *g, ids_do_grupo).icone(icone_do_grupo(g)));
             }
             // A aba do Controle vai primeiro: é a primeira tela.
             abas.insert(0, a);
@@ -673,6 +725,7 @@ impl AppCasca for AppSbf {
             let mut j = self.janela.borrow_mut();
             j.contagens(self.consulta.as_ref())
         };
+        let caixa_de_entrada = self.janela.borrow_mut().contagens_da_caixa_de_entrada();
         let futura = |id: &str| {
             areas::area_futura(id).map(|a| {
                 ItemNavegacao::novo(a.id, a.rotulo, a.icone)
@@ -746,25 +799,41 @@ impl AppCasca for AppSbf {
             })
             .collect();
         let mut grupos = vec![
-            GrupoNavegacao::novo("Dinheiro", dinheiro).selo("fatia 2"),
+            GrupoNavegacao::novo("Dinheiro", dinheiro)
+                .selo("fatia 2")
+                .recolhivel(),
             GrupoNavegacao::novo("Documentos", {
                 // As Regras de reconhecimento (spec 13) já funcionam: sem selo de fatia.
-                let mut v = futuras(&["caixa"]);
+                // A Caixa de entrada funciona quando está ligada ao reconhecimento: sem
+                // etiqueta de fatia e com o contador dos não resolvidos.
+                let mut v = match caixa_de_entrada {
+                    Some(c) => vec![
+                        ItemNavegacao::novo("caixa", "Caixa de entrada", "inbox")
+                            .contagem(c.reconhecidos.max(0) as u64),
+                    ],
+                    None => futuras(&["caixa"]),
+                };
                 v.push(ItemNavegacao::novo(
                     crate::regras_ui::ROTA,
-                    "Regras de reconhecimento",
+                    "Padrões de reconhecimento",
                     "rule",
                 ));
                 v
-            }),
-            GrupoNavegacao::novo("Inventário", inventario).selo("fatia 1"),
+            })
+            .recolhivel(),
+            GrupoNavegacao::novo("Inventário", inventario)
+                .selo("fatia 1")
+                .recolhivel(),
             GrupoNavegacao::novo("Fontes", {
-                // Roteiros (spec 10, C1) já funcionam: o item não leva o selo de fatia.
-                let mut v = futuras(&["conexoes", "alertas"]);
+                // Conexões (Telegram, Pluggy, pastas) e Roteiros (spec 10, C1) já funcionam: os
+                // itens não levam o selo de fatia.
+                let mut v = vec![ItemNavegacao::novo("conexoes", "Conexões", "hub")];
+                v.extend(futuras(&["alertas"]));
                 v.push(ItemNavegacao::novo("roteiros", "Roteiros", "route"));
                 v
-            }),
-            GrupoNavegacao::novo("Estação", estacao),
+            })
+            .recolhivel(),
+            GrupoNavegacao::novo("Estação", estacao).recolhivel(),
             GrupoNavegacao::novo("Análise", {
                 // Perguntar e Pontos de atenção funcionam (spec 10); Destinatários chega depois.
                 let mut v: Vec<ItemNavegacao> = ["perguntar", "pontos"]
@@ -774,7 +843,8 @@ impl AppCasca for AppSbf {
                     .collect();
                 v.extend(futuras(&["destinatarios"]));
                 v
-            }),
+            })
+            .recolhivel(),
         ];
         // O Controle mensal é o primeiro grupo quando o planejamento está ligado.
         if self.janela.borrow().planejamento.is_some() {
@@ -790,7 +860,8 @@ impl AppCasca for AppSbf {
                             "account_balance",
                         ),
                     ],
-                ),
+                )
+                .recolhivel(),
             );
         }
         grupos
@@ -874,15 +945,14 @@ impl AppCasca for AppSbf {
                 ui,
                 "help",
                 &format!("Página desconhecida: {rota}"),
-                tema::paleta(&ctx).aviso_sutil,
-                tema::paleta(&ctx).aviso_borda,
-                tema::paleta(&ctx).aviso,
+                Tom::Aviso,
             );
             return;
         };
         if local == Local::Centro {
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
+            self.despachar_mensagens(&ctx, &destino);
         }
         let AppSbf {
             janela,
@@ -893,11 +963,11 @@ impl AppCasca for AppSbf {
         let janela = janela.get_mut();
         match local {
             Local::Centro => {
-                janela.mensagem_ui(ui);
                 janela.desenhar_destino(ui, consulta.as_ref(), &destino, None);
                 janela.dialogos_ui(&ctx, consulta.as_ref());
                 janela.ferramentas_ui(&ctx);
                 janela.previas_ui(&ctx, consulta.as_ref());
+                janela.rita_flutuante_ui(&ctx, consulta.as_ref());
             }
             Local::Flutuante(id) => {
                 let vista = vistas_flutuantes.entry(id).or_default();
@@ -906,6 +976,7 @@ impl AppCasca for AppSbf {
         }
         if local == Local::Centro {
             self.processar(&ctx);
+            self.despachar_mensagens(&ctx, &destino);
         }
     }
 
@@ -929,6 +1000,7 @@ impl AppCasca for AppSbf {
                         | PainelDoDock::Texto
                         | PainelDoDock::Historico
                         | PainelDoDock::Reconhecimento
+                        | PainelDoDock::Rita
                 ) {
                     d = d.escondido();
                 }
@@ -1140,6 +1212,8 @@ impl AppCasca for AppSbf {
             }
             "opcoes" => {
                 componentes::titulo(ui, "Opções", 18.0);
+                carimbo_de_versao_ui(ui);
+                ui.add_space(12.0);
                 bancada_casca::vista::opcoes_de_aparencia(ui, &self.textos);
                 ui.add_space(12.0);
                 opcoes_da_previa(ui, &mut self.janela.get_mut().previas);
@@ -1164,6 +1238,7 @@ impl AppCasca for AppSbf {
             _ => {
                 componentes::titulo(ui, "Seu Bolso Feliz", 18.0);
                 linha(ui, "Versão", env!("CARGO_PKG_VERSION").to_owned());
+                carimbo_de_versao_ui(ui);
                 ui.label(RichText::new("Fatia 2: o inventário e o livro-caixa (só leitura, mais mudar a categoria) no desktop. Fontes Manrope e Instrument Serif (OFL) e Material Symbols Rounded (Apache-2.0).").color(p.tinta_suave));
             }
         }
@@ -1257,6 +1332,14 @@ impl AppCasca for AppSbf {
         }
     }
 
+    fn ao_responder_notificacao(&mut self, _ctx: &egui::Context, resposta: Resposta) {
+        if let TipoResposta::Botao(id) = resposta.tipo
+            && id == BOTAO_RECARREGAR_CONTROLE
+        {
+            self.janela.get_mut().controle.recarregar();
+        }
+    }
+
     fn ao_mudar_preferencias(&mut self, preferencias: &Preferencias) {
         // Enquanto as lidas esperam para ser aplicadas, o que chega é o de fábrica.
         if self.casca_a_aplicar.is_none() {
@@ -1273,6 +1356,34 @@ impl AppCasca for AppSbf {
         if id == "sincronizacao" {
             bancada_casca::abrir(ctx, Destino::Area(Area::Sincronizacao).rota());
         }
+    }
+}
+
+/// O carimbo do binário: a linha de versão e o aviso de build com alterações.
+#[derive(Debug, Clone)]
+struct CarimboDeVersao {
+    linha: String,
+    aviso: Option<String>,
+}
+
+static CARIMBO_DE_VERSAO: std::sync::OnceLock<CarimboDeVersao> = std::sync::OnceLock::new();
+
+/// Registra o carimbo de versão do binário (commit do SBF e da bancada, data) para Opções e
+/// Sobre mostrarem. O `build.rs` do binário `sbf` é quem sabe; a janela só exibe. Só a
+/// primeira chamada vale.
+pub fn definir_carimbo_de_versao(linha: String, aviso: Option<String>) {
+    let _ = CARIMBO_DE_VERSAO.set(CarimboDeVersao { linha, aviso });
+}
+
+/// A linha de versão e, em destaque, o aviso se o build tinha alterações não commitadas.
+fn carimbo_de_versao_ui(ui: &mut Ui) {
+    let Some(c) = CARIMBO_DE_VERSAO.get() else {
+        return;
+    };
+    let p = tema::paleta(ui.ctx());
+    ui.label(RichText::new(&c.linha).color(p.tinta_suave));
+    if let Some(a) = &c.aviso {
+        ui.label(RichText::new(format!("Atenção: {a}")).color(p.aviso));
     }
 }
 
@@ -1313,10 +1424,31 @@ pub fn opcoes_da_previa(ui: &mut Ui, previas: &mut crate::previa::Previas) {
     }
 }
 
-/// Mensagem curta no topo da página (para o integrador mostrar um aviso seu).
+/// Mensagem curta para o integrador mostrar um aviso seu: fica na fila da janela e vira
+/// Notificação no próximo desenho (o integrador não tem o `ctx`).
 pub fn avisar(app: &AppSbf, texto: impl Into<String>, erro: bool) {
     app.janela().mensagem = Some(Mensagem {
         texto: texto.into(),
         erro,
     });
+}
+
+#[cfg(test)]
+mod testes_icone_do_grupo {
+    use super::*;
+
+    #[test]
+    fn todo_grupo_do_ribbon_tem_icone_proprio_no_conjunto() {
+        let mut grupos: Vec<&str> = ACOES.iter().map(|d| d.grupo).collect();
+        grupos.extend(["Dados", "Painéis", "Layout de tela"]);
+        grupos.extend(crate::controle::ACOES_DO_CONTROLE.iter().map(|d| d.grupo));
+        for g in grupos {
+            let nome = icone_do_grupo(g);
+            assert_ne!(nome, "tune", "o grupo {g} ficou sem ícone próprio");
+            assert!(
+                crate::icones::caractere(nome).is_some(),
+                "falta {nome} ({g})"
+            );
+        }
+    }
 }

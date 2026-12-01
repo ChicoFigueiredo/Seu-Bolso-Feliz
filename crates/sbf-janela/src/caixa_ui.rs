@@ -5,6 +5,7 @@
 //!
 //! [`Janela`]: crate::janela::Janela
 
+use bancada_casca::Tom;
 use egui::{
     Align, CornerRadius, FontId, Frame, Key, Layout, Margin, Modifiers, RichText, Sense, Stroke, Ui,
 };
@@ -385,9 +386,7 @@ pub fn area(
             ui,
             "inbox",
             "Nenhum rascunho esperando. Quando o pipeline processar documentos enviados, eles chegam aqui.",
-            p.info_sutil,
-            p.info_borda,
-            p.info,
+            Tom::Info,
         );
         return;
     }
@@ -695,9 +694,7 @@ fn formulario(
                     ui,
                     "warning",
                     &format!("Falta para lançar: {}.", falta_agora.join(", ")),
-                    p.aviso_sutil,
-                    p.aviso_borda,
-                    p.aviso,
+                    Tom::Aviso,
                 );
                 ui.add_space(4.0);
             }
@@ -706,9 +703,7 @@ fn formulario(
                     ui,
                     "error",
                     &format!("Confira: {}.", erros.join("; ")),
-                    p.perigo_sutil,
-                    p.borda,
-                    p.perigo,
+                    Tom::Perigo,
                 );
                 ui.add_space(4.0);
             }
@@ -1134,9 +1129,7 @@ pub fn desenhar_dialogo(ui: &mut Ui, d: &mut DialogoDaCaixa) -> bool {
                         if incompletos.len() == 1 { "" } else { "s" },
                         incompletos.join(" · ")
                     ),
-                    p.aviso_sutil,
-                    p.aviso_borda,
-                    p.aviso,
+                    Tom::Aviso,
                 );
             }
         }

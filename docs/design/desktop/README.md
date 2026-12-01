@@ -1,11 +1,11 @@
 # Tokens do desktop do Seu Bolso Feliz
 
-Tradução dos 7 temas do `@sbf/design-system` para o formato de tokens que a shell egui compartilhada (`bancada-casca`, ADR-018) lê. O esquema é o mesmo do Chess Studio (`docs/design/tokens.json` e `themes.json` de lá), para o mesmo leitor servir aos dois apps. Os tokens específicos de tabuleiro do Chess (`board-*`, `eval-*`, `last-move`, `hover-ring`) não entram.
+Tradução dos 7 temas originais (mais 13 só do desktop, vindos da casca) do `@sbf/design-system` para o formato de tokens que a shell egui compartilhada (`bancada-casca`, ADR-018) lê. O esquema é o mesmo do Chess Studio (`docs/design/tokens.json` e `themes.json` de lá), para o mesmo leitor servir aos dois apps. Os tokens específicos de tabuleiro do Chess (`board-*`, `eval-*`, `last-move`, `hover-ring`) não entram.
 
 Arquivos:
 
 - `tokens.json`: 39 papéis de cor (valores `dark` = noite e `light` = sálvia), tipografia, espaço, raio, sombra e tamanhos.
-- `temas.json`: os 7 temas. Sálvia (base `light`) e noite (base `dark`) têm `colors` vazio porque são as próprias bases; os outros cinco trocam só os papéis que diferem da base.
+- `temas.json`: 20 temas (os 7 originais do design system e 13 da casca, ae735f9). Sálvia (base `light`) e noite (base `dark`) têm `colors` vazio porque são as próprias bases; os outros cinco trocam só os papéis que diferem da base.
 
 Fonte dos valores: `packages/design-system/src/tokens.css`, verbatim. Nenhuma cor foi inventada: tudo que não vem direto do SBF está na seção "Derivações".
 

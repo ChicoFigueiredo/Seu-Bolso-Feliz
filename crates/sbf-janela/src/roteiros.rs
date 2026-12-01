@@ -9,6 +9,7 @@
 //!
 //! Nada aqui mostra senha: as senhas de sites mostram só o rótulo.
 
+use bancada_casca::Tom;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -27,6 +28,7 @@ use sbf_roteiros::passo::Marca;
 use sbf_roteiros::servico::{Ambiente, executar_roteiro, gravar_novo};
 use zeroize::Zeroize as _;
 
+use crate::roteiros_escritos::Escritos;
 use crate::{componentes, tema};
 
 /// O provedor e o registro de `saida_ia` da IA dos roteiros.
@@ -125,6 +127,8 @@ pub struct Roteiros {
     /// Rótulos de senha de site, só na demonstração.
     rotulos_da_demonstracao: Vec<String>,
     senhas_da_demonstracao: SenhasDeSites,
+    /// Os roteiros escritos (Luau, spec 16).
+    escritos: Escritos,
 }
 
 impl std::fmt::Debug for Roteiros {
@@ -312,6 +316,7 @@ impl Roteiros {
         self.conserto = None;
         self.gravando = None;
         self.formulario = Formulario::default();
+        self.escritos.demonstracao();
         match cena {
             "roteiros-conserto" => {
                 self.aguardando.clear();
@@ -395,10 +400,12 @@ impl Roteiros {
         if let Ok(a) = b.aguardando() {
             self.aguardando = a;
         }
+        self.escritos.reler(b);
     }
 
     /// Junta o que as threads devolveram.
     fn andamento(&mut self) {
+        self.escritos.andamento();
         let mut feitos = Vec::new();
         for (i, e) in self.em_curso.iter().enumerate() {
             if let Ok(r) = e.resposta.try_recv() {
@@ -613,16 +620,19 @@ impl Roteiros {
             ui.add_space(8.0);
             if let Some((t, erro)) = &self.aviso {
                 if *erro {
-                    componentes::aviso(ui, "error", t, p.perigo_sutil, p.borda, p.perigo);
+                    componentes::aviso(ui, "error", t, Tom::Perigo);
                 } else {
-                    componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info);
+                    componentes::aviso(ui, "help", t, Tom::Info);
                 }
                 ui.add_space(6.0);
             }
             self.sua_vez(ui);
+            self.escritos.sua_vez_ui(ui, self.banco.as_ref());
             self.formulario_ui(ui);
             self.gravacao_ui(ui);
             self.lista(ui);
+            self.escritos
+                .ui(ui, self.banco.as_ref(), self.amb.as_ref(), self.chaveiro.as_ref());
             self.historico_ui(ui);
         });
     }
@@ -782,9 +792,7 @@ impl Roteiros {
                         ui,
                         "route",
                         &format!("A IA propõe: {}. {explicacao}", texto_do_passo(passo)),
-                        p.info_sutil,
-                        p.info_borda,
-                        p.info,
+                        Tom::Info,
                     );
                     if !alvo.is_empty() {
                         ui.label(
@@ -823,9 +831,7 @@ impl Roteiros {
                         ui,
                         "help",
                         &format!("A IA pede a sua vez no navegador: {motivo}"),
-                        p.aviso_sutil,
-                        p.aviso_borda,
-                        p.aviso,
+                        Tom::Aviso,
                     );
                     ui.horizontal(|ui| {
                         if ui.button("Passar a vez ao navegador").clicked() {
@@ -841,12 +847,8 @@ impl Roteiros {
                 }
                 (_, Some(r)) => {
                     match r {
-                        Ok(t) => {
-                            componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info)
-                        }
-                        Err(e) => {
-                            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo)
-                        }
+                        Ok(t) => componentes::aviso(ui, "help", t, Tom::Info),
+                        Err(e) => componentes::aviso(ui, "error", e, Tom::Perigo),
                     }
                     fechar = ui.button("Fechar").clicked();
                 }
@@ -994,9 +996,7 @@ impl Roteiros {
                 ui,
                 "help",
                 "A IA propôs um conserto para este roteiro.",
-                p.aviso_sutil,
-                p.aviso_borda,
-                p.aviso,
+                Tom::Aviso,
             );
             return;
         };
@@ -1007,9 +1007,7 @@ impl Roteiros {
                 "O site mudou e a IA propôs um conserto (versão {}): {} Ele só vale se você aprovar.",
                 prop.numero, prop.motivo
             ),
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
         for linha in &diff {
             let cor = if linha.starts_with('!') {
@@ -1260,6 +1258,7 @@ impl Roteiros {
         if let Some(c) = &self.cancelar_a_gravacao {
             c.store(true, Ordering::SeqCst);
         }
+        self.escritos.cancelar_tudo();
     }
 }
 
