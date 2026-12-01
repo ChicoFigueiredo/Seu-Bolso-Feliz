@@ -29,6 +29,7 @@
 //! A lógica de estado (quando cada botão vale, as linhas de texto, a conferência da digitação)
 //! é pura e fica separada do desenho, para os testes não precisarem de tela.
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1708,9 +1709,9 @@ impl Escritos {
         ui.add_space(4.0);
         if let Some((t, erro)) = &self.aviso {
             if *erro {
-                componentes::aviso(ui, "error", t, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", t, Tom::Perigo);
             } else {
-                componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info);
+                componentes::aviso(ui, "help", t, Tom::Info);
             }
             ui.add_space(6.0);
         }
@@ -2079,7 +2080,7 @@ impl Escritos {
             };
             componentes::titulo(ui, &titulo, 15.0);
             if let Some(alerta) = pedido.resumo.as_ref().and_then(ResumoDaConfirmacao::alerta) {
-                componentes::aviso(ui, "error", &alerta, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", &alerta, Tom::Perigo);
             }
             if let Some(r) = &pedido.resumo {
                 for linha in r.linhas() {
@@ -2093,14 +2094,7 @@ impl Escritos {
                 }
             }
             if pedido.versao.is_some() {
-                componentes::aviso(
-                    ui,
-                    "help",
-                    AVISO_DE_ATIVAR,
-                    p.aviso_sutil,
-                    p.aviso_borda,
-                    p.aviso,
-                );
+                componentes::aviso(ui, "help", AVISO_DE_ATIVAR, Tom::Aviso);
             } else {
                 ui.label(
                     "O roteiro fica sem versão ativa: o botão e a agenda deixam de executá-lo.",

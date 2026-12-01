@@ -7,6 +7,7 @@
 //! categoria, refazer, descartar, sincronizar, revogar, renomear) viram [`Pedido`]s, que
 //! a janela aplica fora do quadro.
 
+use bancada_casca::Tom;
 use egui::{Align, CornerRadius, FontId, Frame, Layout, Margin, RichText, Stroke, Ui, vec2};
 use sbf_inventario::alteracao::{
     Alteracao, Alteracoes, CampoLadoALado, Credencial, EstadoDaAlteracao, EstadoDaRede,
@@ -218,7 +219,6 @@ pub fn explicacao(estado: &EstadoDaSincronizacao) -> Option<String> {
 /// A faixa "Sem rede, mostrando a cópia de HH:MM" (grill Q13) e os avisos da estação, no
 /// topo das áreas de Dinheiro.
 pub fn faixa_da_estacao(ui: &mut Ui, estado: Option<&EstadoDaSincronizacao>, hoje: &str) {
-    let p = tema::paleta(ui.ctx());
     let Some(e) = estado else {
         return;
     };
@@ -231,7 +231,7 @@ pub fn faixa_da_estacao(ui: &mut Ui, estado: Option<&EstadoDaSincronizacao>, hoj
         t.push_str(". ");
         t.push_str(&x);
     }
-    componentes::aviso(ui, icone, &t, p.aviso_sutil, p.aviso_borda, p.aviso);
+    componentes::aviso(ui, icone, &t, Tom::Aviso);
     ui.add_space(6.0);
 }
 
@@ -326,7 +326,6 @@ pub fn indicadores(
     hora_da_copia: Option<&str>,
     pedidos: &mut Vec<Pedido>,
 ) {
-    let p = tema::paleta(ui.ctx());
     if !painel.indicadores.is_empty() {
         // Quebra em linhas pela largura: um cartão tem até 260 px.
         let por_linha = ((ui.available_width() / 272.0).floor() as usize).max(1);
@@ -342,7 +341,7 @@ pub fn indicadores(
         ui.add_space(8.0);
     }
     for a in &painel.avisos {
-        componentes::aviso(ui, "info", a, p.info_sutil, p.info_borda, p.info);
+        componentes::aviso(ui, "info", a, Tom::Info);
         ui.add_space(4.0);
     }
 }
@@ -383,10 +382,9 @@ pub fn secoes(
 /// Um erro de leitura: `NaoSuportado` (livro-caixa não ligado, fatia futura) vira aviso
 /// com o motivo; o resto, erro.
 pub fn motivo_ou_erro(ui: &mut Ui, e: &str) {
-    let p = tema::paleta(ui.ctx());
     match e.strip_prefix("ainda não suportado: ") {
-        Some(motivo) => componentes::aviso(ui, "info", motivo, p.info_sutil, p.info_borda, p.info),
-        None => componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo),
+        Some(motivo) => componentes::aviso(ui, "info", motivo, Tom::Info),
+        None => componentes::aviso(ui, "error", e, Tom::Perigo),
     }
 }
 
@@ -668,9 +666,7 @@ pub fn area_sincronizacao(
             ui,
             "cloud_off",
             "Esta máquina ainda não é uma estação: o pareamento com o servidor (login Google) acontece aqui quando a estação estiver ligada a esta janela. O inventário continua funcionando sem ela.",
-            p.info_sutil,
-            p.info_borda,
-            p.info,
+            Tom::Info,
         );
         botao_de_parear(ui, pareamento, true, pedidos);
         return;
@@ -1008,14 +1004,7 @@ pub fn pagina_da_estacao(
     let p = tema::paleta(ui.ctx());
     let estacoes = est.estacoes().unwrap_or_default();
     let Some(e) = estacoes.iter().find(|e| &e.alvo == alvo) else {
-        componentes::aviso(
-            ui,
-            "help",
-            "Estação desconhecida nesta cópia.",
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
-        );
+        componentes::aviso(ui, "help", "Estação desconhecida nesta cópia.", Tom::Aviso);
         return;
     };
     let alteracoes: Vec<Alteracao> = est
@@ -1135,14 +1124,7 @@ pub fn pagina_da_estacao(
                 .cloned()
                 .collect();
             if alteracoes.is_empty() {
-                componentes::aviso(
-                    ui,
-                    "info",
-                    "Nenhuma alteração desta estação.",
-                    p.info_sutil,
-                    p.info_borda,
-                    p.info,
-                );
+                componentes::aviso(ui, "info", "Nenhuma alteração desta estação.", Tom::Info);
             } else {
                 desenhar_tabela(
                     ui,
@@ -1181,9 +1163,7 @@ pub fn pagina_da_alteracao(
             ui,
             "help",
             "Alteração não encontrada nesta estação.",
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
         return;
     };
@@ -1215,9 +1195,7 @@ pub fn pagina_da_alteracao(
                 "O servidor recusou. {} Fica aqui até você refazer ou descartar.",
                 a.recusa.as_ref().map(|r| r.motivo.as_str()).unwrap_or("")
             ),
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
     }
     ui.add_space(8.0);
@@ -1314,7 +1292,6 @@ pub fn aba_alteracoes_do_item(
     vista: &mut Vista,
     pedidos: &mut Vec<Pedido>,
 ) {
-    let p = tema::paleta(ui.ctx());
     let lista = est
         .and_then(|e| e.alteracoes_do_item(alvo).ok())
         .unwrap_or_default();
@@ -1323,9 +1300,7 @@ pub fn aba_alteracoes_do_item(
             ui,
             "info",
             "Nenhuma alteração desta movimentação nesta estação. Mudar categoria fica na aba Livro-caixa do Ribbon.",
-            p.info_sutil,
-            p.info_borda,
-            p.info,
+            Tom::Info,
         );
         return;
     }

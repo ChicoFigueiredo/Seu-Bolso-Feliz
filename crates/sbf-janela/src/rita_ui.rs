@@ -13,6 +13,7 @@
 //! - Chaves e endereços ficam no Chaveiro ([`sbf_rita::GuardaDeProvedores`]); nada disso, nem
 //!   texto de documento, vai a log.
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -709,7 +710,7 @@ impl RitaUi {
                     .on_hover_text(&ch.resultado);
                 }
                 Balao::Aviso(t) => {
-                    componentes::aviso(ui, "warning", t, p.aviso_sutil, p.aviso_borda, p.aviso);
+                    componentes::aviso(ui, "warning", t, Tom::Aviso);
                 }
             }
             ui.add_space(4.0);
@@ -822,7 +823,7 @@ fn cartao_do_rascunho(ui: &mut Ui, k: &mut Cartao, acoes: &mut Vec<AcaoDeRita>) 
             ui.label(RichText::new(&k.pre_teste.motivo).size(12.5).color(p.aviso));
         }
         if let Some(e) = &k.erro {
-            componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", e, Tom::Perigo);
         }
         ui.add_space(4.0);
         match k.estado {
@@ -866,9 +867,7 @@ fn botoes_do_cartao(ui: &mut Ui, k: &mut Cartao, acoes: &mut Vec<AcaoDeRita>) {
                 "O pré-teste mostrou que este padrão {}. Ativar mesmo assim?",
                 motivos.join("; ")
             ),
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
         ui.horizontal(|ui| {
             if ui.button("Ativar mesmo assim").clicked() {

@@ -2,6 +2,7 @@
 //! gráfico por ciclo quando faz sentido, abas com tudo o que se liga ao item e a aba
 //! Rastro. Tipo de fatia futura: a página com o selo e o motivo.
 
+use bancada_casca::Tom;
 use std::collections::HashMap;
 
 use egui::{
@@ -413,9 +414,7 @@ pub fn desenhar(
                 ui,
                 "error",
                 &format!("Não deu para ler {alvo}: {e}"),
-                p.perigo_sutil,
-                p.borda,
-                p.perigo,
+                Tom::Perigo,
             );
             return;
         }
@@ -425,9 +424,7 @@ pub fn desenhar(
             ui,
             "help",
             &format!("{} não encontrado: {}", alvo.tipo.singular(), alvo.chave),
-            p.aviso_sutil,
-            p.aviso_borda,
-            p.aviso,
+            Tom::Aviso,
         );
         return;
     };
@@ -589,13 +586,13 @@ pub fn desenhar(
 
     let Some(a) = abas.get(escolhida) else { return };
     if let Some(m) = &a.motivo {
-        componentes::aviso(ui, "info", m, p.info_sutil, p.info_borda, p.info);
+        componentes::aviso(ui, "info", m, Tom::Info);
         return;
     }
     match &a.conteudo {
         ConteudoDaAba::Rastro => match leitor.rastro(alvo) {
             Ok(r) => desenhar_rastro(ui, alvo, &item.rotulo, &r, contexto.ligacoes, pedidos),
-            Err(e) => componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo),
+            Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
         },
         ConteudoDaAba::Arquivo => {
             // PageUp/PageDown só no centro e sem campo de texto em foco.
@@ -606,7 +603,7 @@ pub fn desenhar(
         }
         ConteudoDaAba::Texto => match leitor.texto(alvo) {
             Ok(t) => texto_extraido(ui, t.as_deref()),
-            Err(e) => componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo),
+            Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
         },
         ConteudoDaAba::Alteracoes => crate::dinheiro::aba_alteracoes_do_item(
             ui,
@@ -1107,7 +1104,7 @@ pub fn desenhar_total(
         serde_json::to_string(pedido).unwrap_or_default()
     );
     if let Err(e) = tabela_em_pedacos(ui, leitor, pedido, &chave, vista, pedidos, None, false) {
-        componentes::aviso(ui, "error", &e, p.perigo_sutil, p.borda, p.perigo);
+        componentes::aviso(ui, "error", &e, Tom::Perigo);
     }
 }
 

@@ -6,6 +6,7 @@
 //! um chaveiro de mentira. O login e a lista de rótulos rodam numa thread: a interface só
 //! espia o canal. Nenhum segredo é mostrado: o campo do secret é mascarado e **só substitui**.
 
+use bancada_casca::Tom;
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 use std::time::{Duration, Instant};
@@ -476,9 +477,9 @@ impl EmailUi {
         }
         if let Some((t, erro)) = self.aviso.clone() {
             if erro {
-                componentes::aviso(ui, "error", &t, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", &t, Tom::Perigo);
             } else {
-                componentes::aviso(ui, "help", &t, p.info_sutil, p.info_borda, p.info);
+                componentes::aviso(ui, "help", &t, Tom::Info);
             }
             ui.add_space(6.0);
         }
@@ -662,9 +663,7 @@ impl EmailUi {
                         "A autorização do {} venceu ou foi revogada. Entre de novo para voltar a coletar.",
                         l.conta.tipo.rotulo()
                     ),
-                    p.perigo_sutil,
-                    p.borda,
-                    p.perigo,
+                    Tom::Perigo,
                 );
             } else if l.estado.situacao == SituacaoDaConexao::NaoConectada {
                 let entrar_no = format!("Entrar no {}", l.conta.tipo.rotulo());
@@ -676,7 +675,7 @@ impl EmailUi {
                     )
                 };
                 let texto = texto.as_str();
-                componentes::aviso(ui, "help", texto, p.info_sutil, p.info_borda, p.info);
+                componentes::aviso(ui, "help", texto, Tom::Info);
             }
             ui.add_space(4.0);
             ui.horizontal(|ui| {

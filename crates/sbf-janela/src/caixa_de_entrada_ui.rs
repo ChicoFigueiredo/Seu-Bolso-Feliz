@@ -3,6 +3,7 @@
 //! `caixa_de_entrada.pendentes`; quem aplica é [`crate::Janela::tique_da_caixa_de_entrada`].
 //! O estado e as regras estão em [`crate::caixa_de_entrada`].
 
+use bancada_casca::Tom;
 use egui::{Align, Layout, RichText, Sense, Ui};
 use egui_extras::{Column, TableBuilder};
 use sbf_inventario::caixa_de_entrada::{Canal, Entrada, Situacao};
@@ -230,8 +231,7 @@ fn acoes(ui: &mut Ui, caixa: &EstadoDaCaixaDeEntrada, pendentes: &mut Vec<Pedido
 
 fn erro(ui: &mut Ui, caixa: &EstadoDaCaixaDeEntrada) {
     if let Some(e) = &caixa.erro {
-        let p = tema::paleta(ui.ctx());
-        componentes::aviso(ui, "error", e, p.perigo_sutil, p.borda, p.perigo);
+        componentes::aviso(ui, "error", e, Tom::Perigo);
         ui.add_space(4.0);
     }
 }

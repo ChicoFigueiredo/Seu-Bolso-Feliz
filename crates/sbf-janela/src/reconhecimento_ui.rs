@@ -2,6 +2,7 @@
 //! "Reconhecimento" do dock, com um cartão por arquivo. O estado e as regras estão em
 //! [`crate::reconhecimento`]; aqui só se desenha e se juntam os cliques.
 
+use bancada_casca::Tom;
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -83,7 +84,7 @@ impl Janela {
             && !self.reconhecimento.ligado()
         {
             ui.add_space(4.0);
-            componentes::aviso(ui, "error", &m.texto, p.perigo_sutil, p.borda, p.perigo);
+            componentes::aviso(ui, "error", &m.texto, Tom::Perigo);
         }
         let ocupado = self.reconhecimento.ocupado();
         let regras_ligadas = self.regras.ligada();
@@ -322,7 +323,7 @@ fn cartao(
             }
             SituacaoDoCartao::Falhou(m) => {
                 ui.add_space(4.0);
-                componentes::aviso(ui, "error", m, p.perigo_sutil, p.borda, p.perigo);
+                componentes::aviso(ui, "error", m, Tom::Perigo);
             }
             SituacaoDoCartao::Cancelado => {
                 pequeno(ui, "Cancelado.", p.tinta_suave);
@@ -638,7 +639,7 @@ fn sugestao(
     if let Some((k, erro)) = &c.erro_de_sugestao
         && *k == s
     {
-        componentes::aviso(ui, "error", erro, p.perigo_sutil, p.borda, p.perigo);
+        componentes::aviso(ui, "error", erro, Tom::Perigo);
     }
     if c.automaticas.contains(&s) {
         ui.horizontal_wrapped(|ui| {

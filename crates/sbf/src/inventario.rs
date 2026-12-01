@@ -467,9 +467,7 @@ impl eframe::App for AppDoInventario {
                                             "Antes, uma cópia do banco vai para {}",
                                             copia.display()
                                         ),
-                                        p.info_sutil,
-                                        p.info_borda,
-                                        p.info,
+                                        bancada_casca::Tom::Info,
                                     );
                                 }
                                 if let Some(e) = erro {
@@ -477,9 +475,7 @@ impl eframe::App for AppDoInventario {
                                         ui,
                                         "error",
                                         e,
-                                        p.perigo_sutil,
-                                        p.borda,
-                                        p.perigo,
+                                        bancada_casca::Tom::Perigo,
                                     );
                                 }
                                 ui.add_space(10.0);

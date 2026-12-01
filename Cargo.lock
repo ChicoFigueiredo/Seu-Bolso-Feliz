@@ -547,6 +547,7 @@ dependencies = [
 [[package]]
 name = "bancada-armazem"
 version = "0.1.0"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=ae735f96a77745c7c9e1f790d29cf2ca2fab7358#ae735f96a77745c7c9e1f790d29cf2ca2fab7358"
 dependencies = [
  "rusqlite",
  "serde",
@@ -556,11 +557,13 @@ dependencies = [
 [[package]]
 name = "bancada-casca"
 version = "0.1.0"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=ae735f96a77745c7c9e1f790d29cf2ca2fab7358#ae735f96a77745c7c9e1f790d29cf2ca2fab7358"
 dependencies = [
  "eframe",
  "egui",
  "egui_tiles",
  "fluent-bundle",
+ "png",
  "serde",
  "serde_json",
  "unic-langid",
@@ -569,6 +572,7 @@ dependencies = [
 [[package]]
 name = "bancada-navegador"
 version = "0.1.0"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=ae735f96a77745c7c9e1f790d29cf2ca2fab7358#ae735f96a77745c7c9e1f790d29cf2ca2fab7358"
 dependencies = [
  "bancada-segredos",
  "base64 0.22.1",
@@ -585,6 +589,7 @@ dependencies = [
 [[package]]
 name = "bancada-rede"
 version = "0.1.0"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=ae735f96a77745c7c9e1f790d29cf2ca2fab7358#ae735f96a77745c7c9e1f790d29cf2ca2fab7358"
 dependencies = [
  "bancada-armazem",
  "bancada-segredos",
@@ -602,6 +607,7 @@ dependencies = [
 [[package]]
 name = "bancada-segredos"
 version = "0.1.0"
+source = "git+https://github.com/ChicoFigueiredo/bancada?rev=ae735f96a77745c7c9e1f790d29cf2ca2fab7358#ae735f96a77745c7c9e1f790d29cf2ca2fab7358"
 dependencies = [
  "argon2",
  "chacha20poly1305",

@@ -549,14 +549,14 @@ fn a_aba_arquivo_mostra_o_email_com_o_anexo() {
     let eml = b.achado_chamado("cobranca-condominio-kappa.eml");
     bancada_casca::abrir(&b.ctx, sbf_janela::Destino::Item(eml.clone()).rota());
     b.quadro();
-    let texto = b.ate(Duration::from_secs(5), |b| {
+    b.ate(Duration::from_secs(5), |b| {
         b.casca.app.janela().previas.resumo(&eml.chave).is_some()
     });
-    let texto = if texto.contains("Anexos") {
-        texto
-    } else {
-        b.quadro()
-    };
+    // Mais um quadro depois de o resumo chegar. O cabeçalho do e-mail é uma `egui::Grid`,
+    // que no primeiro desenho fica invisível e pede outra passada; se o resumo chega entre as
+    // duas passadas do quadro em que a página abre (a outra Grid da página já gastou o
+    // pedido), a passada final sai sem o cabeçalho. No quadro seguinte ele já está medido.
+    let texto = b.quadro();
     for esperado in [
         "Arquivo",
         "Boleto do condomínio · dezembro",

@@ -15,6 +15,7 @@
 //! - **Pluggy** e **pastas do worker**: só o estado, lido do que já existe no inventário e em
 //!   `worker.json` (nada é consultado na rede).
 
+use bancada_casca::Tom;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
@@ -401,9 +402,9 @@ impl Conexoes {
             .show(ui, |ui| {
                 if let Some((t, erro)) = &self.aviso {
                     if *erro {
-                        componentes::aviso(ui, "error", t, p.perigo_sutil, p.borda, p.perigo);
+                        componentes::aviso(ui, "error", t, Tom::Perigo);
                     } else {
-                        componentes::aviso(ui, "help", t, p.info_sutil, p.info_borda, p.info);
+                        componentes::aviso(ui, "help", t, Tom::Info);
                     }
                     ui.add_space(6.0);
                 }
@@ -522,9 +523,7 @@ impl Conexoes {
                     ui,
                     "terminal",
                     "Rode `sbf telegram entrar` no terminal (número, código do app e, se houver, a senha de duas etapas).",
-                    p.aviso_sutil,
-                    p.aviso_borda,
-                    p.aviso,
+                    Tom::Aviso,
                 );
             }
             ui.add_space(4.0);
