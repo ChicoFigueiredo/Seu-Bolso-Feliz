@@ -1380,7 +1380,7 @@ mod testes {
         assert_eq!(ids.len(), 1 + 1 + 9, "{ids:?}");
         assert_eq!(*ids.last().unwrap(), "ciclo-2026-11");
         assert_eq!(ids[1], "propostas");
-        assert!(ids[0].starts_with("ocorrencia-"));
+        assert!(ids[0].starts_with("oc-"));
         assert!(telas.to_string().contains("Diarista"));
         // O banco e a pasta ficaram exatamente como estavam (nem `-wal` nem `-shm` sobraram).
         let depois = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
