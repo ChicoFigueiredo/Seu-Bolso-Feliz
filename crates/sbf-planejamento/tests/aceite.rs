@@ -8,8 +8,8 @@ use sbf_planejamento::{
     Alteracao, Autor, Banco, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data, DiaDeCorte,
     ErroDoPlanejamento, Escopo, EstadoDaOcorrencia, EstadoDaProposta, Excecao, Filtro, Fonte,
     FonteDeSaldos, Frequencia, HORIZONTE_MESES, IdOcorrencia, MudancaDeVersao, Natureza,
-    NovoRecorrente, Ocorrencia, OrigemImportada, Periodo, Planejamento, PlanejamentoSqlite, Prazo,
-    Saldo, SemSaldos, Sentido, Versao,
+    NovoRecorrente, Ocorrencia, OrigemDoPagamento, OrigemImportada, Periodo, Planejamento,
+    PlanejamentoSqlite, Prazo, Saldo, SemSaldos, Sentido, Versao,
 };
 
 const HOJE: Data = Data {
@@ -208,20 +208,38 @@ fn ocorrencia(
 
 fn pago_informado(s: &mut PlanejamentoSqlite, id: &str, ano: i32, m: u8, valor: i64) {
     s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: IdOcorrencia {
+                recorrente: id.into(),
+                competencia: comp(ano, m),
+                parcela: None,
+            },
+            valor: Centavos(valor),
+            data: dia(ano, m, 5),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pago informado");
+}
+
+fn valor_so_deste_mes(s: &mut PlanejamentoSqlite, id: &str, ano: i32, m: u8, valor: i64) {
+    s.aplicar(
         Alteracao::Excecao {
             ocorrencia: IdOcorrencia {
                 recorrente: id.into(),
                 competencia: comp(ano, m),
                 parcela: None,
             },
-            excecao: Excecao::PagoInformado {
+            excecao: Excecao::ValorSoDesteMes {
                 valor: Centavos(valor),
-                data: None,
             },
         },
         Autor::Usuario,
     )
-    .expect("pago informado");
+    .expect("valor só deste mês");
 }
 
 fn pausar(s: &mut PlanejamentoSqlite, id: &str, desde: Competencia, ate: Option<Competencia>) {
@@ -868,12 +886,13 @@ fn ac_24_quarenta_e_oito_parcelas_geram_quarenta_e_oito_ocorrencias() {
     );
     // Pago informado de uma parcela leva o número da parcela.
     s.aplicar(
-        Alteracao::Excecao {
+        Alteracao::InformarPagamento {
             ocorrencia: IdOcorrencia::de_texto(&format!("{id}:2026-11:p1")).expect("id"),
-            excecao: Excecao::PagoInformado {
-                valor: Centavos(120_000),
-                data: None,
-            },
+            valor: Centavos(120_000),
+            data: dia(2026, 11, 5),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
         },
         Autor::Usuario,
     )
@@ -1380,8 +1399,8 @@ fn ac_09_adiar_muda_o_vencimento_sem_sumir_e_adiar_sem_data_continua_devida() {
 fn desfazer_excecao_devolve_a_regra_e_substituir_nao_ressuscita_a_antiga() {
     let mut s = servico();
     let id = criar(&mut s, streaming());
-    pago_informado(&mut s, &id, 2026, 10, 1000);
-    pago_informado(&mut s, &id, 2026, 10, 3500); // substitui a anterior
+    valor_so_deste_mes(&mut s, &id, 2026, 10, 1000);
+    valor_so_deste_mes(&mut s, &id, 2026, 10, 2000); // substitui a anterior
     let excecoes = s.excecoes(&id).expect("exceções");
     assert_eq!(excecoes.len(), 2);
     assert_eq!(excecoes.iter().filter(|e| !e.desfeita).count(), 1);
@@ -1398,6 +1417,11 @@ fn desfazer_excecao_devolve_a_regra_e_substituir_nao_ressuscita_a_antiga() {
         o.estado,
         EstadoDaOcorrencia::EmAtraso,
         "voltou ao que a regra diz"
+    );
+    assert_eq!(
+        o.previsto,
+        Some(Centavos(3500)),
+        "nem a antiga nem a nova: a regra"
     );
     assert!(matches!(
         s.aplicar(
@@ -1651,7 +1675,7 @@ fn cada_alteracao_grava_uma_linha_de_historico_com_a_alteracao_em_json() {
     pago_informado(&mut s, &id, 2026, 10, 3500);
     let h = s.historico(Some(&id), 10).expect("histórico");
     assert_eq!(h.len(), 3);
-    assert!(h[0].resumo.contains("Informou pago"));
+    assert!(h[0].resumo.contains("Informou um pagamento"));
     assert!(h[1].alteracao.contains("\"tipo\":\"pausar\""));
     assert!(h[2].alteracao.contains("\"tipo\":\"criar_recorrente\""));
     assert!(
@@ -1670,6 +1694,7 @@ fn o_historico_so_aceita_insert_e_nada_de_fato_e_apagado() {
     let mut s = servico();
     let id = criar(&mut s, streaming());
     pago_informado(&mut s, &id, 2026, 10, 3500);
+    valor_so_deste_mes(&mut s, &id, 2026, 11, 2000);
     pausar(&mut s, &id, comp(2027, 1), None);
     let c = s.banco.conexao();
     for sql in [
@@ -1677,13 +1702,14 @@ fn o_historico_so_aceita_insert_e_nada_de_fato_e_apagado() {
         "DELETE FROM historico",
         "DELETE FROM recorrentes",
         "DELETE FROM excecoes",
+        "DELETE FROM pagamento_informado",
         "DELETE FROM versoes",
         "DELETE FROM pausas",
     ] {
         assert!(c.execute(sql, []).is_err(), "deveria falhar: {sql}");
     }
     assert!(contagens(&s).iter().all(|n| *n >= 0));
-    assert_eq!(s.historico(None, 10).expect("histórico").len(), 3);
+    assert_eq!(s.historico(None, 10).expect("histórico").len(), 4);
 }
 
 #[test]
@@ -1718,7 +1744,7 @@ fn abrir_cria_o_arquivo_com_permissao_0600_e_os_dados_sobrevivem() {
         & 0o777;
     assert_eq!(modo, 0o600);
     let banco = Banco::abrir(&caminho).expect("reabrir");
-    assert_eq!(banco.versao_do_esquema().expect("versão"), 9);
+    assert_eq!(banco.versao_do_esquema().expect("versão"), 10);
     let s = PlanejamentoSqlite::novo(banco, Box::new(SemSaldos));
     assert!(s.recorrente(&id).expect("ler").is_some());
 }
@@ -1932,9 +1958,10 @@ fn inicio_gravado_como_competencia_vira_o_dia_1_na_migracao() {
              DROP TABLE contas_do_planejamento; DROP TABLE assinaturas;
              ALTER TABLE conciliacoes DROP COLUMN desfeita;
              ALTER TABLE conciliacoes DROP COLUMN autor;
-             ALTER TABLE conciliacoes DROP COLUMN sem_automatico;",
+             ALTER TABLE conciliacoes DROP COLUMN sem_automatico;
+             DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver;",
         )
-        .expect("desfaz as migrações 4 a 9");
+        .expect("desfaz as migrações 4 a 10");
         c.pragma_update(None, "user_version", 2_i64)
             .expect("versão");
     }
@@ -2016,8 +2043,11 @@ fn migracao_9_soma_o_apelido_da_conta_sem_perder_o_par() {
         )
         .expect("ligar");
         let c = s.banco.conexao();
-        c.execute_batch("ALTER TABLE contas_do_planejamento DROP COLUMN apelido_da_conta;")
-            .expect("volta ao esquema 8");
+        c.execute_batch(
+            "ALTER TABLE contas_do_planejamento DROP COLUMN apelido_da_conta;
+             DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver;",
+        )
+        .expect("volta ao esquema 8");
         c.pragma_update(None, "user_version", 8_i64)
             .expect("versão");
     }
@@ -2025,7 +2055,7 @@ fn migracao_9_soma_o_apelido_da_conta_sem_perder_o_par() {
         Banco::abrir(&caminho).expect("reabrir"),
         Box::new(SemSaldos),
     );
-    assert_eq!(s.banco.versao_do_esquema().expect("versão"), 9);
+    assert_eq!(s.banco.versao_do_esquema().expect("versão"), 10);
     let contas = s.contas().expect("contas");
     assert_eq!(contas.len(), 1);
     assert_eq!(

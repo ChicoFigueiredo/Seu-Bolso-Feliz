@@ -55,7 +55,7 @@ pub(crate) fn calcular(
     for o in contam {
         let previsto = o.previsto.unwrap_or(zero);
         let falta = o.falta().unwrap_or(zero);
-        if o.previsto.is_none() || o.pago_informado.is_some() && o.conciliado.is_none() {
+        if o.previsto.is_none() || o.a_conferir().0 > 0 {
             r.a_conferir += 1;
         }
         let paga = matches!(

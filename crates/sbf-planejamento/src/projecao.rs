@@ -9,7 +9,8 @@ use crate::banco::{Seguida, valor_seguido};
 use crate::modelo::Calculado;
 use crate::{
     CalculoDaOcorrencia, Certeza, Competencia, Conciliacao, Data, EstadoDaOcorrencia, Excecao,
-    ExcecaoGravada, Frequencia, IdOcorrencia, Natureza, Ocorrencia, Prazo, Recorrente, Versao,
+    ExcecaoGravada, Frequencia, IdOcorrencia, Natureza, Ocorrencia, PagamentoInformado, Prazo,
+    Recorrente, Versao,
 };
 
 /// A versão vigente numa competência: a de maior `desde` que ainda não passou dela.
@@ -50,6 +51,8 @@ fn passo_em_meses(frequencia: &Frequencia) -> i32 {
 pub(crate) struct Apoio<'a> {
     pub seguidas: &'a [Seguida],
     pub calculados: Option<&'a HashMap<Competencia, Calculado>>,
+    /// Os pagamentos informados vivos do recorrente (D6): o pago informado é a soma deles.
+    pub pagamentos: &'a [PagamentoInformado],
 }
 
 /// As exceções e conciliações de um recorrente, indexadas por ocorrência.
@@ -58,6 +61,8 @@ struct Contexto<'a> {
     inicio: Option<Data>,
     excecoes: HashMap<&'a IdOcorrencia, Vec<&'a ExcecaoGravada>>,
     conciliacoes: HashMap<&'a IdOcorrencia, Vec<&'a Conciliacao>>,
+    /// A soma dos pagamentos informados vivos de cada ocorrência.
+    pagamentos: HashMap<&'a IdOcorrencia, crate::Centavos>,
     /// Desconto em folha que segue a rubrica: o valor que a composição vigente dá a ele.
     seguidas: &'a [Seguida],
     /// O previsto que o Cálculo do modelo deu a cada competência.
@@ -86,10 +91,19 @@ impl<'a> Contexto<'a> {
         {
             por_conciliacao.entry(&c.ocorrencia).or_default().push(c);
         }
+        let mut pagamentos: HashMap<&IdOcorrencia, crate::Centavos> = HashMap::new();
+        for p in apoio
+            .pagamentos
+            .iter()
+            .filter(|p| !p.desfeito && p.ocorrencia.recorrente == recorrente.id)
+        {
+            *pagamentos.entry(&p.ocorrencia).or_default() += p.valor;
+        }
         Contexto {
             inicio,
             excecoes: por_excecao,
             conciliacoes: por_conciliacao,
+            pagamentos,
             seguidas: apoio.seguidas,
             calculados: apoio.calculados,
         }
@@ -102,7 +116,6 @@ struct Decisoes {
     adiar: Option<Option<Data>>,
     dispensada: bool,
     valor_so_deste_mes: Option<crate::Centavos>,
-    pago_informado: Option<crate::Centavos>,
 }
 
 fn decisoes(excecoes: &[&ExcecaoGravada]) -> Decisoes {
@@ -112,7 +125,9 @@ fn decisoes(excecoes: &[&ExcecaoGravada]) -> Decisoes {
             Excecao::Adiar { nova_data } => d.adiar = Some(*nova_data),
             Excecao::Dispensar { .. } => d.dispensada = true,
             Excecao::ValorSoDesteMes { valor } => d.valor_so_deste_mes = Some(*valor),
-            Excecao::PagoInformado { valor, .. } => d.pago_informado = Some(*valor),
+            // Legado do esquema 9: a migração 10 o converteu em pagamentos informados e a
+            // exceção deixou de valer (ADR-012: uma implementação viva).
+            Excecao::PagoInformado { .. } => {}
             // Quem a usa é o Cálculo (a quantidade vai ao script); aqui não muda o estado.
             Excecao::QuantidadeSoDesteMes { .. } => {}
         }
@@ -278,7 +293,8 @@ fn ocorrencia_em(
     };
 
     let motivo_da_supressao = supressao(rec, c);
-    let tem_pago = decisoes.pago_informado.is_some() || conciliado.is_some();
+    let pago_informado = contexto.pagamentos.get(&id).copied();
+    let tem_pago = pago_informado.is_some() || conciliado.is_some();
     let estado = if let (Some(s), false) = (motivo_da_supressao, tem_pago) {
         s
     } else {
@@ -288,6 +304,7 @@ fn ocorrencia_em(
         estado_da(
             &decisoes,
             previsto,
+            pago_informado,
             conciliado,
             vencimento,
             hoje,
@@ -307,7 +324,7 @@ fn ocorrencia_em(
         previsto,
         certeza: versao.certeza,
         fonte: versao.fonte,
-        pago_informado: decisoes.pago_informado,
+        pago_informado,
         conciliado,
         estado,
         parcela,
@@ -338,25 +355,37 @@ fn supressao(rec: &Recorrente, c: Competencia) -> Option<EstadoDaOcorrencia> {
         .then_some(EstadoDaOcorrencia::SuprimidaPorPausa)
 }
 
+/// O maior entre o pago informado e o conciliado (D7), quando há algum.
+fn maior_pago(
+    informado: Option<crate::Centavos>,
+    conciliado: Option<crate::Centavos>,
+) -> Option<crate::Centavos> {
+    match (informado, conciliado) {
+        (Some(i), Some(c)) => Some(i.max(c)),
+        (i, c) => i.or(c),
+    }
+}
+
 fn estado_da(
     d: &Decisoes,
     previsto: Option<crate::Centavos>,
+    pago_informado: Option<crate::Centavos>,
     conciliado: Option<crate::Centavos>,
     vencimento: Data,
     hoje: Data,
     pode_atrasar: bool,
 ) -> EstadoDaOcorrencia {
-    let menor_que_o_previsto = |pago: crate::Centavos| previsto.is_some_and(|p| pago < p);
-    if let Some(c) = conciliado {
-        return if menor_que_o_previsto(c) {
-            EstadoDaOcorrencia::Parcial
-        } else {
+    // O que conta como pago é o maior entre o informado e o conciliado (D7): o informado não
+    // se soma ao conciliado, nem o desconta duas vezes.
+    if let Some(p) = maior_pago(pago_informado, conciliado) {
+        if previsto.is_some_and(|previsto| p < previsto) {
+            return EstadoDaOcorrencia::Parcial;
+        }
+        // Conciliada só quando o banco cobre o previsto; do contrário, o que passa do
+        // conciliado ainda está a conferir.
+        let banco_cobre = conciliado.is_some_and(|c| previsto.is_none_or(|previsto| c >= previsto));
+        return if banco_cobre {
             EstadoDaOcorrencia::Conciliada
-        };
-    }
-    if let Some(p) = d.pago_informado {
-        return if menor_que_o_previsto(p) {
-            EstadoDaOcorrencia::Parcial
         } else {
             EstadoDaOcorrencia::PagoInformado
         };
@@ -375,9 +404,10 @@ fn estado_da(
 
 /// Atalhos de leitura que o serviço e os testes usam.
 impl Ocorrencia {
-    /// O pago que conta: a conciliação, que é o fato, antes do pago informado.
+    /// O pago que conta (D7): o maior entre o pago informado e o conciliado. O informado não
+    /// se soma ao conciliado.
     pub fn pago(&self) -> Option<crate::Centavos> {
-        self.conciliado.or(self.pago_informado)
+        maior_pago(self.pago_informado, self.conciliado)
     }
 
     pub fn suprimida(&self) -> bool {
@@ -387,24 +417,35 @@ impl Ocorrencia {
         )
     }
 
-    /// Quanto ainda falta pagar (0 quando paga, dispensada ou suprimida; o previsto inteiro
-    /// quando nada foi pago; `None` sem valor previsto e sem pago).
+    /// Quanto ainda falta pagar (D7): `max(0, previsto − max(informado, conciliado))`. É 0
+    /// quando dispensada ou suprimida; o previsto inteiro quando nada foi pago; `None` sem
+    /// valor previsto e sem pago. Nunca negativo: pagar a mais deixa a falta em 0.
     pub fn falta(&self) -> Option<crate::Centavos> {
         use crate::Centavos;
-        match self.estado {
-            EstadoDaOcorrencia::Conciliada
-            | EstadoDaOcorrencia::PagoInformado
-            | EstadoDaOcorrencia::Dispensada
-            | EstadoDaOcorrencia::SuprimidaPorPausa
-            | EstadoDaOcorrencia::SuprimidaPorCancelamento => Some(Centavos(0)),
-            EstadoDaOcorrencia::Parcial => match (self.previsto, self.pago()) {
-                (Some(p), Some(pago)) => Some(p - pago),
-                _ => None,
-            },
-            EstadoDaOcorrencia::Prevista
-            | EstadoDaOcorrencia::EmAtraso
-            | EstadoDaOcorrencia::Adiada => self.previsto,
+        if self.suprimida() || self.estado == EstadoDaOcorrencia::Dispensada {
+            return Some(Centavos(0));
         }
+        match (self.previsto, self.pago()) {
+            (Some(previsto), Some(pago)) => Some(Centavos((previsto.0 - pago.0).max(0))),
+            (Some(previsto), None) => Some(previsto),
+            (None, Some(_)) => Some(Centavos(0)),
+            (None, None) => None,
+        }
+    }
+
+    /// Quanto do pago informado ainda espera o banco (D7, "informados, a conferir"):
+    /// `max(0, min(previsto, informado) − conciliado)`. Sem previsto, vale o informado. Zero
+    /// sem pago informado, ou quando o conciliado já o cobre: o mesmo dinheiro não conta duas
+    /// vezes.
+    pub fn a_conferir(&self) -> crate::Centavos {
+        let Some(informado) = self.pago_informado else {
+            return crate::Centavos(0);
+        };
+        let ate = self
+            .previsto
+            .map_or(informado, |previsto| previsto.min(informado));
+        let conciliado = self.conciliado.unwrap_or_default();
+        crate::Centavos((ate.0 - conciliado.0).max(0))
     }
 
     /// Falta pagar e já passou do vencimento (em atraso, ou parcial vencida).
@@ -497,12 +538,45 @@ mod testes {
         }
     }
 
-    fn pago(c: Competencia, valor: i64) -> ExcecaoGravada {
-        excecao(
-            c,
-            Excecao::PagoInformado {
-                valor: Centavos(valor),
-                data: None,
+    /// Um pagamento informado vivo da ocorrência de `c`.
+    fn pago(c: Competencia, valor: i64) -> PagamentoInformado {
+        PagamentoInformado {
+            id: format!("p{c}-{valor}"),
+            ocorrencia: IdOcorrencia {
+                recorrente: "rec".into(),
+                competencia: c,
+                parcela: None,
+            },
+            valor: Centavos(valor),
+            data: c.dia(5),
+            prova: None,
+            ordem: None,
+            origem: crate::OrigemDoPagamento::Manual,
+            autor: Autor::Usuario,
+            criado_em: "2026-11-01T00:00:00Z".into(),
+            desfeito: false,
+        }
+    }
+
+    /// Projeta de `de` a `ate` com pagamentos informados e conciliações.
+    fn proj_com(
+        r: &Recorrente,
+        pagamentos: &[PagamentoInformado],
+        conciliacoes: &[Conciliacao],
+        de: Competencia,
+        ate: Competencia,
+        inicio: Option<Data>,
+    ) -> Vec<Ocorrencia> {
+        projetar_competencias_seguindo(
+            r,
+            &[],
+            conciliacoes,
+            (0..=de.meses_ate(ate)).map(|i| de.somar_meses(i)),
+            HOJE,
+            inicio,
+            Apoio {
+                pagamentos,
+                ..Apoio::default()
             },
         )
     }
@@ -691,7 +765,7 @@ mod testes {
             ate: None,
             motivo: "x".into(),
         });
-        let e = [pago(comp(2026, 12), 3500)];
+        let p = [pago(comp(2026, 12), 3500)];
         let c = [Conciliacao {
             ocorrencia: IdOcorrencia {
                 recorrente: "rec".into(),
@@ -703,7 +777,7 @@ mod testes {
             data: Data::nova(2027, 1, 5).expect("data"),
             confirmada: true,
         }];
-        let o = projetar(&r, &e, &c, comp(2026, 12), comp(2027, 2), HOJE);
+        let o = proj_com(&r, &p, &c, comp(2026, 12), comp(2027, 2), None);
         use EstadoDaOcorrencia::*;
         assert_eq!(
             o.iter().map(|x| x.estado).collect::<Vec<_>>(),
@@ -780,8 +854,8 @@ mod testes {
     #[test]
     fn estados_pago_parcial_atraso_e_futuro_nao_herda_pago() {
         let r = mensal(5);
-        let e = [pago(comp(2026, 10), 3500), pago(comp(2026, 9), 1000)];
-        let o = proj(&r, &e, comp(2026, 8), comp(2026, 12));
+        let p = [pago(comp(2026, 10), 3500), pago(comp(2026, 9), 1000)];
+        let o = proj_com(&r, &p, &[], comp(2026, 8), comp(2026, 12), None);
         use EstadoDaOcorrencia::*;
         let estados: Vec<_> = o.iter().map(|x| x.estado).collect();
         assert_eq!(
@@ -867,16 +941,127 @@ mod testes {
         // setembro (adiada sem data) segue as regras de sempre; outubro não atrasa.
         assert_eq!(estados, [EmAtraso, Prevista, EmAtraso, Prevista]);
         // Pago informado antes do início continua valendo.
-        let e = [pago(comp(2026, 10), 3500)];
-        let o = projetar_desde(
+        let p = [pago(comp(2026, 10), 3500)];
+        let o = proj_com(
             &r,
-            &e,
+            &p,
             &[],
             comp(2026, 10),
             comp(2026, 10),
-            HOJE,
             Some(Data::nova(2026, 11, 1).expect("data")),
         );
         assert_eq!(o[0].estado, PagoInformado);
+    }
+
+    #[test]
+    fn pagamentos_informados_somam_e_desfeito_nao_conta() {
+        let r = mensal(5);
+        let mut desfeito = pago(comp(2026, 12), 999);
+        desfeito.desfeito = true;
+        let p = [
+            pago(comp(2026, 12), 1000),
+            pago(comp(2026, 12), 1500),
+            desfeito,
+        ];
+        let o = proj_com(&r, &p, &[], comp(2026, 12), comp(2026, 12), None);
+        assert_eq!(o[0].pago_informado, Some(Centavos(2500)));
+        assert_eq!(o[0].estado, EstadoDaOcorrencia::Parcial);
+        assert_eq!(o[0].falta(), Some(Centavos(1000)));
+        let p = [pago(comp(2026, 12), 1000), pago(comp(2026, 12), 2500)];
+        let o = proj_com(&r, &p, &[], comp(2026, 12), comp(2026, 12), None);
+        assert_eq!(o[0].estado, EstadoDaOcorrencia::PagoInformado);
+        assert_eq!(o[0].falta(), Some(Centavos(0)));
+    }
+
+    #[test]
+    fn excecao_pago_informado_legada_nao_vale_mais() {
+        let r = mensal(5);
+        let e = [excecao(
+            comp(2026, 12),
+            Excecao::PagoInformado {
+                valor: Centavos(3500),
+                data: None,
+            },
+        )];
+        let o = proj(&r, &e, comp(2026, 12), comp(2026, 12));
+        assert_eq!(o[0].pago_informado, None);
+        assert_eq!(o[0].estado, EstadoDaOcorrencia::Prevista);
+    }
+
+    /// Previsto 100, com o informado e o conciliado dados: (estado, falta, a conferir).
+    fn caso(
+        informado: Option<i64>,
+        conciliado: Option<i64>,
+    ) -> (EstadoDaOcorrencia, Option<Centavos>, Centavos) {
+        let r = regra(
+            Prazo::SemFim,
+            vec![versao(comp(2026, 1), 100, Frequencia::Mensal { dia: 5 })],
+        );
+        let c = comp(2026, 12);
+        let p: Vec<_> = informado.map(|v| pago(c, v)).into_iter().collect();
+        let x: Vec<_> = conciliado
+            .map(|v| Conciliacao {
+                ocorrencia: p
+                    .first()
+                    .map_or_else(|| pago(c, 1).ocorrencia, |q| q.ocorrencia.clone()),
+                movimento: "pluggy:txn_x".into(),
+                valor: Centavos(v),
+                data: c.dia(5),
+                confirmada: true,
+            })
+            .into_iter()
+            .collect();
+        let o = proj_com(&r, &p, &x, c, c, None).remove(0);
+        (o.estado, o.falta(), o.a_conferir())
+    }
+
+    #[test]
+    fn informado_nao_conta_duas_vezes_com_o_conciliado() {
+        use EstadoDaOcorrencia::*;
+        // Previsto 100, informado 100, conciliado 100: falta 0 (não −100) e nada a conferir.
+        assert_eq!(
+            caso(Some(100), Some(100)),
+            (Conciliada, Some(Centavos(0)), Centavos(0))
+        );
+        // Informado 100 e conciliado 40: falta 0 e 60 a conferir.
+        assert_eq!(
+            caso(Some(100), Some(40)),
+            (PagoInformado, Some(Centavos(0)), Centavos(60))
+        );
+        // Só conciliado 40: falta 60 e nada a conferir.
+        assert_eq!(
+            caso(None, Some(40)),
+            (Parcial, Some(Centavos(60)), Centavos(0))
+        );
+        // Informado 30 e conciliado 40: o maior vale, e o conciliado já cobre o informado.
+        assert_eq!(
+            caso(Some(30), Some(40)),
+            (Parcial, Some(Centavos(60)), Centavos(0))
+        );
+        // Informado a mais que o previsto: falta 0, e só o previsto fica a conferir.
+        assert_eq!(
+            caso(Some(150), None),
+            (PagoInformado, Some(Centavos(0)), Centavos(100))
+        );
+        assert_eq!(
+            caso(Some(150), Some(40)),
+            (PagoInformado, Some(Centavos(0)), Centavos(60))
+        );
+        // Nada pago: a falta é o previsto inteiro.
+        assert_eq!(
+            caso(None, None),
+            (Prevista, Some(Centavos(100)), Centavos(0))
+        );
+    }
+
+    #[test]
+    fn a_conferir_sem_previsto_usa_o_informado() {
+        let mut r = mensal(5);
+        r.versoes[0].valor = None;
+        let p = [pago(comp(2026, 12), 700)];
+        let o = proj_com(&r, &p, &[], comp(2026, 12), comp(2026, 12), None).remove(0);
+        assert_eq!(o.previsto, None);
+        assert_eq!(o.a_conferir(), Centavos(700));
+        assert_eq!(o.falta(), Some(Centavos(0)));
     }
 }

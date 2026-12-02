@@ -359,6 +359,10 @@ pub enum Excecao {
     ValorSoDesteMes {
         valor: Centavos,
     },
+    /// **Legado (esquema 9).** O pago informado de valor único que substituía o anterior. A
+    /// migração 10 o converteu em [`PagamentoInformado`]; a linha antiga fica no banco e na
+    /// leitura, mas não vale na projeção nem se grava mais: use
+    /// [`Alteracao::InformarPagamento`].
     PagoInformado {
         valor: Centavos,
         data: Option<Data>,
@@ -391,6 +395,79 @@ pub struct Conciliacao {
     pub data: Data,
     /// `false` = sugestão, à espera da confirmação do usuário.
     pub confirmada: bool,
+}
+
+/// De onde veio um pagamento informado.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OrigemDoPagamento {
+    /// O usuário digitou (janela, MCP, Paguei do celular).
+    Manual,
+    /// Uma ordem à Rita.
+    Ordem,
+    /// Um comprovante (documento ou Pix).
+    Comprovante,
+    /// A coluna "Valor Pago" da planilha.
+    Planilha,
+    /// Veio da conversão do antigo pago informado único (esquema 10).
+    Migrado,
+}
+
+impl OrigemDoPagamento {
+    /// O texto gravado no banco e mostrado ao usuário.
+    pub fn texto(self) -> &'static str {
+        match self {
+            OrigemDoPagamento::Manual => "manual",
+            OrigemDoPagamento::Ordem => "ordem",
+            OrigemDoPagamento::Comprovante => "comprovante",
+            OrigemDoPagamento::Planilha => "planilha",
+            OrigemDoPagamento::Migrado => "migrado",
+        }
+    }
+
+    pub fn de_texto(texto: &str) -> Option<OrigemDoPagamento> {
+        Some(match texto {
+            "manual" => OrigemDoPagamento::Manual,
+            "ordem" => OrigemDoPagamento::Ordem,
+            "comprovante" => OrigemDoPagamento::Comprovante,
+            "planilha" => OrigemDoPagamento::Planilha,
+            "migrado" => OrigemDoPagamento::Migrado,
+            _ => return None,
+        })
+    }
+}
+
+/// Um pagamento que o usuário diz ter feito numa ocorrência, sem prova bancária. O pago
+/// informado da ocorrência é a soma dos pagamentos vivos (spec 18, D6). Desfazer um marca
+/// `desfeito`; nada se apaga.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagamentoInformado {
+    pub id: String,
+    pub ocorrencia: IdOcorrencia,
+    /// Sempre positivo.
+    pub valor: Centavos,
+    pub data: Data,
+    /// A prova de onde veio (sha256, `external_ref`, ID do Pix, linha da planilha): a mesma
+    /// prova na mesma ocorrência não conta duas vezes. Nunca vai a Tela nem a log.
+    pub prova: Option<String>,
+    /// A ordem (à Rita) de onde veio.
+    pub ordem: Option<String>,
+    pub origem: OrigemDoPagamento,
+    pub autor: Autor,
+    /// RFC 3339 UTC.
+    pub criado_em: String,
+    pub desfeito: bool,
+}
+
+/// Um item de Para resolver do planejamento: onde o que o usuário informou diverge do que o
+/// banco provou ("não paguei" numa ocorrência que o banco diz que pagou).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemParaResolver {
+    pub id: String,
+    pub ocorrencia: IdOcorrencia,
+    pub motivo: String,
+    /// RFC 3339 UTC.
+    pub criado_em: String,
 }
 
 /// Uma conta do planejamento: o **código da conta** (o nome que a planilha usa, como
@@ -814,6 +891,25 @@ pub enum Autor {
     Regra {
         regra: String,
     },
+    /// O Chico Hub: o usuário tocou "Paguei" ou "Não paguei" no celular (spec 18).
+    Hub,
+    /// A Rita agindo por ordem do usuário (spec 18, D4).
+    Rita,
+}
+
+impl Autor {
+    /// O rótulo curto do Rastro e do histórico.
+    pub fn rotulo(&self) -> &'static str {
+        match self {
+            Autor::Usuario => "usuario",
+            Autor::Importacao => "importacao",
+            Autor::Ia { .. } => "ia",
+            Autor::Mcp => "mcp",
+            Autor::Regra { .. } => "regra",
+            Autor::Hub => "hub",
+            Autor::Rita => "rita",
+        }
+    }
 }
 
 /// Onde a mudança vale.
@@ -1015,6 +1111,21 @@ pub enum Alteracao {
     DefinirApelidoDaConta {
         codigo: String,
         apelido: Option<String>,
+    },
+    /// Soma um pagamento informado à ocorrência (D6). Com `prova`, a mesma prova na mesma
+    /// ocorrência não conta duas vezes: a segunda vez não grava nada.
+    InformarPagamento {
+        ocorrencia: IdOcorrencia,
+        /// Positivo.
+        valor: Centavos,
+        data: Data,
+        prova: Option<String>,
+        ordem: Option<String>,
+        origem: OrigemDoPagamento,
+    },
+    /// Tira só este pagamento informado (exclusão lógica); os outros ficam.
+    DesfazerPagamento {
+        pagamento: String,
     },
     /// Define (ou tira, com `None`) a assinatura de um recorrente.
     DefinirAssinatura {
@@ -1245,6 +1356,21 @@ pub trait Planejamento {
     fn documento_desvinculado(&self, alvo: &AlvoDoDocumento, sha256: &str) -> Resultado<bool> {
         let _ = (alvo, sha256);
         Ok(false)
+    }
+
+    /// Os pagamentos informados vivos da ocorrência (sem os desfeitos), do mais antigo ao mais
+    /// novo. O padrão é nenhum.
+    fn pagamentos_informados(
+        &self,
+        ocorrencia: &IdOcorrencia,
+    ) -> Resultado<Vec<PagamentoInformado>> {
+        let _ = ocorrencia;
+        Ok(Vec::new())
+    }
+
+    /// Os itens de Para resolver ainda abertos. O padrão é nenhum.
+    fn para_resolver(&self) -> Resultado<Vec<ItemParaResolver>> {
+        Ok(Vec::new())
     }
 
     /// As exceções de um recorrente, inclusive as desfeitas (para idempotência e para a aba

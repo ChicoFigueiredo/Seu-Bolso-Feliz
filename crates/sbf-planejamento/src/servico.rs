@@ -203,7 +203,7 @@ fn fotografar(
             excecoes: Vec::new(),
         });
     };
-    let Some((rec, excecoes, conciliacoes)) = carregar_um(c, id)? else {
+    let Some((rec, excecoes, conciliacoes, pagamentos)) = carregar_um(c, id)? else {
         return Ok(Foto {
             ocorrencias: Vec::new(),
             excecoes: Vec::new(),
@@ -240,6 +240,7 @@ fn fotografar(
             Apoio {
                 seguidas: &seguidas,
                 calculados: Some(&calculados),
+                pagamentos: &pagamentos,
             },
         )
     };
@@ -270,6 +271,16 @@ fn recorrente_do_alvo(c: &Connection, alteracao: &Alteracao) -> Resultado<Option
                 |l| l.get(0),
             )
             .optional()?,
+        Alteracao::InformarPagamento { ocorrencia, .. } => Some(ocorrencia.recorrente.clone()),
+        Alteracao::DesfazerPagamento { pagamento } => c
+            .query_row(
+                "SELECT ocorrencia FROM pagamento_informado WHERE id = ?1",
+                params![pagamento],
+                |l| l.get::<_, String>(0),
+            )
+            .optional()?
+            .and_then(|t| crate::IdOcorrencia::de_texto(&t))
+            .map(|o| o.recorrente),
         Alteracao::DefinirComposicao { composicao, .. } => Some(composicao.recorrente.clone()),
         Alteracao::VincularDocumento { alvo, .. } => Some(match alvo {
             crate::AlvoDoDocumento::Recorrente { id } => id.clone(),
@@ -299,7 +310,9 @@ fn inicio_da_simulacao(alteracao: &Alteracao, hoje: Data) -> Competencia {
         Alteracao::Pausar { desde, .. }
         | Alteracao::Retomar { desde, .. }
         | Alteracao::Cancelar { desde, .. } => *desde,
-        Alteracao::Excecao { ocorrencia, .. } => ocorrencia.competencia,
+        Alteracao::Excecao { ocorrencia, .. } | Alteracao::InformarPagamento { ocorrencia, .. } => {
+            ocorrencia.competencia
+        }
         Alteracao::Conciliar { conciliacao } => conciliacao.ocorrencia.competencia,
         Alteracao::CriarRecorrente { recorrente, .. } => recorrente.primeira_versao.desde,
         Alteracao::DefinirParametro { valor, .. } => valor.desde,
@@ -948,6 +961,24 @@ impl Planejamento for PlanejamentoSqlite {
 
     fn excecoes_do_recorrente(&self, recorrente: &str) -> Resultado<Vec<ExcecaoGravada>> {
         PlanejamentoSqlite::excecoes(self, recorrente)
+    }
+
+    fn pagamentos_informados(
+        &self,
+        ocorrencia: &crate::IdOcorrencia,
+    ) -> Resultado<Vec<crate::PagamentoInformado>> {
+        Ok(
+            banco::ler_pagamentos(self.banco.conexao(), Some(&ocorrencia.recorrente), false)?
+                .remove(&ocorrencia.recorrente)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|p| p.ocorrencia == *ocorrencia)
+                .collect(),
+        )
+    }
+
+    fn para_resolver(&self) -> Resultado<Vec<crate::ItemParaResolver>> {
+        banco::ler_para_resolver(self.banco.conexao())
     }
 
     fn origem_importada(&self, origem: &OrigemImportada) -> Resultado<Option<String>> {
