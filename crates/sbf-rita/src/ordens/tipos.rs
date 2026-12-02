@@ -1,0 +1,131 @@
+//! A API pública do motor de ordens (spec 18, F2). Estável: o pacote das Telas do Hub depende
+//! dela.
+
+use std::collections::BTreeMap;
+
+use sbf_ia::NaturezaDoCusto;
+use sbf_planejamento::Data;
+
+/// Uma ordem à Rita: o que o usuário pediu pelo celular, escrito ou ditado.
+///
+/// Uma **resposta a uma pergunta** é uma nova ordem: o `texto` cita a escolha ("escolho:
+/// <rótulo>") e `responde_a` leva `(id da pergunta, id da opção)`. Quem guarda o id da pergunta
+/// é o chamador (o Hub o publicou no botão); o motor só lê o par. Com ele, a opção escolhida
+/// desfaz a ambiguidade da ocorrência de mesmo id: aplica só aquela.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Ordem {
+    /// O id da ordem (da ação durável do Hub). Entra na chave de idempotência dos pagamentos
+    /// e das propostas: repetir a mesma ordem, por qualquer provedor, não soma duas vezes.
+    pub id: String,
+    pub texto: String,
+    /// O dia em que o usuário enviou: o "hoje" da ordem, mesmo que o PC a processe depois.
+    pub dia_do_envio: Data,
+    /// A ocorrência que a Tela do usuário mostrava, se ele partiu dela.
+    pub ocorrencia: Option<String>,
+    pub documento: Option<DocumentoDaOrdem>,
+    /// `(id da pergunta, id da opção escolhida)`, quando a ordem responde a uma pergunta.
+    pub responde_a: Option<(String, String)>,
+}
+
+impl Ordem {
+    /// Uma ordem só com o texto (sem ocorrência, documento nem resposta).
+    #[must_use]
+    pub fn nova(id: impl Into<String>, texto: impl Into<String>, dia_do_envio: Data) -> Self {
+        Self {
+            id: id.into(),
+            texto: texto.into(),
+            dia_do_envio,
+            ocorrencia: None,
+            documento: None,
+            responde_a: None,
+        }
+    }
+}
+
+/// O documento que veio junto da ordem: o hash e os campos que o padrão de reconhecimento já
+/// extraiu (`valor_centavos`, `data`, `favorecido`...). Nunca CPF nem ID do Pix em claro; o que
+/// vier assim é mascarado antes de sair.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DocumentoDaOrdem {
+    pub sha256: String,
+    pub campos: BTreeMap<String, String>,
+}
+
+/// O que a Rita fez com a ordem.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RespostaDaOrdem {
+    /// O texto para o usuário: o que foi aplicado, o que espera aprovação e o que a Rita
+    /// pergunta. Montado do que de fato aconteceu, não do que o modelo diz.
+    pub mensagem: String,
+    pub aplicadas: Vec<Aplicada>,
+    pub propostas: Vec<PropostaDaOrdem>,
+    pub perguntas: Vec<Pergunta>,
+    pub custo: CustoDaOrdem,
+}
+
+/// Uma alteração que a Rita aplicou (autor `rita`, com Desfazer).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Aplicada {
+    /// O id da alteração no histórico do planejamento: o Desfazer a usa.
+    pub alteracao_id: String,
+    pub descricao: String,
+}
+
+/// Uma proposta que a Rita gravou e que espera a aprovação do usuário.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropostaDaOrdem {
+    /// O id da proposta gravada no planejamento.
+    pub proposta_id: String,
+    pub descricao: String,
+    /// Os campos que a Rita sugeriu por conta própria (não estavam na ordem): `centro`,
+    /// `grupo`. A Tela os marca "sugerido".
+    pub sugeridos: Vec<String>,
+}
+
+/// Uma pergunta da Rita, com um botão por opção.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Pergunta {
+    pub id: String,
+    pub texto: String,
+    pub opcoes: Vec<Opcao>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Opcao {
+    pub id: String,
+    pub rotulo: String,
+}
+
+/// Quanto a ordem consumiu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CustoDaOrdem {
+    pub tokens_entrada: u64,
+    pub tokens_saida: u64,
+    /// Dezmilésimos de dólar (inteiro, sem ponto flutuante).
+    pub custo_dezmilesimos_usd: u64,
+    pub natureza: NaturezaDoCusto,
+    /// O provedor que respondeu por último (`anthropic`, `openrouter`...).
+    pub provedor: String,
+    pub modelo: String,
+    /// O primeiro provedor falhou e a ordem seguiu pela reserva.
+    pub usou_reserva: bool,
+    /// Quantas vezes o modelo foi chamado.
+    pub chamadas_ao_modelo: u32,
+    /// Quantas chamadas de ferramenta a ordem fez (o teto é [`crate::ordens::TETO_DE_CHAMADAS`]).
+    pub chamadas_de_ferramenta: u32,
+}
+
+/// Por que a ordem não pôde ser processada (nada aplicado, proposto ou perguntado).
+#[derive(Debug, thiserror::Error, PartialEq, Eq)]
+pub enum ErroDaOrdem {
+    #[error("ordem inválida: {0}")]
+    Invalida(String),
+    /// O registro do que sai (`saida_ia`, ADR-015) não gravou: nada foi enviado.
+    #[error("{0}")]
+    SemRegistro(String),
+    /// Nenhum provedor respondeu (erro, limite, tempo esgotado ou sem chave).
+    #[error("nenhum provedor respondeu: {0}")]
+    Provedor(String),
+    #[error("a ordem foi interrompida")]
+    Interrompida,
+}

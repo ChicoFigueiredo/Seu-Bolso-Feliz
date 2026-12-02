@@ -1,0 +1,526 @@
+//! As ferramentas da ordem sobre o planejamento de verdade ([`PlanejamentoSqlite`]).
+//!
+//! A regra mora no planejamento: aqui só se escolhe a [`Alteracao`] e o autor. Quem aplica usa
+//! `Autor::Rita` (aparece no Rastro, com Desfazer); quem propõe grava com
+//! [`Planejamento::propor`] (origem `rita`, chave ordem + alvo, então a mesma ordem repetida
+//! devolve a mesma proposta). Nenhuma ferramenta chama `confirmar_proposta`.
+
+use sbf_planejamento::{
+    Alteracao, AlvoDoDocumento, Autor, Centavos, Certeza, Competencia, Conciliacao, Data, Escopo,
+    EstadoDaOcorrencia, Fonte, Frequencia, IdOcorrencia, MudancaDeVersao, Natureza, NovoRecorrente,
+    OcorrenciaDoHub, OrigemDoPagamento, Planejamento, PlanejamentoSqlite, Prazo, TipoDeDocumento,
+    Versao, VisaoDoPlano, versao_vigente,
+};
+use sbf_regras::definicao::normalizar;
+use serde_json::Value;
+
+use crate::ordens::ferramentas::{
+    Aplicacao, CandidatoDeMovimento, CatalogoDaOrdem, CompromissoAchado, EscopoDoCentro,
+    FerramentasDaOrdem, NovoAvulso, Proposto,
+};
+use crate::ordens::formato::{dia, reais};
+use crate::ordens::similar::similaridade;
+
+/// Origem das propostas da Rita no planejamento.
+pub const ORIGEM_DA_PROPOSTA: &str = "rita";
+
+/// Onde um rascunho de padrão é gravado (o catálogo de padrões de reconhecimento). A ligação
+/// com o catálogo real é de quem monta as ferramentas; sem ela, a ferramenta recusa.
+pub trait GravadorDePadroes {
+    /// Grava o rascunho e devolve `(id, descrição para o usuário)`.
+    ///
+    /// # Errors
+    /// Texto para o modelo: o rascunho não vale ou não foi possível gravar.
+    fn gravar(
+        &mut self,
+        ordem_id: &str,
+        nome: &str,
+        descricao: &str,
+        definicao: Option<&Value>,
+    ) -> Result<(String, String), String>;
+}
+
+pub struct FerramentasSqlite<'a> {
+    plano: &'a mut PlanejamentoSqlite,
+    centros: Vec<String>,
+    padroes: Option<&'a mut dyn GravadorDePadroes>,
+}
+
+impl std::fmt::Debug for FerramentasSqlite<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FerramentasSqlite")
+            .field("centros", &self.centros.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl<'a> FerramentasSqlite<'a> {
+    /// `centros` é o catálogo de centros que existem (o chamador o lê do livro).
+    pub fn novo(plano: &'a mut PlanejamentoSqlite, centros: Vec<String>) -> Self {
+        Self {
+            plano,
+            centros,
+            padroes: None,
+        }
+    }
+
+    /// Liga o catálogo de padrões: `propor_padrao` passa a gravar rascunhos.
+    #[must_use]
+    pub fn com_padroes(mut self, padroes: &'a mut dyn GravadorDePadroes) -> Self {
+        self.padroes = Some(padroes);
+        self
+    }
+
+    /// Os centros que os compromissos do planejamento já usam: um catálogo mínimo para quem
+    /// não tem o do livro à mão (a CLI de ensaio).
+    ///
+    /// # Errors
+    /// Falha do planejamento.
+    pub fn centros_em_uso(plano: &PlanejamentoSqlite) -> Result<Vec<String>, String> {
+        let mut centros: Vec<String> = plano
+            .recorrentes(false)
+            .map_err(|e| e.to_string())?
+            .iter()
+            .flat_map(|r| r.versoes.iter().filter_map(|v| v.centro.clone()))
+            .collect();
+        centros.sort();
+        centros.dedup();
+        Ok(centros)
+    }
+
+    fn visao(&self, hoje: Data) -> Result<VisaoDoPlano, String> {
+        self.plano
+            .visao_para_o_hub(hoje)
+            .map_err(|e| e.to_string())
+    }
+
+    fn achar(&self, id: &str, hoje: Data) -> Result<OcorrenciaDoHub, String> {
+        let v = self.visao(hoje)?;
+        v.no_ciclo
+            .into_iter()
+            .chain(v.em_atraso_de_antes)
+            .find(|o| o.id == id)
+            .ok_or_else(|| "não achei essa ocorrência no ciclo nem entre as atrasadas".to_owned())
+    }
+
+    fn id_de(texto: &str) -> Result<IdOcorrencia, String> {
+        IdOcorrencia::de_texto(texto).ok_or_else(|| "id de ocorrência inválido".to_owned())
+    }
+
+    fn proposta(
+        &mut self,
+        alteracao: Alteracao,
+        chave: &str,
+        descricao: String,
+    ) -> Result<Proposto, String> {
+        let p = self
+            .plano
+            .propor(alteracao, ORIGEM_DA_PROPOSTA, chave)
+            .map_err(|e| e.to_string())?;
+        Ok(Proposto {
+            proposta_id: p.id,
+            descricao,
+        })
+    }
+
+    fn centro_canonico(&self, centro: &str) -> Result<String, String> {
+        self.centros
+            .iter()
+            .find(|c| normalizar(c) == normalizar(centro))
+            .cloned()
+            .ok_or_else(|| "esse centro não existe".to_owned())
+    }
+}
+
+impl FerramentasDaOrdem for FerramentasSqlite<'_> {
+    fn ocorrencias(&mut self, hoje: Data) -> Result<VisaoDoPlano, String> {
+        self.visao(hoje)
+    }
+
+    fn ocorrencia(&mut self, id: &str, hoje: Data) -> Result<Option<OcorrenciaDoHub>, String> {
+        Ok(self.achar(id, hoje).ok())
+    }
+
+    fn buscar_compromisso(
+        &mut self,
+        nome: &str,
+        hoje: Data,
+    ) -> Result<Vec<CompromissoAchado>, String> {
+        let visao = self.visao(hoje)?;
+        let todas: Vec<&OcorrenciaDoHub> = visao
+            .no_ciclo
+            .iter()
+            .chain(visao.em_atraso_de_antes.iter())
+            .collect();
+        let competencia = Competencia::de_data(hoje);
+        let mut achados: Vec<CompromissoAchado> = self
+            .plano
+            .recorrentes(false)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .filter(|r| matches!(r.natureza, Natureza::Saida))
+            .filter_map(|r| {
+                let sim = similaridade(nome, &r.nome);
+                (sim >= 50).then(|| {
+                    let centro = versao_vigente(&r, competencia)
+                        .or_else(|| r.versoes.first())
+                        .and_then(|v| v.centro.clone());
+                    CompromissoAchado {
+                        ocorrencias: todas
+                            .iter()
+                            .filter(|o| {
+                                IdOcorrencia::de_texto(&o.id).is_some_and(|i| i.recorrente == r.id)
+                            })
+                            .map(|o| (*o).clone())
+                            .collect(),
+                        recorrente: r.id,
+                        nome: r.nome,
+                        grupo: r.grupo,
+                        centro,
+                        similaridade: sim,
+                    }
+                })
+            })
+            .collect();
+        achados.sort_by(|a, b| {
+            b.similaridade
+                .cmp(&a.similaridade)
+                .then_with(|| a.nome.cmp(&b.nome))
+        });
+        achados.truncate(5);
+        Ok(achados)
+    }
+
+    fn catalogo(&mut self) -> Result<CatalogoDaOrdem, String> {
+        let grupos = self
+            .plano
+            .grupos()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|g| g.nome)
+            .collect();
+        Ok(CatalogoDaOrdem {
+            centros: self.centros.clone(),
+            grupos,
+        })
+    }
+
+    fn candidatos_de_conciliacao(
+        &mut self,
+        ocorrencia: &str,
+    ) -> Result<Vec<CandidatoDeMovimento>, String> {
+        let id = Self::id_de(ocorrencia)?;
+        Ok(self
+            .plano
+            .candidatos_de_conciliacao(&id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|c| CandidatoDeMovimento {
+                movimento: c.movimento.movimento,
+                data: c.movimento.data,
+                valor: Centavos(c.movimento.valor.0.abs()),
+                descricao: c.movimento.descricao,
+                contraparte: c.movimento.contraparte,
+                diferenca: c.diferenca,
+            })
+            .collect())
+    }
+
+    fn informar_pagamento(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        valor: Centavos,
+        data: Data,
+        hoje: Data,
+    ) -> Result<Aplicacao, String> {
+        if valor.0 <= 0 {
+            return Err("o valor deve ser maior que zero".to_owned());
+        }
+        if data > hoje {
+            return Err("a data não pode ser depois do dia da ordem".to_owned());
+        }
+        let id = Self::id_de(ocorrencia)?;
+        let atual = self.achar(ocorrencia, hoje)?;
+        if atual.estado == EstadoDaOcorrencia::Conciliada {
+            return Err(
+                "essa ocorrência já está conciliada: o banco já provou o pagamento".to_owned(),
+            );
+        }
+        // A chave da ordem: a mesma ordem na mesma ocorrência não soma de novo, nem por outro
+        // provedor, nem depois de o usuário desfazer o pagamento.
+        let prova = format!("ordem:{ordem_id}:{ocorrencia}");
+        let recibo = self
+            .plano
+            .aplicar(
+                Alteracao::InformarPagamento {
+                    ocorrencia: id.clone(),
+                    valor,
+                    data,
+                    prova: Some(prova),
+                    ordem: Some(ordem_id.to_owned()),
+                    origem: OrigemDoPagamento::Ordem,
+                },
+                Autor::Rita,
+            )
+            .map_err(|e| e.to_string())?;
+        let texto = format!(
+            "Pagamento informado em {} (vence {}): {} em {}.",
+            atual.nome,
+            dia(atual.vencimento),
+            reais(valor),
+            dia(data)
+        );
+        if !recibo.alteracao_id.is_empty() {
+            return Ok(Aplicacao {
+                alteracao_id: Some(recibo.alteracao_id),
+                descricao: texto,
+            });
+        }
+        // Já estava: acha a alteração da primeira vez, se o pagamento ainda vale.
+        let vivo = self
+            .plano
+            .pagamentos_informados(&id)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .any(|p| p.ordem.as_deref() == Some(ordem_id));
+        let anterior = vivo
+            .then(|| {
+                self.plano
+                    .historico(Some(ocorrencia), 500)
+                    .ok()?
+                    .into_iter()
+                    .find(|e| {
+                        e.autor == Autor::Rita
+                            && matches!(
+                                serde_json::from_str::<Alteracao>(&e.alteracao),
+                                Ok(Alteracao::InformarPagamento { ordem: Some(o), .. }) if o == ordem_id
+                            )
+                    })
+                    .map(|e| e.id)
+            })
+            .flatten();
+        Ok(Aplicacao {
+            descricao: if vivo {
+                format!("{texto} (já estava registrado por esta ordem)")
+            } else {
+                "O pagamento desta ordem já foi informado e desfeito: nada foi regravado."
+                    .to_owned()
+            },
+            alteracao_id: anterior,
+        })
+    }
+
+    fn vincular_documento(
+        &mut self,
+        _ordem_id: &str,
+        ocorrencia: &str,
+        sha256: &str,
+        nome: &str,
+        data: Option<Data>,
+    ) -> Result<Aplicacao, String> {
+        let id = Self::id_de(ocorrencia)?;
+        let recibo = self
+            .plano
+            .aplicar(
+                Alteracao::VincularDocumento {
+                    alvo: AlvoDoDocumento::Ocorrencia { id },
+                    sha256: sha256.to_owned(),
+                    tipo_documento: TipoDeDocumento::Comprovante,
+                    nome: nome.to_owned(),
+                    data,
+                },
+                Autor::Rita,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(if recibo.alteracao_id.is_empty() {
+            Aplicacao {
+                alteracao_id: None,
+                descricao: "O documento já estava ligado a essa ocorrência.".to_owned(),
+            }
+        } else {
+            Aplicacao {
+                alteracao_id: Some(recibo.alteracao_id),
+                descricao: "Documento ligado à ocorrência.".to_owned(),
+            }
+        })
+    }
+
+    fn propor_conciliacao(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        movimento: &str,
+    ) -> Result<Proposto, String> {
+        let id = Self::id_de(ocorrencia)?;
+        let candidato = self
+            .candidatos_de_conciliacao(ocorrencia)?
+            .into_iter()
+            .find(|c| c.movimento == movimento)
+            .ok_or("esse movimento não é candidato dessa ocorrência")?;
+        let descricao = format!(
+            "Conciliar a ocorrência com o movimento de {}, {}.",
+            dia(candidato.data),
+            reais(candidato.valor)
+        );
+        // Aprovar a proposta É a confirmação do usuário: a conciliação vale confirmada.
+        let alt = Alteracao::Conciliar {
+            conciliacao: Conciliacao {
+                ocorrencia: id,
+                movimento: movimento.to_owned(),
+                valor: candidato.valor,
+                data: candidato.data,
+                confirmada: true,
+            },
+        };
+        self.proposta(
+            alt,
+            &format!("{ORIGEM_DA_PROPOSTA}:{ordem_id}:conciliar:{ocorrencia}:{movimento}"),
+            descricao,
+        )
+    }
+
+    fn propor_compromisso_avulso(
+        &mut self,
+        ordem_id: &str,
+        novo: &NovoAvulso,
+        dia_do_pagamento: Data,
+    ) -> Result<Proposto, String> {
+        let nome = novo.nome.trim();
+        if nome.is_empty() || nome.chars().count() > 120 {
+            return Err("o nome do compromisso deve ter de 1 a 120 caracteres".to_owned());
+        }
+        if novo.valor.0 <= 0 {
+            return Err("o valor deve ser maior que zero".to_owned());
+        }
+        let catalogo = self.catalogo()?;
+        let grupo = catalogo
+            .grupos
+            .iter()
+            .find(|g| normalizar(g) == normalizar(&novo.grupo))
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "esse grupo não existe; os grupos são: {}",
+                    catalogo.grupos.join(", ")
+                )
+            })?;
+        let centro = novo
+            .centro
+            .as_deref()
+            .map(|c| self.centro_canonico(c))
+            .transpose()?;
+        let competencia = Competencia::de_data(dia_do_pagamento);
+        let alt = Alteracao::CriarComPagamento {
+            recorrente: NovoRecorrente {
+                nome: nome.to_owned(),
+                grupo: grupo.clone(),
+                subgrupo: None,
+                posicao: 1000,
+                natureza: Natureza::Saida,
+                prazo: Prazo::SemFim,
+                primeira_versao: Versao {
+                    id: String::new(),
+                    desde: competencia,
+                    valor: Some(novo.valor),
+                    certeza: Certeza::Confirmado,
+                    fonte: Fonte::Ia,
+                    frequencia: Frequencia::Unica {
+                        data: dia_do_pagamento,
+                    },
+                    conta: None,
+                    centro: centro.clone(),
+                    fornecedor: None,
+                    categoria: None,
+                    nota: None,
+                },
+            },
+            valor: novo.valor,
+            data: dia_do_pagamento,
+            ordem: Some(ordem_id.to_owned()),
+            origem: OrigemDoPagamento::Ordem,
+        };
+        let descricao = format!(
+            "Criar o compromisso avulso \u{201c}{nome}\u{201d} (grupo {grupo}{}) em {}, já com o pagamento informado de {}.",
+            centro
+                .as_deref()
+                .map_or(String::new(), |c| format!(", centro {c}")),
+            dia(dia_do_pagamento),
+            reais(novo.valor)
+        );
+        self.proposta(
+            alt,
+            &format!(
+                "{ORIGEM_DA_PROPOSTA}:{ordem_id}:avulso:{}",
+                normalizar(nome).replace(' ', "-")
+            ),
+            descricao,
+        )
+    }
+
+    fn propor_mudanca_de_centro(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        centro: &str,
+        escopo: EscopoDoCentro,
+    ) -> Result<Proposto, String> {
+        let id = Self::id_de(ocorrencia)?;
+        let centro = self.centro_canonico(centro)?;
+        let rec = self
+            .plano
+            .recorrente(&id.recorrente)
+            .map_err(|e| e.to_string())?
+            .ok_or("não achei o compromisso dessa ocorrência")?;
+        let atual = versao_vigente(&rec, id.competencia)
+            .or_else(|| rec.versoes.first())
+            .and_then(|v| v.centro.clone());
+        let (escopo_do_plano, onde) = match escopo {
+            EscopoDoCentro::SoAOcorrencia => (
+                Escopo::SoEsteMes(id.competencia),
+                "só esta ocorrência".to_owned(),
+            ),
+            EscopoDoCentro::DaquiParaAFrente => (
+                Escopo::DaquiEmDiante(id.competencia),
+                format!("desta ocorrência em diante (a partir de {})", id.competencia),
+            ),
+        };
+        let alt = Alteracao::Editar {
+            recorrente: rec.id.clone(),
+            escopo: escopo_do_plano,
+            mudanca: MudancaDeVersao {
+                centro: Some(Some(centro.clone())),
+                ..MudancaDeVersao::default()
+            },
+            versao_base: rec.versao_do_registro,
+        };
+        let descricao = format!(
+            "Mudar o centro de {} ({}) de {} para {centro}, {onde}.",
+            rec.nome,
+            id.competencia,
+            atual.as_deref().unwrap_or("sem centro"),
+        );
+        self.proposta(
+            alt,
+            &format!("{ORIGEM_DA_PROPOSTA}:{ordem_id}:centro:{ocorrencia}"),
+            descricao,
+        )
+    }
+
+    fn propor_padrao(
+        &mut self,
+        ordem_id: &str,
+        nome: &str,
+        descricao: &str,
+        definicao: Option<&Value>,
+    ) -> Result<Proposto, String> {
+        let Some(g) = self.padroes.as_deref_mut() else {
+            return Err("rascunho de padrão não está disponível nesta instalação".to_owned());
+        };
+        let (proposta_id, descricao) = g.gravar(ordem_id, nome, descricao, definicao)?;
+        Ok(Proposto {
+            proposta_id,
+            descricao,
+        })
+    }
+}
