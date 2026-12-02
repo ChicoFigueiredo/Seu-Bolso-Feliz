@@ -3,8 +3,8 @@
 
 use sbf_planejamento::{
     Alteracao, Autor, Banco, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data, DiaDeCorte,
-    Fonte, Frequencia, IdOcorrencia, MotivoDaRecusa, Natureza, NovoRecorrente, OrigemDoPagamento,
-    Planejamento, PlanejamentoSqlite, Prazo, ResultadoDoHub, SemSaldos, Versao,
+    EstadoDaOcorrencia, Fonte, Frequencia, IdOcorrencia, MotivoDaRecusa, Natureza, NovoRecorrente,
+    OrigemDoPagamento, Planejamento, PlanejamentoSqlite, Prazo, ResultadoDoHub, SemSaldos, Versao,
 };
 
 const HOJE: Data = Data {
@@ -40,6 +40,31 @@ fn criar(
     valor: i64,
     dia: u8,
 ) -> String {
+    criar_desde(
+        s,
+        nome,
+        grupo,
+        subgrupo,
+        posicao,
+        natureza,
+        valor,
+        dia,
+        comp(2026, 10),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn criar_desde(
+    s: &mut PlanejamentoSqlite,
+    nome: &str,
+    grupo: &str,
+    subgrupo: Option<&str>,
+    posicao: i64,
+    natureza: Natureza,
+    valor: i64,
+    dia: u8,
+    desde: Competencia,
+) -> String {
     s.aplicar(
         Alteracao::CriarRecorrente {
             recorrente: NovoRecorrente {
@@ -51,7 +76,7 @@ fn criar(
                 prazo: Prazo::SemFim,
                 primeira_versao: Versao {
                     id: String::new(),
-                    desde: comp(2026, 10),
+                    desde,
                     valor: Some(Centavos(valor)),
                     certeza: Certeza::Confirmado,
                     fonte: Fonte::Usuario,
@@ -232,7 +257,7 @@ fn entradas_e_outras_naturezas_ficam_a_parte_das_saidas() {
 }
 
 #[test]
-fn os_limites_vao_do_inicio_do_acompanhamento_ao_horizonte() {
+fn os_limites_vao_da_primeira_competencia_ou_do_inicio_ao_horizonte() {
     let mut s = servico();
     criar(
         &mut s,
@@ -251,10 +276,48 @@ fn os_limites_vao_do_inicio_do_acompanhamento_ao_horizonte() {
     // 360 meses a partir de novembro/2026: o último é o ciclo de outubro de 2056.
     assert_eq!(l.ultimo, ciclo("2056-10"));
 
+    // Um início posterior à primeira competência não encolhe a janela: o passado continua lá.
     s.definir_inicio_do_acompanhamento(data(2026, 10, 20))
         .expect("início");
     let l = s.limites_dos_ciclos(HOJE).expect("limites");
-    assert_eq!(l.primeiro, ciclo("2026-10"));
+    assert_eq!(l.primeiro, ciclo("2026-09"));
+}
+
+#[test]
+fn o_inicio_recente_nao_tira_os_ciclos_anteriores_e_neles_nada_esta_atrasado() {
+    let mut s = servico();
+    // Compromisso desde janeiro: o dia 1 de janeiro cai no ciclo 2025-12 (começou em 20/12).
+    criar_desde(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+        comp(2026, 1),
+    );
+    // O início do acompanhamento está no ciclo corrente (2026-10: 20/10 a 19/11).
+    s.definir_inicio_do_acompanhamento(data(2026, 11, 1))
+        .expect("início");
+
+    let l = s.limites_dos_ciclos(HOJE).expect("limites");
+    assert_eq!(l.primeiro, ciclo("2025-12"));
+    assert!(l.primeiro < Ciclo::da_data(HOJE, DiaDeCorte::PADRAO));
+
+    // O card de um ciclo anterior ao início mostra o que vence nele (10/03 está no ciclo
+    // 2026-02, que vai de 20/02 a 19/03) e nada vira atrasada; a falta é a do previsto.
+    let v = visao(&s, "2026-02");
+    assert_eq!(nomes(&v.saidas), vec!["Aluguel"]);
+    let o = &v.saidas[0];
+    assert!(ciclo("2026-02").contem(o.vencimento));
+    assert_eq!(
+        o.estado,
+        EstadoDaOcorrencia::Prevista,
+        "antes do início do acompanhamento nada atrasa"
+    );
+    assert_eq!(o.falta, Centavos(100_000));
 }
 
 fn marcada(s: &PlanejamentoSqlite, nome: &str, rec: &str, c: Competencia) -> (String, String) {

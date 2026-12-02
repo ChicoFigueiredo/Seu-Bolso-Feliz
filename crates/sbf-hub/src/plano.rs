@@ -149,7 +149,8 @@ impl VisaoDoCiclo {
 /// O primeiro e o último ciclo que têm o que mostrar: as bordas do carrossel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LimitesDosCiclos {
-    /// O primeiro ciclo com dado (início do acompanhamento ou primeira ocorrência).
+    /// O primeiro ciclo com dado: o da menor data entre a primeira competência dos compromissos e o
+    /// início do acompanhamento.
     pub primeiro: Ciclo,
     /// O último do horizonte de projeção.
     pub ultimo: Ciclo,
