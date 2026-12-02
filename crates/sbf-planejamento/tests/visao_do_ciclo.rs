@@ -2,8 +2,8 @@
 //! (cards por ciclo, revisão de 2026-12-02 da spec 18). Dados fictícios.
 
 use sbf_planejamento::{
-    Alteracao, Autor, Banco, Centavos, Certeza, Ciclo, Competencia, Data, DiaDeCorte, Fonte,
-    Frequencia, IdOcorrencia, MotivoDaRecusa, Natureza, NovoRecorrente, OrigemDoPagamento,
+    Alteracao, Autor, Banco, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data, DiaDeCorte,
+    Fonte, Frequencia, IdOcorrencia, MotivoDaRecusa, Natureza, NovoRecorrente, OrigemDoPagamento,
     Planejamento, PlanejamentoSqlite, Prazo, ResultadoDoHub, SemSaldos, Versao,
 };
 
@@ -429,4 +429,61 @@ fn paguei_marcados_sem_nada_a_aplicar_recusa_e_nao_guarda_o_id() {
         .informar_marcados_do_hub("acao-x", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
         .expect("aplica");
     assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+}
+
+#[test]
+fn paguei_marcados_leva_o_informado_ate_o_previsto_mesmo_com_conciliado_parcial() {
+    let mut s = servico();
+    let aluguel = criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    // O banco já casou 30% do previsto; nada foi informado.
+    s.aplicar(
+        Alteracao::Conciliar {
+            conciliacao: Conciliacao {
+                ocorrencia: id(&aluguel, comp(2026, 10)),
+                movimento: "pluggy:txn_a".into(),
+                valor: Centavos(30_000),
+                data: data(2026, 10, 10),
+                confirmada: true,
+            },
+        },
+        Autor::Usuario,
+    )
+    .expect("conciliar");
+    let marcadas = vec![marcada(&s, "2026-09", &aluguel, comp(2026, 10))];
+    s.informar_marcados_do_hub("acao-1", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("aplicar");
+    let v = visao(&s, "2026-09");
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(
+        a.pagamentos[0].valor,
+        Centavos(100_000),
+        "previsto − informado"
+    );
+    assert_eq!(a.informado, Centavos(100_000));
+    assert_eq!(a.falta, Centavos(0));
+    // Marcar de novo (a revisão da Tela mudou, e mesmo com a antiga) não grava nada.
+    let nova = vec![marcada(&s, "2026-09", &aluguel, comp(2026, 10))];
+    for (acao, m) in [("acao-2", &marcadas), ("acao-3", &nova)] {
+        let r = s
+            .informar_marcados_do_hub(acao, ciclo("2026-09"), m, Autor::Hub, HOJE)
+            .expect("de novo");
+        assert_eq!(
+            r,
+            ResultadoDoHub::Recusada {
+                motivo: MotivoDaRecusa::OcorrenciaMudou
+            }
+        );
+    }
+    let v = visao(&s, "2026-09");
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(a.pagamentos.len(), 1, "nada foi pago a mais");
 }

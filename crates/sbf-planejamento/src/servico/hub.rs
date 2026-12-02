@@ -647,8 +647,14 @@ impl PlanejamentoSqlite {
                 de_fora += 1;
                 continue;
             };
+            // O valor leva o informado até o previsto (previsto − informado), não a falta: o
+            // conciliado conta no pago mas não é pagamento informado, e gravar a falta deixaria
+            // o informado aquém do previsto (marcar de novo pagaria a mais).
             let falta = atual.falta().unwrap_or_default();
-            if revisao_da_ocorrencia(&atual) != *revisao || falta.0 <= 0 {
+            let valor = atual
+                .previsto
+                .map_or(0, |p| p.0 - atual.pago_informado.unwrap_or_default().0);
+            if revisao_da_ocorrencia(&atual) != *revisao || falta.0 <= 0 || valor <= 0 {
                 de_fora += 1;
                 continue;
             }
@@ -661,7 +667,7 @@ impl PlanejamentoSqlite {
                 &tx,
                 &Alteracao::InformarPagamento {
                     ocorrencia: id,
-                    valor: falta,
+                    valor: Centavos(valor),
                     data,
                     prova: None,
                     ordem: None,

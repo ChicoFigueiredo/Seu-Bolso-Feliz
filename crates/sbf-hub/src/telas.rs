@@ -789,12 +789,23 @@ pub fn data_sugerida(l: &LinhaDoHub, hoje: Data) -> Data {
     if passou { l.vencimento.min(hoje) } else { hoje }
 }
 
+/// O valor que leva o informado até o previsto (previsto − informado): é o que o "Paguei os
+/// marcados" grava e o que o formulário sugere. Zero sem o que pagar ou sem previsto.
+#[must_use]
+pub fn valor_a_informar(l: &LinhaDoHub) -> i64 {
+    if l.falta <= 0 {
+        return 0;
+    }
+    l.previsto.map_or(0, |p| (p - l.informado).max(0))
+}
+
 fn formulario_paguei(l: &LinhaDoHub, hoje: Data) -> Value {
     let mut valor = json!({
         "name": "valor", "label": "Valor", "kind": "money", "min": 1, "max": 100_000_000,
     });
-    if l.falta > 0 {
-        valor["initial"] = json!(l.falta);
+    let a_informar = valor_a_informar(l);
+    if a_informar > 0 {
+        valor["initial"] = json!(a_informar);
     }
     json!({
         "type": "form",
@@ -1954,6 +1965,20 @@ mod testes {
                 .unwrap()
                 .contains("mais 31 na janela")
         );
+    }
+
+    #[test]
+    fn o_paguei_sugere_previsto_menos_informado_e_nao_a_falta_com_conciliado_parcial() {
+        let mut l = linha_de_teste("oc9", "Aluguel", d("2026-12-04"), 100_000);
+        l.conciliado = 30_000;
+        l.falta = 70_000;
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        let f = componentes_de(&tela, "form")[0].clone();
+        assert_eq!(f["fields"][0]["initial"].as_i64(), Some(100_000));
+        assert_eq!(valor_a_informar(&l), 100_000);
+        l.informado = 100_000;
+        l.falta = 0;
+        assert_eq!(valor_a_informar(&l), 0);
     }
 
     fn com_pagamento(mut l: LinhaDoHub, id: &str, valor: i64, data: &str) -> LinhaDoHub {
