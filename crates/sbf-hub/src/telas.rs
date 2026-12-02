@@ -118,13 +118,20 @@ pub fn id_da_tela_do_ciclo(c: &Ciclo) -> String {
 /// O ciclo de um `screenId` `ciclo-AAAA-MM`.
 #[must_use]
 pub fn ciclo_da_tela(id: &str) -> Option<Ciclo> {
-    let c = Ciclo::do_nome(id.strip_prefix("ciclo-")?, DiaDeCorte::PADRAO)?;
+    let c = ciclo_do_nome(id.strip_prefix("ciclo-")?)?;
     (id_da_tela_do_ciclo(&c) == id).then_some(c)
 }
 
 /// O ciclo de uma `AAAA-MM` (o param `ciclo` do campo de ordem).
 #[must_use]
 pub fn ciclo_do_nome(nome: &str) -> Option<Ciclo> {
+    // Ano de 1 a 9999, só dígitos: o resto nem chega à aritmética de datas.
+    let ano_ok = nome
+        .get(..4)
+        .is_some_and(|a| a.bytes().all(|b| b.is_ascii_digit()) && a != "0000");
+    if !ano_ok {
+        return None;
+    }
     let c = Ciclo::do_nome(nome, DiaDeCorte::PADRAO)?;
     (c.nome() == nome).then_some(c)
 }
@@ -2225,6 +2232,18 @@ mod testes {
         let item = &provas["children"][0]["items"][0];
         assert_eq!(item["title"], "Comprovante");
         assert_eq!(item["subtitle"], "28/11 · R$ 150,00");
+    }
+
+    #[test]
+    fn nome_de_ciclo_com_ano_fora_de_1_a_9999_e_recusado_sem_aritmetica() {
+        for torto in [
+            "0000-01", "-001-01", "+001-01", "abcd-01", "2026-13", "2026-1",
+        ] {
+            assert_eq!(ciclo_do_nome(torto), None, "{torto}");
+            assert_eq!(ciclo_da_tela(&format!("ciclo-{torto}")), None, "{torto}");
+        }
+        assert!(ciclo_do_nome("0001-01").is_some());
+        assert!(ciclo_da_tela("ciclo-2026-11").is_some());
     }
 
     #[test]

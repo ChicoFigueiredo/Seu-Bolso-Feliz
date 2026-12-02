@@ -1178,7 +1178,7 @@ impl Laco<'_> {
             ordem_do_ciclo(&limites.ultimo),
         );
         let pedidos: Vec<Ciclo> = (1..=i64::from(CICLOS_POR_LADO))
-            .map(|i| ordem + passo * i)
+            .filter_map(|i| ordem.checked_add(passo * i))
             .filter(|o| (menor..=maior).contains(o))
             .filter_map(ciclo_da_ordem)
             .collect();

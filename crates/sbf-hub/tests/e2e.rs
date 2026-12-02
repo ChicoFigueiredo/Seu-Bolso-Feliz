@@ -1113,3 +1113,46 @@ fn apagar_e_so_arrumacao_um_403_no_delete_nao_impede_de_publicar_o_card() {
         "o card sem a ocorrência que saiu devia ser publicado mesmo com o DELETE recusado"
     );
 }
+
+#[test]
+fn carregar_ciclos_com_order_nos_extremos_do_i64_nao_da_panico_e_responde() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    for (i, (direcao, ordem)) in [
+        ("after", i64::MAX),
+        ("before", i64::MIN),
+        ("before", i64::MAX),
+        ("after", i64::MIN),
+        ("after", i64::MAX - 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = format!("ext-big-{i}");
+        extend(&c, &id, direcao, ordem);
+        assert!(
+            c.g.esperar(3000, |e| e.resultados.contains_key(&id)),
+            "{id}"
+        );
+        assert_eq!(c.g.resultado(&id).unwrap()["ok"], true, "{id}");
+    }
+    // A ponte segue de pé.
+    assert!(matches!(c.ponte.estado(), EstadoDaPonte::Conectada { .. }));
+    for (i, tela) in ["ciclo-0000-01", "ciclo--001-01", "ciclo-9999-13"]
+        .into_iter()
+        .enumerate()
+    {
+        let id = format!("abre-torto-{i}");
+        c.g.enfileirar(
+            &id,
+            "ciclo-2026-11",
+            "abrir-tela",
+            &json!({"screenId": tela}),
+        );
+        assert!(
+            c.g.esperar(3000, |e| e.resultados.contains_key(&id)),
+            "{id}"
+        );
+        assert_eq!(c.g.resultado(&id).unwrap()["ok"], false, "{id}");
+    }
+}
