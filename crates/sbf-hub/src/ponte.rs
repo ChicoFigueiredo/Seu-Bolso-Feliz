@@ -5,6 +5,7 @@
 //! de rótulo fixo ([`Ponte::colher_eventos`]): nunca valor, nome, token nem texto de resposta.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -68,6 +69,9 @@ pub struct Config {
     pub recuo_inicial_ms: u64,
     /// O teto do recuo.
     pub recuo_maximo_ms: u64,
+    /// Onde a ponte lembra quais ciclos já publicou (só números de ciclo, nenhum dado
+    /// financeiro). Ao reiniciar, ela republica essa faixa inteira. `None`: não lembra.
+    pub arquivo_dos_ciclos: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -79,6 +83,7 @@ impl Default for Config {
             republicar_ms: 15 * 60_000,
             recuo_inicial_ms: 1_000,
             recuo_maximo_ms: 60_000,
+            arquivo_dos_ciclos: None,
         }
     }
 }
@@ -264,6 +269,79 @@ struct Laco<'a> {
     /// Telas de versões antigas a apagar (`falta-pagar` e detalhes fora do cache).
     limpeza: Vec<String>,
     limpeza_montada: bool,
+    /// Onde a faixa de ciclos publicados é lembrada entre execuções.
+    arquivo_dos_ciclos: Option<PathBuf>,
+    /// A faixa lida do arquivo ao subir, ainda por absorver.
+    lembrados: Vec<i64>,
+    /// A faixa já foi absorvida (só a partir daí o arquivo é regravado).
+    faixa_absorvida: bool,
+    /// Ciclos lembrados que ainda não entraram na janela: entram aos poucos, uma fatia por passada.
+    faixa_pendente: BTreeSet<i64>,
+    /// O que está gravado no arquivo agora.
+    gravada: Vec<i64>,
+}
+
+/// Quantos ciclos lembrados voltam à janela (e ao Gateway) por passada.
+const FAIXA_POR_PASSADA: usize = 12;
+/// A versão do arquivo da faixa.
+const VERSAO_DO_ARQUIVO_DE_CICLOS: u32 = 1;
+/// O máximo de números que a leitura aceita do arquivo (o arquivo é só um palpite).
+const MAXIMO_LIDO: usize = 1_000;
+
+/// O arquivo da faixa: só números de ciclo (`order`).
+#[derive(Debug, Serialize, Deserialize)]
+struct FaixaGravada {
+    versao: u32,
+    ordens: Vec<i64>,
+}
+
+/// Lê a faixa lembrada. Ausente, ilegível, de outra versão ou corrompido: vazia (o comportamento
+/// de quem nunca lembrou), sem pânico.
+fn ler_faixa(caminho: &Path) -> Vec<i64> {
+    let Ok(bytes) = std::fs::read(caminho) else {
+        return Vec::new();
+    };
+    let Ok(f) = serde_json::from_slice::<FaixaGravada>(&bytes) else {
+        return Vec::new();
+    };
+    if f.versao != VERSAO_DO_ARQUIVO_DE_CICLOS {
+        return Vec::new();
+    }
+    let mut ordens: Vec<i64> = f
+        .ordens
+        .into_iter()
+        .take(MAXIMO_LIDO)
+        .filter(|o| ciclo_da_ordem(*o).is_some())
+        .collect();
+    ordens.sort_unstable();
+    ordens.dedup();
+    ordens
+}
+
+/// Grava a faixa por arquivo temporário e `rename` (nunca meio escrita).
+fn gravar_faixa(caminho: &Path, ordens: &[i64]) -> std::io::Result<()> {
+    use std::io::Write as _;
+    let texto = serde_json::to_vec(&FaixaGravada {
+        versao: VERSAO_DO_ARQUIVO_DE_CICLOS,
+        ordens: ordens.to_vec(),
+    })
+    .map_err(std::io::Error::other)?;
+    let mut tmp = caminho.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut o = std::fs::OpenOptions::new();
+        o.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt as _;
+            o.mode(0o600);
+        }
+        let mut f = o.open(&tmp)?;
+        f.write_all(&texto)?;
+        f.sync_all()?;
+    }
+    std::fs::rename(&tmp, caminho)
 }
 
 /// Quantos detalhes antigos a ponte apaga por passada.
@@ -465,6 +543,15 @@ impl Ponte {
             por_ocorrencia: HashMap::new(),
             limpeza: Vec::new(),
             limpeza_montada: false,
+            lembrados: config
+                .arquivo_dos_ciclos
+                .as_deref()
+                .map(ler_faixa)
+                .unwrap_or_default(),
+            arquivo_dos_ciclos: config.arquivo_dos_ciclos.clone(),
+            faixa_absorvida: false,
+            faixa_pendente: BTreeSet::new(),
+            gravada: Vec::new(),
         };
         let encerrar = AtomicBool::new(false);
         std::thread::scope(|escopo| {
@@ -665,6 +752,81 @@ impl Laco<'_> {
         }
     }
 
+    /// Na primeira janela depois de subir: os ciclos que o arquivo lembra (dentro dos limites e do
+    /// teto de 60 páginas, os mais próximos do corrente primeiro) ficam pendentes. Não entram na
+    /// janela já, para a primeira passada não despejar tudo no Gateway.
+    fn absorver_faixa_lembrada(&mut self, corrente: Ciclo, limites: &LimitesDosCiclos) {
+        if self.faixa_absorvida {
+            return;
+        }
+        self.faixa_absorvida = true;
+        let ordem_corrente = ordem_do_ciclo(&corrente);
+        let mut extras: Vec<i64> = std::mem::take(&mut self.lembrados)
+            .into_iter()
+            .filter(|o| !self.janela.contains_key(o))
+            .filter(|o| {
+                ciclo_da_ordem(*o).is_some_and(|c| c >= limites.primeiro && c <= limites.ultimo)
+            })
+            .collect();
+        extras.sort_by_key(|o| ((o - ordem_corrente).abs(), *o));
+        extras.truncate(PAGINAS_POR_GRUPO.saturating_sub(self.janela.len()));
+        self.faixa_pendente.extend(extras);
+    }
+
+    /// Passa uma fatia da faixa pendente para a janela, respeitando limites e o teto de 60.
+    fn liberar_faixa(&mut self, corrente: Ciclo, limites: &LimitesDosCiclos) {
+        let ordem_corrente = ordem_do_ciclo(&corrente);
+        let mut fila: Vec<i64> = std::mem::take(&mut self.faixa_pendente)
+            .into_iter()
+            .collect();
+        fila.sort_by_key(|o| ((o - ordem_corrente).abs(), *o));
+        let mut fila = fila.into_iter();
+        let mut liberados = 0;
+        for o in fila.by_ref() {
+            if liberados >= FAIXA_POR_PASSADA || self.janela.len() >= PAGINAS_POR_GRUPO {
+                self.faixa_pendente.insert(o);
+                break;
+            }
+            let Some(c) =
+                ciclo_da_ordem(o).filter(|c| *c >= limites.primeiro && *c <= limites.ultimo)
+            else {
+                continue;
+            };
+            self.janela.insert(o, c);
+            liberados += 1;
+        }
+        self.faixa_pendente.extend(fila);
+        // Sem espaço na janela, o que sobrou não volta: o teto de 60 manda.
+        if self.janela.len() >= PAGINAS_POR_GRUPO {
+            self.faixa_pendente.clear();
+        }
+    }
+
+    /// Grava a faixa (janela e pendentes) se mudou. Falha de disco só vira evento.
+    fn lembrar_faixa(&mut self) {
+        let Some(caminho) = self.arquivo_dos_ciclos.clone() else {
+            return;
+        };
+        if !self.faixa_absorvida {
+            return;
+        }
+        let mut atual: Vec<i64> = self
+            .janela
+            .keys()
+            .chain(self.faixa_pendente.iter())
+            .copied()
+            .collect();
+        atual.sort_unstable();
+        atual.dedup();
+        if atual == self.gravada {
+            return;
+        }
+        match gravar_faixa(&caminho, &atual) {
+            Ok(()) => self.gravada = atual,
+            Err(_) => self.ponte.evento("ciclos_nao_lembrados"),
+        }
+    }
+
     /// Publica o que mudou desde a última vez e devolve a visão do ciclo corrente (para o resumo).
     ///
     /// Em cada passada: o card do ciclo corrente e os dois vizinhos, os ciclos que uma ação mexeu
@@ -700,9 +862,15 @@ impl Laco<'_> {
                 return Ok(None);
             }
         };
+        let primeira_janela = !self.faixa_absorvida;
         if virou || self.janela.is_empty() {
             self.corrente = Some(corrente);
             self.abrir_janela_em_volta(corrente, &limites);
+            self.absorver_faixa_lembrada(corrente, &limites);
+        }
+        // A faixa lembrada volta aos poucos: a primeira passada publica só o ±6 de sempre.
+        if !primeira_janela {
+            self.liberar_faixa(corrente, &limites);
         }
 
         let ordem_corrente = ordem_do_ciclo(&corrente);
@@ -717,6 +885,15 @@ impl Laco<'_> {
             alvo.extend((-1..=1).map(|i| ordem_corrente + i));
             alvo.extend(self.sujos.iter().copied());
             alvo.extend(self.acompanhados.iter().copied());
+            // Cards que entraram na janela e ainda não saíram (a faixa lembrada, ou uma
+            // publicação que falhou no meio): uma fatia por passada.
+            alvo.extend(
+                self.janela
+                    .iter()
+                    .filter(|(_, c)| !self.publicadas.contains_key(&id_da_tela_do_ciclo(c)))
+                    .map(|(o, _)| *o)
+                    .take(FAIXA_POR_PASSADA),
+            );
         }
         alvo.retain(|o| self.janela.contains_key(o));
         alvo.insert(ordem_corrente);
@@ -756,6 +933,7 @@ impl Laco<'_> {
             }
         }
         self.podar_janela();
+        self.lembrar_faixa();
         if completa {
             self.ultima_completa_ms = Some(agora);
             self.montar_limpeza();
@@ -1211,6 +1389,7 @@ impl Laco<'_> {
                 };
             }
             self.podar_janela();
+            self.lembrar_faixa();
             return Resposta {
                 ok: true,
                 mensagem: "Não há mais ciclos deste lado".to_owned(),
@@ -1237,6 +1416,7 @@ impl Laco<'_> {
         }
         let _ = agora;
         self.podar_janela();
+        self.lembrar_faixa();
         Resposta {
             ok: true,
             mensagem: format!("{n} ciclos carregados"),
@@ -1282,6 +1462,7 @@ impl Laco<'_> {
                 return falhou();
             }
             self.podar_janela();
+            self.lembrar_faixa();
             return Resposta {
                 ok: true,
                 mensagem: "Ciclo carregado".to_owned(),

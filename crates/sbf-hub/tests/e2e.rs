@@ -67,6 +67,8 @@ struct Cenario {
     ponte: Ponte,
     parar: Arc<AtomicBool>,
     fio: Option<JoinHandle<()>>,
+    /// Onde a ponte lembra a faixa de ciclos (só nos testes de reinício).
+    arquivo: Option<std::path::PathBuf>,
 }
 
 impl Cenario {
@@ -79,6 +81,7 @@ impl Cenario {
             ponte: Ponte::nova(),
             parar: Arc::new(AtomicBool::new(false)),
             fio: None,
+            arquivo: None,
         }
     }
 
@@ -90,6 +93,7 @@ impl Cenario {
             republicar_ms: 15 * 60_000,
             recuo_inicial_ms: 10,
             recuo_maximo_ms: 80,
+            arquivo_dos_ciclos: self.arquivo.clone(),
         }
     }
 
@@ -1361,4 +1365,139 @@ fn pausar_daqui_para_frente_aplica_uma_vez_republica_o_card_e_desfazer_a_pausa_v
         c.plano.linha("oc1").unwrap().estado,
         EstadoDaLinha::Prevista
     );
+}
+
+/// Uma ponte "reiniciada": instância nova, Gateway novo (vazio), o mesmo arquivo de estado.
+fn reiniciar_com(arquivo: &std::path::Path) -> Cenario {
+    let mut c = Cenario::novo(MEIO_DIA);
+    c.arquivo = Some(arquivo.to_path_buf());
+    c.ligar(SEGREDO);
+    c
+}
+
+fn ordens_lembradas(arquivo: &std::path::Path) -> Vec<i64> {
+    let v: Value = serde_json::from_slice(&std::fs::read(arquivo).unwrap()).unwrap();
+    v["ordens"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_i64().unwrap())
+        .collect()
+}
+
+#[test]
+fn reiniciar_a_ponte_republica_os_19_cards_que_ela_lembra() {
+    let d = tempfile::tempdir().unwrap();
+    let arquivo = d.path().join("hub-ciclos.json");
+    {
+        let mut c = Cenario::novo(MEIO_DIA);
+        c.arquivo = Some(arquivo.clone());
+        c.ligar(SEGREDO);
+        c.esperar_tudo();
+        extend(
+            &c,
+            "ext-1",
+            "before",
+            ordem_do_ciclo(&ciclo_a(corrente(), -6)),
+        );
+        assert!(c.g.esperar(3000, |e| ciclos_em(e).len() == 19));
+        assert!(c.g.esperar(3000, |_| ordens_lembradas(&arquivo).len() == 19));
+    }
+    // Só números de ciclo no arquivo.
+    let texto = std::fs::read_to_string(&arquivo).unwrap();
+    assert!(
+        texto
+            .chars()
+            .all(|c| c.is_ascii_digit() || "{}[]\":,- ".contains(c) || c.is_ascii_lowercase())
+    );
+    assert!(!d.path().join("hub-ciclos.json.tmp").exists());
+
+    let c = reiniciar_com(&arquivo);
+    assert!(
+        c.g.esperar(5000, |e| ciclos_em(e).len() == 19),
+        "esperava os 19 cards de volta; há {}",
+        ciclos_em(&c.g.estado()).len()
+    );
+    // As bordas e o home continuam certos: o corrente é o home, e a faixa é a mesma.
+    let ciclos = c.g.ciclos_publicados();
+    assert_eq!(ciclos[0], card_de(&ciclo_a(corrente(), -12)));
+    assert_eq!(ciclos.last().unwrap(), &card_de(&ciclo_a(corrente(), 6)));
+    assert_eq!(ordens_lembradas(&arquivo).len(), 19);
+}
+
+#[test]
+fn a_faixa_lembrada_volta_em_fatias_e_a_primeira_passada_so_publica_o_mais_menos_6() {
+    let d = tempfile::tempdir().unwrap();
+    let arquivo = d.path().join("hub-ciclos.json");
+    let centro = ordem_do_ciclo(&corrente());
+    let ordens: Vec<i64> = (centro - 20..=centro + 6).collect();
+    std::fs::write(
+        &arquivo,
+        serde_json::to_vec(&json!({"versao": 1, "ordens": ordens})).unwrap(),
+    )
+    .unwrap();
+    let c = reiniciar_com(&arquivo);
+    // A janela inicial chega primeiro; o resto vem depois, nunca passando de 60.
+    assert!(c.g.esperar(5000, |e| ciclos_em(e).len() == 13));
+    assert!(c.g.esperar(8000, |e| ciclos_em(e).len() == 27));
+    assert!(ciclos_em(&c.g.estado()).len() <= 60);
+}
+
+#[test]
+fn a_faixa_respeita_o_teto_de_60_paginas_e_os_limites_do_planejamento() {
+    let d = tempfile::tempdir().unwrap();
+    let arquivo = d.path().join("hub-ciclos.json");
+    let centro = ordem_do_ciclo(&corrente());
+    let ordens: Vec<i64> = (centro - 90..=centro + 40).collect();
+    std::fs::write(
+        &arquivo,
+        serde_json::to_vec(&json!({"versao": 1, "ordens": ordens})).unwrap(),
+    )
+    .unwrap();
+    let mut c = Cenario::novo(MEIO_DIA);
+    c.arquivo = Some(arquivo.clone());
+    // Os limites do planejamento: 20 antes e 20 depois.
+    c.plano
+        .definir_limites(ciclo_a(corrente(), -20), ciclo_a(corrente(), 20));
+    c.ligar(SEGREDO);
+    // 41 ciclos cabem nos limites e no teto.
+    assert!(c.g.esperar(8000, |e| ciclos_em(e).len() == 41));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(ciclos_em(&c.g.estado()).len(), 41);
+    let lembradas = ordens_lembradas(&arquivo);
+    assert_eq!(lembradas.len(), 41);
+    assert!(
+        lembradas
+            .iter()
+            .all(|o| (centro - 20..=centro + 20).contains(o))
+    );
+}
+
+#[test]
+fn estado_ausente_ou_corrompido_cai_no_comportamento_de_hoje() {
+    let d = tempfile::tempdir().unwrap();
+    let casos: [(&str, Option<&[u8]>); 5] = [
+        ("ausente", None),
+        ("lixo", Some(b"\xff\xfe nao e json")),
+        ("outro-formato", Some(br#"{"ordens": "x"}"#)),
+        (
+            "versao-nova",
+            Some(br#"{"versao": 99, "ordens": [24000, 24001]}"#),
+        ),
+        (
+            "ordens-absurdas",
+            Some(br#"{"versao": 1, "ordens": [9223372036854775807, -9223372036854775808]}"#),
+        ),
+    ];
+    for (nome, conteudo) in casos {
+        let arquivo = d.path().join(format!("{nome}.json"));
+        if let Some(b) = conteudo {
+            std::fs::write(&arquivo, b).unwrap();
+        }
+        let c = reiniciar_com(&arquivo);
+        c.esperar_tudo();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        assert_eq!(ciclos_em(&c.g.estado()).len(), 13, "caso {nome}");
+        assert_eq!(ordens_lembradas(&arquivo).len(), 13, "caso {nome}");
+    }
 }

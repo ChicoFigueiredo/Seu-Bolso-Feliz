@@ -653,6 +653,7 @@ mod testes {
             republicar_ms: 15 * 60_000,
             recuo_inicial_ms: 10,
             recuo_maximo_ms: 80,
+            arquivo_dos_ciclos: None,
         };
         let (p2, pa) = (ponte.clone(), Arc::clone(&parar));
         let fio = std::thread::spawn(move || {
