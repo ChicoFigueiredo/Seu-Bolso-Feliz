@@ -71,6 +71,51 @@ pub fn iso_utc(ms: i64) -> String {
     )
 }
 
+/// O instante, em segundos Unix, de um texto ISO 8601 com deslocamento: `2026-11-28T14:03:00-03:00`,
+/// `2026-11-28T17:03:00Z`, com ou sem fração de segundo. Sem deslocamento, ou fora do formato,
+/// `None`: não se adivinha o fuso de uma data que o aparelho não carimbou.
+#[must_use]
+pub fn instante_de_iso(texto: &str) -> Option<i64> {
+    let (dia, resto) = texto.trim().split_once(['T', 't'])?;
+    let data = Data::de_iso(dia)?;
+    let hora = resto.get(..8)?;
+    let (h, m, s) = (
+        hora.get(0..2)?.parse::<i64>().ok()?,
+        hora.get(3..5)?.parse::<i64>().ok()?,
+        hora.get(6..8)?.parse::<i64>().ok()?,
+    );
+    if hora.as_bytes().get(2) != Some(&b':')
+        || hora.as_bytes().get(5) != Some(&b':')
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..61).contains(&s)
+    {
+        return None;
+    }
+    let mut cauda = &resto[8..];
+    if let Some(fracao) = cauda.strip_prefix('.') {
+        let digitos = fracao.bytes().take_while(u8::is_ascii_digit).count();
+        if digitos == 0 {
+            return None;
+        }
+        cauda = &fracao[digitos..];
+    }
+    let deslocamento = match cauda {
+        "Z" | "z" => 0,
+        c if c.len() == 6 && (c.starts_with('+') || c.starts_with('-')) => {
+            let hh = c.get(1..3)?.parse::<i64>().ok()?;
+            let mm = c.get(4..6)?.parse::<i64>().ok()?;
+            if c.as_bytes().get(3) != Some(&b':') || hh > 23 || mm > 59 {
+                return None;
+            }
+            let total = hh * 3600 + mm * 60;
+            if c.starts_with('-') { -total } else { total }
+        }
+        _ => return None,
+    };
+    Some(data.dias_desde_1970() * 86_400 + h * 3600 + m * 60 + s - deslocamento)
+}
+
 /// Corta em `max` caracteres, com reticências quando cortou.
 #[must_use]
 pub fn cortar(texto: &str, max: usize) -> String {
@@ -107,6 +152,24 @@ mod testes {
         // Meia-noite em São Paulo é 03:00Z.
         assert_eq!(dia_de(ms + 30 * 60_000).to_string(), "2026-12-20");
         assert_eq!(hora_de(ms + 30 * 60_000), 0);
+    }
+
+    #[test]
+    fn instante_de_iso_entende_o_deslocamento_e_recusa_o_que_nao_e_carimbado() {
+        // 2026-12-20T02:30:00Z.
+        let z = 1_797_733_800;
+        assert_eq!(instante_de_iso("2026-12-20T02:30:00Z"), Some(z));
+        assert_eq!(instante_de_iso("2026-12-19T23:30:00-03:00"), Some(z));
+        assert_eq!(instante_de_iso("2026-12-20T05:30:00.123+03:00"), Some(z));
+        assert_eq!(instante_de_iso("2026-12-20T02:30:00.5Z"), Some(z));
+        // Sem deslocamento, fora do formato ou impossível: nada.
+        assert_eq!(instante_de_iso("2026-12-20T02:30:00"), None);
+        assert_eq!(instante_de_iso("2026-12-20"), None);
+        assert_eq!(instante_de_iso("ontem"), None);
+        assert_eq!(instante_de_iso("2026-13-20T02:30:00Z"), None);
+        assert_eq!(instante_de_iso("2026-12-20T25:30:00Z"), None);
+        assert_eq!(instante_de_iso("2026-12-20T02:30:00+0300"), None);
+        assert_eq!(instante_de_iso("2026-12-20T02:30:00.Z"), None);
     }
 
     #[test]

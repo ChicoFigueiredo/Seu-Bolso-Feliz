@@ -103,6 +103,60 @@ pub struct AcaoRecebida {
     pub duravel: bool,
 }
 
+/// O maior corpo JSON que o cliente aceita do Gateway.
+const LIMITE_DO_JSON: usize = 4 * 1024 * 1024;
+
+/// O maior arquivo de um envio (8 MiB, `MAX_SHARE_FILE_BYTES` do contrato).
+pub const MAXIMO_DO_ARQUIVO: usize = 8 * 1024 * 1024;
+
+/// O arquivo de um envio, como o Gateway o descreve.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArquivoDoEnvio {
+    /// O nome original (sem pastas).
+    pub nome: String,
+    /// O tipo (`image/jpeg`, `image/png`, `image/webp` ou `application/pdf` no contrato).
+    pub mime: String,
+    /// Bytes.
+    pub tamanho: u64,
+    /// SHA-256 em hexadecimal minúsculo.
+    pub sha256: String,
+}
+
+/// Um envio do celular (`shares/next`). Nunca mostra a nota nem o texto do OCR, nem em `Debug`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct EnvioRecebido {
+    /// O `shareId`: a chave de idempotência.
+    pub id: String,
+    /// O arquivo; `None` quando o envio é um link (`kind: "url"`).
+    pub arquivo: Option<ArquivoDoEnvio>,
+    /// O texto que o OCR do aparelho leu (até 20 000 caracteres).
+    pub texto_do_ocr: Option<String>,
+    /// Quando a foto foi tirada (EXIF), ISO com deslocamento.
+    pub capturado_em: Option<String>,
+    /// A nota do usuário (até 2000 caracteres).
+    pub nota: Option<String>,
+    /// Quando o usuário mandou (`sharedAt`), ISO.
+    pub enviado_em: Option<String>,
+}
+
+impl std::fmt::Debug for EnvioRecebido {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EnvioRecebido")
+            .field(
+                "arquivo",
+                &self.arquivo.as_ref().map(|a| (&a.mime, a.tamanho)),
+            )
+            .finish_non_exhaustive()
+    }
+}
+
+fn id_de_envio_valido(id: &str) -> bool {
+    (16..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
 /// Um token e quando deixa de valer.
 #[derive(Debug)]
 struct Token {
@@ -237,15 +291,17 @@ impl ClienteHub {
             .ok_or(ErroDoGateway::Resposta)
     }
 
-    /// Um pedido autenticado. Devolve `(status, corpo)`; o corpo é `None` no 204.
-    fn enviar(
+    /// Um pedido autenticado, sem interpretar o corpo: `(status, corpo, Content-Type)`. Renova o
+    /// token no primeiro 401. Só devolve `Ok` para 2xx; o resto vira [`ErroDoGateway`].
+    fn executar(
         &mut self,
         metodo: Method,
         caminho: &str,
         corpo: Option<&Value>,
         chave: Option<&str>,
         espera: Duration,
-    ) -> Result<(u16, Option<Value>), ErroDoGateway> {
+        limite_do_corpo: usize,
+    ) -> Result<(u16, Vec<u8>, Option<String>), ErroDoGateway> {
         let mut renovou = false;
         loop {
             let token = self.token_valido()?;
@@ -253,7 +309,7 @@ impl ClienteHub {
                 .http
                 .request(metodo.clone(), format!("{}{caminho}", self.base))
                 .bearer_auth(&token)
-                .header("accept", "application/json")
+                .header("accept", "application/json, */*")
                 .timeout(espera + self.folga);
             if let Some(c) = chave {
                 pedido = pedido.header("idempotency-key", c);
@@ -272,15 +328,31 @@ impl ClienteHub {
                 continue;
             }
             if status == 204 {
-                return Ok((204, None));
+                return Ok((204, Vec::new(), None));
             }
-            let texto = resposta.text().map_err(|_| ErroDoGateway::Rede)?;
-            let json: Option<Value> = serde_json::from_str(&texto).ok();
+            let tipo = resposta
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_owned);
+            // Um corpo que passa do limite é lixo ou ataque: nem chega a ser lido inteiro.
+            if resposta
+                .content_length()
+                .is_some_and(|n| n > limite_do_corpo as u64)
+            {
+                return Err(ErroDoGateway::Resposta);
+            }
+            let bytes = resposta.bytes().map_err(|_| ErroDoGateway::Rede)?.to_vec();
+            if bytes.len() > limite_do_corpo {
+                return Err(ErroDoGateway::Resposta);
+            }
+            let json = || serde_json::from_slice::<Value>(&bytes).ok();
             return match status {
-                200..=299 => Ok((status, json)),
+                200..=299 => Ok((status, bytes, tipo)),
                 403 => Err(ErroDoGateway::NaoAutorizado),
                 404 => Err(ErroDoGateway::NaoEncontrado),
                 409 => {
+                    let json = json();
                     let codigo = json
                         .as_ref()
                         .and_then(|j| j["code"].as_str())
@@ -299,6 +371,20 @@ impl ClienteHub {
                 outro => Err(ErroDoGateway::Recusado(outro)),
             };
         }
+    }
+
+    /// Um pedido autenticado. Devolve `(status, corpo)`; o corpo é `None` no 204.
+    fn enviar(
+        &mut self,
+        metodo: Method,
+        caminho: &str,
+        corpo: Option<&Value>,
+        chave: Option<&str>,
+        espera: Duration,
+    ) -> Result<(u16, Option<Value>), ErroDoGateway> {
+        let (status, bytes, _) =
+            self.executar(metodo, caminho, corpo, chave, espera, LIMITE_DO_JSON)?;
+        Ok((status, serde_json::from_slice(&bytes).ok()))
     }
 
     fn caminho(&self, resto: &str) -> String {
@@ -414,6 +500,118 @@ impl ClienteHub {
             &caminho,
             Some(&json!({})),
             Some(&format!("resolve:{alert_id}")),
+            Duration::ZERO,
+        )
+        .map(|_| ())
+    }
+
+    /// `GET /shares/next?waitMs=`: o próximo envio ou `None` (204: chamar de novo). A entrega é
+    /// "ao menos uma vez": um envio sem `ack` volta depois de 5 minutos.
+    ///
+    /// # Errors
+    /// [`ErroDoGateway`]; 403 (a credencial não tem `shares.consume`) é `NaoAutorizado`.
+    pub fn proximo_envio(
+        &mut self,
+        espera_ms: u64,
+    ) -> Result<Option<EnvioRecebido>, ErroDoGateway> {
+        let caminho = self.caminho(&format!("shares/next?waitMs={}", espera_ms.min(30_000)));
+        let (_, corpo) = self.enviar(
+            Method::GET,
+            &caminho,
+            None,
+            None,
+            Duration::from_millis(espera_ms.min(30_000)),
+        )?;
+        let Some(corpo) = corpo else {
+            return Ok(None);
+        };
+        let e = corpo.get("share").ok_or(ErroDoGateway::Resposta)?;
+        let texto = |k: &str| e.get(k).and_then(Value::as_str).map(str::to_owned);
+        let id = texto("shareId").ok_or(ErroDoGateway::Resposta)?;
+        if !id_de_envio_valido(&id) {
+            return Err(ErroDoGateway::Resposta);
+        }
+        let arquivo = match e.get("kind").and_then(Value::as_str) {
+            Some("file") => {
+                let a = e.get("file").ok_or(ErroDoGateway::Resposta)?;
+                let t = |k: &str| a.get(k).and_then(Value::as_str).map(str::to_owned);
+                Some(ArquivoDoEnvio {
+                    nome: t("name").ok_or(ErroDoGateway::Resposta)?,
+                    mime: t("mime").ok_or(ErroDoGateway::Resposta)?,
+                    tamanho: a
+                        .get("size")
+                        .and_then(Value::as_u64)
+                        .ok_or(ErroDoGateway::Resposta)?,
+                    sha256: t("sha256").ok_or(ErroDoGateway::Resposta)?,
+                })
+            }
+            Some("url") => None,
+            _ => return Err(ErroDoGateway::Resposta),
+        };
+        Ok(Some(EnvioRecebido {
+            id,
+            arquivo,
+            texto_do_ocr: texto("ocrText"),
+            capturado_em: texto("capturedAt"),
+            nota: texto("note"),
+            enviado_em: texto("sharedAt"),
+        }))
+    }
+
+    /// `GET /shares/{id}/file`: os bytes crus do envio. Baixe ANTES de confirmar: o `ack` apaga o
+    /// arquivo no Gateway. Quem chama confere tamanho e `sha256`.
+    ///
+    /// # Errors
+    /// [`ErroDoGateway`]; `NaoEncontrado` se o arquivo não está mais lá.
+    pub fn baixar_arquivo(&mut self, id: &str) -> Result<Vec<u8>, ErroDoGateway> {
+        if !id_de_envio_valido(id) {
+            return Err(ErroDoGateway::Resposta);
+        }
+        let caminho = self.caminho(&format!("shares/{id}/file"));
+        let (_, bytes, _) = self.executar(
+            Method::GET,
+            &caminho,
+            None,
+            None,
+            Duration::from_secs(30),
+            MAXIMO_DO_ARQUIVO,
+        )?;
+        Ok(bytes)
+    }
+
+    /// `POST /shares/{id}/ack` com `confirmed`: o SBF guardou o envio. O Gateway apaga o arquivo.
+    /// Repetir é inofensivo (o mesmo desfecho devolve o mesmo envio).
+    ///
+    /// # Errors
+    /// [`ErroDoGateway`].
+    pub fn confirmar_envio(&mut self, id: &str) -> Result<(), ErroDoGateway> {
+        self.ack(id, &json!({"outcome": "confirmed"}))
+    }
+
+    /// `POST /shares/{id}/ack` com `rejected` e o motivo (curto, o usuário o lê no celular).
+    ///
+    /// # Errors
+    /// [`ErroDoGateway`].
+    pub fn rejeitar_envio(&mut self, id: &str, motivo: &str) -> Result<(), ErroDoGateway> {
+        let motivo = crate::formato::cortar(motivo.trim(), 200);
+        let motivo = if motivo.is_empty() {
+            "recusado".to_owned()
+        } else {
+            motivo
+        };
+        self.ack(id, &json!({"outcome": "rejected", "message": motivo}))
+    }
+
+    fn ack(&mut self, id: &str, corpo: &Value) -> Result<(), ErroDoGateway> {
+        if !id_de_envio_valido(id) {
+            return Err(ErroDoGateway::Resposta);
+        }
+        let caminho = self.caminho(&format!("shares/{id}/ack"));
+        self.enviar(
+            Method::POST,
+            &caminho,
+            Some(corpo),
+            Some(&format!("share:{id}")),
             Duration::ZERO,
         )
         .map(|_| ())

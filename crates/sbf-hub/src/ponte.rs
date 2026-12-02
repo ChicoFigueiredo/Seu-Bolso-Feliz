@@ -15,9 +15,11 @@ use serde_json::json;
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
 use crate::despacho::{Resposta, despachar};
+use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
 use crate::plano::{PlanoDoHub, VisaoDoCiclo};
+use crate::recebimento::Recebimento;
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
 use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_ciclo};
 
@@ -126,11 +128,21 @@ const MOTIVO_SEM_REDE: &str = "sem conexão com o Gateway";
 const MOTIVO_CREDENCIAL: &str = "credencial recusada";
 const MOTIVO_AUTORIZACAO: &str = "o Gateway não autorizou o plugin";
 
+/// Um envio do celular guardado no cofre, para o log: **só** o tamanho e o tipo (F3-CA-09).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EnvioRegistrado {
+    /// Bytes do arquivo.
+    pub tamanho: usize,
+    /// Um dos tipos aceitos (`image/jpeg`, `image/png`, `image/webp`, `application/pdf`).
+    pub mime: &'static str,
+}
+
 /// A ponte: o estado observável e a fila de eventos do log. Clonar dá outra mão no mesmo estado.
 #[derive(Debug, Clone, Default)]
 pub struct Ponte {
     estado: Arc<Mutex<EstadoDaPonte>>,
     eventos: Arc<Mutex<Vec<&'static str>>>,
+    envios: Arc<Mutex<Vec<EnvioRegistrado>>>,
 }
 
 fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -196,7 +208,21 @@ impl Ponte {
         std::mem::take(&mut *travar(&self.eventos))
     }
 
-    fn evento(&self, rotulo: &'static str) {
+    /// Os envios do celular guardados desde a última chamada (o worker escreve "envio recebido"
+    /// com o tamanho e o tipo; nunca o nome, o texto nem a nota).
+    #[must_use]
+    pub fn colher_envios(&self) -> Vec<EnvioRegistrado> {
+        std::mem::take(&mut *travar(&self.envios))
+    }
+
+    pub(crate) fn envio_recebido(&self, tamanho: usize, mime: &'static str) {
+        let mut e = travar(&self.envios);
+        if e.len() < 200 {
+            e.push(EnvioRegistrado { tamanho, mime });
+        }
+    }
+
+    pub(crate) fn evento(&self, rotulo: &'static str) {
         let mut e = travar(&self.eventos);
         if e.len() < 200 {
             e.push(rotulo);
@@ -217,22 +243,43 @@ impl Ponte {
         relogio: &dyn Relogio,
         parar: &AtomicBool,
     ) {
+        self.rodar_com_envios(config, credenciais, plano, None, relogio, parar);
+    }
+
+    /// Como [`Ponte::rodar`], e com um `recebedor` também recebe os comprovantes que o celular
+    /// compartilha (F3), numa segunda thread com cliente próprio: o long-poll das ações e o dos
+    /// envios nunca esperam um pelo outro. Sem recebedor, nenhum envio é consumido.
+    pub fn rodar_com_envios(
+        &self,
+        config: Config,
+        credenciais: Credenciais,
+        plano: Box<dyn PlanoDoHub>,
+        recebedor: Option<Box<dyn RecebedorDeEnvios>>,
+        relogio: &dyn Relogio,
+        parar: &AtomicBool,
+    ) {
         self.mudar(EstadoDaPonte::Conectando);
         self.evento("conectando");
         let folga = Duration::from_secs(15);
-        let cliente = match ClienteHub::novo(&config.base, &config.plugin, credenciais, folga) {
-            Ok(c) => c,
-            Err(_) => {
-                self.mudar(EstadoDaPonte::Desconectada {
-                    motivo: "endereço do Gateway inválido".to_owned(),
-                });
-                self.evento("endereco_invalido");
-                return;
-            }
-        };
+        let cliente =
+            match ClienteHub::novo(&config.base, &config.plugin, credenciais.clone(), folga) {
+                Ok(c) => c,
+                Err(_) => {
+                    self.mudar(EstadoDaPonte::Desconectada {
+                        motivo: "endereço do Gateway inválido".to_owned(),
+                    });
+                    self.evento("endereco_invalido");
+                    return;
+                }
+            };
+        let envios = recebedor.and_then(|recebedor| {
+            let cliente =
+                ClienteHub::novo(&config.base, &config.plugin, credenciais, folga).ok()?;
+            Some((cliente, recebedor))
+        });
         let mut laco = Laco {
             ponte: self,
-            cfg: config,
+            cfg: config.clone(),
             cliente,
             plano,
             relogio,
@@ -246,7 +293,28 @@ impl Ponte {
             ultima_tela_em: None,
             falhas: 0,
         };
-        laco.rodar();
+        let encerrar = AtomicBool::new(false);
+        std::thread::scope(|escopo| {
+            if let Some((cliente, recebedor)) = envios {
+                let mut recebimento = Recebimento {
+                    ponte: self,
+                    config: &config,
+                    cliente,
+                    recebedor,
+                    relogio,
+                    parar,
+                    encerrar: &encerrar,
+                    tentativas: HashMap::new(),
+                };
+                std::thread::Builder::new()
+                    .name("sbf-hub-envios".to_owned())
+                    .spawn_scoped(escopo, move || recebimento.rodar())
+                    .ok();
+            }
+            laco.rodar();
+            // O laço das ações acabou (parada ou credencial recusada): os envios também.
+            encerrar.store(true, Ordering::Relaxed);
+        });
     }
 }
 

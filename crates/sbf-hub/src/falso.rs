@@ -9,6 +9,7 @@ use sha2::{Digest, Sha256};
 
 use sbf_livro::Data;
 
+use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
     AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
     PagamentoDoHub, PlanoDoHub, ResultadoDaAcao, VisaoDoCiclo,
@@ -304,5 +305,103 @@ impl RelogioFalso {
 impl crate::ponte::Relogio for RelogioFalso {
     fn agora_ms(&self) -> i64 {
         self.0.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+/// Um envio que o [`RecebedorFalso`] guardou (dados fictícios dos testes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvioGuardado {
+    /// O `shareId`.
+    pub id: String,
+    /// O nome do arquivo.
+    pub nome: String,
+    /// O tipo.
+    pub mime: String,
+    /// Os bytes.
+    pub bytes: Vec<u8>,
+    /// O texto do OCR do aparelho.
+    pub texto_do_ocr: Option<String>,
+    /// A nota.
+    pub nota: Option<String>,
+    /// Quando a foto foi tirada (segundos Unix).
+    pub capturado_em: Option<i64>,
+    /// O dia do envio.
+    pub dia_do_envio: Data,
+}
+
+#[derive(Debug, Default)]
+struct InternoDoRecebedor {
+    guardados: Vec<EnvioGuardado>,
+    chamadas: usize,
+    falhas_transitorias: usize,
+    recusar_com: Option<String>,
+}
+
+/// Um [`RecebedorDeEnvios`] em memória: idempotente por `shareId`, com falhas injetáveis. Clonar
+/// dá outra mão no mesmo recebedor.
+#[derive(Debug, Clone, Default)]
+pub struct RecebedorFalso(Arc<Mutex<InternoDoRecebedor>>);
+
+impl RecebedorFalso {
+    /// Um recebedor vazio.
+    #[must_use]
+    pub fn novo() -> Self {
+        Self::default()
+    }
+
+    fn dentro(&self) -> MutexGuard<'_, InternoDoRecebedor> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Os próximos `n` recebimentos falham com [`ErroDoRecebimento::Transitorio`].
+    pub fn falhar_transitoriamente(&self, n: usize) {
+        self.dentro().falhas_transitorias = n;
+    }
+
+    /// Todo recebimento passa a falhar para sempre, com este motivo.
+    pub fn recusar_com(&self, motivo: &str) {
+        self.dentro().recusar_com = Some(motivo.to_owned());
+    }
+
+    /// Os envios guardados, na ordem.
+    #[must_use]
+    pub fn guardados(&self) -> Vec<EnvioGuardado> {
+        self.dentro().guardados.clone()
+    }
+
+    /// Quantas vezes `receber` foi chamado (com ou sem sucesso).
+    #[must_use]
+    pub fn chamadas(&self) -> usize {
+        self.dentro().chamadas
+    }
+}
+
+impl RecebedorDeEnvios for RecebedorFalso {
+    fn receber(&mut self, e: &EnvioParaGravar<'_>) -> Result<(), ErroDoRecebimento> {
+        let mut d = self.dentro();
+        d.chamadas += 1;
+        if let Some(motivo) = &d.recusar_com {
+            return Err(ErroDoRecebimento::Permanente(motivo.clone()));
+        }
+        if d.falhas_transitorias > 0 {
+            d.falhas_transitorias -= 1;
+            return Err(ErroDoRecebimento::Transitorio);
+        }
+        if d.guardados.iter().any(|g| g.id == e.id) {
+            return Ok(());
+        }
+        d.guardados.push(EnvioGuardado {
+            id: e.id.to_owned(),
+            nome: e.nome.to_owned(),
+            mime: e.mime.to_owned(),
+            bytes: e.bytes.to_vec(),
+            texto_do_ocr: e.texto_do_ocr.map(str::to_owned),
+            nota: e.nota.map(str::to_owned),
+            capturado_em: e.capturado_em,
+            dia_do_envio: e.dia_do_envio,
+        });
+        Ok(())
     }
 }
