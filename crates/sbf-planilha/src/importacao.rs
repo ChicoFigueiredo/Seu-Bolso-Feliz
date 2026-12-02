@@ -10,7 +10,7 @@ use std::collections::HashSet;
 use sbf_planejamento::{
     Alteracao, Autor, Centavos, Certeza, Competencia, Composicao, Data, Escopo, EstadoDaOcorrencia,
     Excecao, Fonte, Frequencia, Grupo, IdOcorrencia, MudancaDeVersao, Natureza, NovoRecorrente,
-    OrigemImportada, Planejamento, Prazo, Recorrente, TipoDeRubrica, Versao,
+    OrigemDoPagamento, OrigemImportada, Planejamento, Prazo, Recorrente, TipoDeRubrica, Versao,
 };
 
 use crate::Resultado;
@@ -25,11 +25,13 @@ const DIA_PADRAO_DO_SALARIO: u8 = 1;
 pub(crate) const NOME_DO_SALARIO: &str = "Salário";
 pub(crate) const LINHA_DO_SALARIO: u32 = 3;
 
-/// O pago informado da coluna J, para virar `Excecao::PagoInformado`.
+/// O "Valor Pago" da planilha, para virar UM pagamento informado de origem `planilha`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PagoDoMes {
     pub competencia: Competencia,
     pub valor: Centavos,
+    /// A planilha não traz a data do pagamento: vale o vencimento da linha.
+    pub data: Data,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -682,6 +684,7 @@ pub(crate) fn candidato_da_linha(
     let pago = l.pago.filter(|p| p.0 > 0).map(|valor| PagoDoMes {
         competencia: ocorrencia,
         valor,
+        data: l.vencimento.unwrap_or_else(|| ocorrencia.dia(1)),
     });
     Candidato {
         linha: l.linha,
@@ -713,22 +716,69 @@ pub(crate) fn candidato_da_linha(
     }
 }
 
-pub(crate) fn excecao_de_pago(recorrente: &str, prazo: &Prazo, pago: &PagoDoMes) -> Alteracao {
+/// A ocorrência a que o pago da planilha se refere.
+pub(crate) fn ocorrencia_do_pago(
+    recorrente: &str,
+    prazo: &Prazo,
+    pago: &PagoDoMes,
+) -> IdOcorrencia {
     let parcela = match prazo {
         Prazo::Parcelas { primeira, .. } if *primeira == pago.competencia => Some(1),
         _ => None,
     };
-    Alteracao::Excecao {
-        ocorrencia: IdOcorrencia {
-            recorrente: recorrente.to_owned(),
-            competencia: pago.competencia,
-            parcela,
-        },
-        excecao: Excecao::PagoInformado {
-            valor: pago.valor,
-            data: None::<Data>,
-        },
+    IdOcorrencia {
+        recorrente: recorrente.to_owned(),
+        competencia: pago.competencia,
+        parcela,
     }
+}
+
+/// A chave da prova de um pago da planilha: (arquivo, aba, linha). A mesma linha do mesmo
+/// arquivo nunca soma duas vezes, por mais que o arquivo seja reimportado.
+pub(crate) fn prova_da_planilha(sha256: &str, aba: &str, linha: u32) -> String {
+    format!("planilha:{sha256}:{aba}:{linha}")
+}
+
+/// O pagamento informado (de origem `planilha`) que o "Valor Pago" da linha vira.
+pub(crate) fn pagamento_da_planilha(
+    recorrente: &str,
+    prazo: &Prazo,
+    pago: &PagoDoMes,
+    prova: String,
+) -> Alteracao {
+    Alteracao::InformarPagamento {
+        ocorrencia: ocorrencia_do_pago(recorrente, prazo, pago),
+        valor: pago.valor,
+        data: pago.data,
+        prova: Some(prova),
+        ordem: None,
+        origem: OrigemDoPagamento::Planilha,
+    }
+}
+
+/// Grava o pago da planilha, a menos que a ocorrência já tenha algum pagamento informado
+/// (o que o usuário informou, ou a mesma linha de uma importação anterior, vale: a planilha
+/// não soma por cima). Devolve se gravou.
+fn informar_pago(
+    plan: &mut dyn Planejamento,
+    recorrente: &str,
+    prazo: &Prazo,
+    pago: &PagoDoMes,
+    prova: String,
+    ja_existe: bool,
+) -> Resultado<bool> {
+    if ja_existe
+        && !plan
+            .pagamentos_informados(&ocorrencia_do_pago(recorrente, prazo, pago))?
+            .is_empty()
+    {
+        return Ok(false);
+    }
+    let recibo = plan.aplicar(
+        pagamento_da_planilha(recorrente, prazo, pago, prova),
+        Autor::Importacao,
+    )?;
+    Ok(!recibo.alteracao_id.is_empty())
 }
 
 /// A ocorrência a adiar, a menos que o planejamento já a mostre como adiada (idempotência:
@@ -818,11 +868,10 @@ pub fn confirmar(previa: &Previa, plan: &mut dyn Planejamento) -> Resultado<Conf
             salario_id = Some(recibo.alvo.clone());
         }
         if let Some(p) = &n.pago {
-            plan.aplicar(
-                excecao_de_pago(&recibo.alvo, &n.recorrente.prazo, p),
-                Autor::Importacao,
-            )?;
-            c.pagos_informados += 1;
+            let prova = prova_da_planilha(&previa.sha256, &previa.aba, n.linha);
+            if informar_pago(plan, &recibo.alvo, &n.recorrente.prazo, p, prova, false)? {
+                c.pagos_informados += 1;
+            }
         }
         if let Some(comp) = n.adiar {
             adiar_sem_data(plan, &recibo.alvo, &n.recorrente.prazo, comp)?;
@@ -835,11 +884,10 @@ pub fn confirmar(previa: &Previa, plan: &mut dyn Planejamento) -> Resultado<Conf
             salario_id = Some(e.recorrente.clone());
         }
         if let (CasadoPor::Nome, Some(p)) = (e.por, &e.pago) {
-            plan.aplicar(
-                excecao_de_pago(&e.recorrente, &Prazo::Desconhecido, p),
-                Autor::Importacao,
-            )?;
-            c.pagos_informados += 1;
+            let prova = prova_da_planilha(&previa.sha256, &previa.aba, e.linha);
+            if informar_pago(plan, &e.recorrente, &Prazo::Desconhecido, p, prova, true)? {
+                c.pagos_informados += 1;
+            }
         }
         if let Some(comp) = e.adiar {
             let prazo = prazo_de(plan, &e.recorrente)?;
@@ -872,11 +920,10 @@ pub fn confirmar(previa: &Previa, plan: &mut dyn Planejamento) -> Resultado<Conf
             c.adiadas += 1;
         }
         if let Some(p) = &a.pago {
-            plan.aplicar(
-                excecao_de_pago(&a.recorrente, &Prazo::Desconhecido, p),
-                Autor::Importacao,
-            )?;
-            c.pagos_informados += 1;
+            let prova = prova_da_planilha(&previa.sha256, &previa.aba, a.linha);
+            if informar_pago(plan, &a.recorrente, &Prazo::Desconhecido, p, prova, true)? {
+                c.pagos_informados += 1;
+            }
         }
     }
     if let (Some(comp), Some(salario)) = (&previa.composicao, salario_id) {
@@ -1000,7 +1047,8 @@ mod testes {
             aluguel.pago,
             Some(PagoDoMes {
                 competencia: COMP,
-                valor: Centavos(150_000)
+                valor: Centavos(150_000),
+                data: aluguel.recorrente.primeira_versao.desde.dia(5)
             })
         );
         assert_eq!(
@@ -1138,14 +1186,16 @@ mod testes {
             ["Salário", "Essencial", "Lar", "Parcial"]
         );
         assert!(matches!(plan.aplicadas[0].0, Alteracao::CriarGrupo { .. }));
-        assert_eq!(plan.excecoes.len(), 1);
-        assert!(matches!(
-            plan.excecoes[0].1,
-            Excecao::PagoInformado {
-                valor: Centavos(150_000),
-                ..
-            }
-        ));
+        // O "Valor Pago" vira UM pagamento informado de origem `planilha`, com a prova
+        // (arquivo, aba, linha); nenhuma exceção `pago_informado` é gravada.
+        assert!(plan.excecoes.is_empty());
+        assert_eq!(plan.pagamentos.len(), 1);
+        assert_eq!(plan.pagamentos[0].valor, Centavos(150_000));
+        assert_eq!(plan.pagamentos[0].origem, OrigemDoPagamento::Planilha);
+        assert_eq!(
+            plan.pagamentos[0].prova.as_deref(),
+            Some(format!("planilha:{SHA}:{ABA}:7").as_str())
+        );
 
         let antes = plan.aplicadas.len();
         let p2 = previa(&a, SHA, &plan, COMP).expect("previa 2");
