@@ -10,9 +10,9 @@ use sbf_livro::Data;
 use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub,
-    ResultadoDaAcao, RitaDoHub,
+    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher,
+    AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar,
+    AcaoDeProposta, AcaoDeRetomar, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao, RitaDoHub,
 };
 use crate::privacidade::mascarar_texto;
 use crate::telas::{ciclo_da_tela, ciclo_do_nome, prefixo_da_ocorrencia, revisao_do_item};
@@ -25,6 +25,12 @@ pub const ACAO_DESFAZER: &str = "desfazer";
 pub const ACAO_NAO_PAGUEI: &str = "nao-paguei";
 /// O `actionId` do checklist "Paguei os marcados" de um card de ciclo.
 pub const ACAO_PAGUEI_MARCADOS: &str = "paguei-marcados";
+/// O `actionId` do formulário "Pausar daqui para frente" do detalhe de uma ocorrência.
+pub const ACAO_PAUSAR: &str = "pausar";
+/// O `actionId` do botão "Desfazer a pausa" (a pausa começa no mês da ocorrência).
+pub const ACAO_DESFAZER_PAUSA: &str = "desfazer-pausa";
+/// O `actionId` do botão "Retomar a partir deste mês" do detalhe de uma ocorrência pausada.
+pub const ACAO_RETOMAR: &str = "retomar";
 /// O `actionId` que o app manda para abrir uma Tela que não está publicada (`onDemand`). Quem a
 /// atende é a ponte (ela sabe o que está publicado), não o plano.
 pub const ACAO_ABRIR_TELA: &str = "abrir-tela";
@@ -90,6 +96,13 @@ fn inteiro(p: &Map<String, Value>, k: &str) -> Option<i64> {
     (f.fract() == 0.0 && (i as f64 - f).abs() < 0.5).then_some(i)
 }
 
+/// O motivo digitado no celular: sem quebra de linha, mascarado ANTES de cortar em 200 (cortar
+/// primeiro poderia partir um CPF ao meio e deixar um pedaço dele passar pela máscara).
+fn motivo_do_celular(bruto: &str) -> String {
+    let uma_linha = bruto.replace(['\r', '\n'], " ");
+    cortar(mascarar_texto(uma_linha.trim()).trim(), 200)
+}
+
 fn pedido_invalido() -> Resposta {
     Resposta::nao("Pedido inválido; abra a ocorrência de novo")
 }
@@ -111,6 +124,9 @@ fn frase_do_motivo(m: MotivoDaRecusa) -> &'static str {
             "Esta alteração não existe mais ou já foi desfeita"
         }
         MotivoDaRecusa::NaoAplicavel => "O computador não conseguiu aplicar; confira na janela",
+        MotivoDaRecusa::CompromissoMudou => {
+            "O compromisso mudou; a proposta precisa de nova revisão"
+        }
         MotivoDaRecusa::NaoSuportada => "O computador ainda não sabe fazer isso",
     }
 }
@@ -271,6 +287,49 @@ pub fn despachar(
                 Err(_) => indisponivel(),
             }
         }
+        ACAO_PAUSAR | ACAO_RETOMAR | ACAO_DESFAZER_PAUSA => {
+            let (Some(ocorrencia), Some(revisao)) = (texto(p, "ocorrencia"), texto(p, "revisao"))
+            else {
+                return pedido_invalido();
+            };
+            // O "hoje" é o dia em que o celular criou a ação (nunca depois de agora).
+            let hoje = dia_de(a.criada_em_ms.map_or(agora_ms, |c| c.min(agora_ms)));
+            if a.acao == ACAO_PAUSAR {
+                let acao = AcaoDePausar {
+                    acao_id: a.id.clone(),
+                    ocorrencia,
+                    revisao,
+                    motivo: motivo_do_celular(&texto(p, "motivo").unwrap_or_default()),
+                    hoje,
+                };
+                match plano.pausar(acao) {
+                    Ok(r) => traduzir(r, "Pausado daqui para frente"),
+                    Err(_) => indisponivel(),
+                }
+            } else if a.acao == ACAO_DESFAZER_PAUSA {
+                let acao = AcaoDeDesfazerPausa {
+                    acao_id: a.id.clone(),
+                    ocorrencia,
+                    revisao,
+                    hoje,
+                };
+                match plano.desfazer_pausa(acao) {
+                    Ok(r) => traduzir(r, "Pausa desfeita"),
+                    Err(_) => indisponivel(),
+                }
+            } else {
+                let acao = AcaoDeRetomar {
+                    acao_id: a.id.clone(),
+                    ocorrencia,
+                    revisao,
+                    hoje,
+                };
+                match plano.retomar(acao) {
+                    Ok(r) => traduzir(r, "Retomado a partir deste mês"),
+                    Err(_) => indisponivel(),
+                }
+            }
+        }
         ACAO_PAGUEI_MARCADOS => {
             let Some(ciclo) = ciclo_da_tela(&a.tela) else {
                 return pedido_invalido();
@@ -357,6 +416,21 @@ mod testes {
     use crate::falso::{PlanoFalso, linha_de_teste};
     use crate::plano::{AplicadaDoHub, OpcaoDoHub, PainelDaRita, PerguntaDoHub, PropostaDoHub};
     use serde_json::json;
+
+    #[test]
+    fn o_motivo_do_celular_perde_a_quebra_de_linha_e_e_mascarado_antes_de_cortar() {
+        // O CPF atravessa a posição 200: cortar primeiro deixaria um pedaço dele passar.
+        let bruto = format!("{}\nCPF 123.456.789-01 fim", "a".repeat(190));
+        let m = motivo_do_celular(&bruto);
+        assert!(
+            !m.contains('\n') && !m.contains("456.789") && !m.contains("789-01"),
+            "{m}"
+        );
+        assert!(m.chars().count() <= 200);
+        assert!(m.contains(crate::privacidade::MASCARA), "{m}");
+        assert_eq!(motivo_do_celular("  viagem  "), "viagem");
+        assert_eq!(motivo_do_celular(" \n "), "");
+    }
 
     /// 2026-12-01 12:30 em São Paulo.
     const AGORA: i64 = 1_796_139_000_000;

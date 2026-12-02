@@ -1575,6 +1575,7 @@ fn alvo_da(a: &Alteracao) -> Option<String> {
         Alteracao::Editar { recorrente, .. }
         | Alteracao::Pausar { recorrente, .. }
         | Alteracao::Retomar { recorrente, .. }
+        | Alteracao::DesfazerPausa { recorrente, .. }
         | Alteracao::Cancelar { recorrente, .. }
         | Alteracao::Excluir { recorrente, .. }
         | Alteracao::Restaurar { recorrente, .. }
@@ -1613,6 +1614,7 @@ fn comp_da(a: &Alteracao) -> Option<Competencia> {
         }),
         Alteracao::Pausar { desde, .. }
         | Alteracao::Retomar { desde, .. }
+        | Alteracao::DesfazerPausa { desde, .. }
         | Alteracao::Cancelar { desde, .. } => Some(*desde),
         Alteracao::Excecao { ocorrencia, .. } | Alteracao::InformarPagamento { ocorrencia, .. } => {
             Some(ocorrencia.competencia)
@@ -1812,6 +1814,29 @@ impl PlanejamentoFicticio {
                 r.pausas.retain(|p| p.ate.is_none_or(|a| a > p.desde));
                 r.versao_do_registro += 1;
                 Ok(self.registrar(autor, &recorrente, format!("Retomou em {desde}."), &alt))
+            }
+            Alteracao::DesfazerPausa {
+                recorrente,
+                desde,
+                versao_base,
+            } => {
+                let i = self.conferir_base(&recorrente, versao_base)?;
+                let r = &mut self.recorrentes[i];
+                let antes = r.pausas.len();
+                r.pausas
+                    .retain(|p| !(p.desde == desde && p.ate.is_none_or(|a| a > desde)));
+                if r.pausas.len() == antes {
+                    return Err(ErroDoPlanejamento::Invalida(
+                        "não há pausa que comece nesta competência".into(),
+                    ));
+                }
+                r.versao_do_registro += 1;
+                Ok(self.registrar(
+                    autor,
+                    &recorrente,
+                    format!("Desfez a pausa de {desde}."),
+                    &alt,
+                ))
             }
             Alteracao::Cancelar {
                 recorrente,

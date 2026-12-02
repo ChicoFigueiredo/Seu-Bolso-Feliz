@@ -1664,4 +1664,432 @@ mod testes {
         );
         assert!(nomes.iter().any(|n| n.starts_with("regras-")), "{nomes:?}");
     }
+
+    // ------------------------------------------------------------------ pausa e retomada
+
+    const ORDEM_DE_PAUSA: &str =
+        "tira a DigitalOcean de dezembro para frente, porque agora quem paga é ela";
+
+    fn roteiro_da_pausa(oc: &str) -> Vec<Passo> {
+        let _ = oc;
+        vec![
+            chamadas(&[("buscar_compromisso", json!({"nome": "DigitalOcean"}))]),
+            chamadas(&[(
+                "propor_pausa",
+                json!({
+                    "compromisso": "DigitalOcean", "desde": "2026-12",
+                    "motivo": "agora quem paga é ela"
+                }),
+            )]),
+            fim("pronto"),
+        ]
+    }
+
+    impl Cenario {
+        /// Espera o card `tela` conter (ou deixar de conter) o trecho.
+        fn card_tem(&self, tela: &str, trecho: &str, deve: bool) -> bool {
+            let (tela, trecho) = (tela.to_owned(), trecho.to_owned());
+            self.g.esperar(20_000, move |e| {
+                e.telas
+                    .get(&tela)
+                    .is_some_and(|t| t.to_string().contains(&trecho) == deve)
+            })
+        }
+
+        fn pausas_da_digitalocean(&self) -> Vec<sbf_planejamento::Pausa> {
+            self.plano().recorrente(&self.rec).unwrap().unwrap().pausas
+        }
+    }
+
+    #[test]
+    fn a_ordem_de_tirar_vira_proposta_de_pausa_aceitar_pausa_e_o_card_ganha_a_secao_pausadas() {
+        let c = cenario_com_roteiro(|oc, _| roteiro_da_pausa(oc), false);
+        let r = c.ordem("acao-1", ORDEM_DE_PAUSA);
+        assert_eq!(r, json!({"ok": true, "message": RECEBIDA}));
+
+        // A Rita só propôs: o texto do celular diz a pausa, o motivo e que fica o previsto.
+        assert!(c.tela_tem("Aprovar"), "{}", c.tela_propostas());
+        let tela = c.tela_propostas().to_string();
+        assert!(
+            tela.contains(
+                "Pausar DigitalOcean a partir de 12/2026 — agora quem paga é ela. Fica o previsto, a pagar R$ 0."
+            ),
+            "{tela}"
+        );
+        assert!(c.pausas_da_digitalocean().is_empty(), "propor não pausa");
+        assert!(
+            c.plano()
+                .historico(None, 50)
+                .unwrap()
+                .iter()
+                .all(|e| e.autor != Autor::Hub)
+        );
+        let card = c.g.tela("ciclo-2026-11").unwrap().to_string();
+        assert!(!card.contains("\"id\":\"pausadas\""));
+        assert!(card.contains("DigitalOcean"), "ainda é saída: {card}");
+
+        // Aceitar: aplica a pausa com autor hub, a ocorrência sai do Falta pagar e vai para as
+        // Pausadas, recolhida, com o previsto.
+        let params = c.params_de("aprovar");
+        let r = c.agir("ap-1", "aprovar", &params);
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(c.pausas_da_digitalocean().len(), 1);
+        assert!(
+            c.plano()
+                .historico(None, 50)
+                .unwrap()
+                .iter()
+                .any(|e| e.autor == Autor::Hub)
+        );
+        assert!(
+            c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", true),
+            "o card devia ganhar a seção Pausadas: {}",
+            c.g.tela("ciclo-2026-11").unwrap()
+        );
+        let card = c.g.tela("ciclo-2026-11").unwrap();
+        let cs = card["components"].as_array().unwrap();
+        let secao = cs.iter().find(|x| x["id"] == "pausadas").unwrap();
+        assert_eq!(secao["collapsed"], true);
+        assert_eq!(secao["summary"], "1 pausada · R$ 150,00 previsto");
+        assert_eq!(cs[cs.len() - 2]["id"], "pausadas", "no fim do card");
+        let item = &secao["children"][0]["items"][0];
+        assert_eq!(item["title"], "DigitalOcean");
+        assert!(item["subtitle"].as_str().unwrap().contains("a pagar R$ 0"));
+        // Fora do Falta pagar: nenhum grupo em aberto leva a DigitalOcean.
+        assert!(
+            cs.iter()
+                .filter(|x| x["type"] == "section" && x["id"] != "pausadas")
+                .all(|x| !x.to_string().contains("DigitalOcean")),
+            "saiu do Falta pagar"
+        );
+
+        // O mesmo toque de novo é um efeito só; outro toque na mesma proposta já está decidido.
+        let antes = c.plano().historico(None, 50).unwrap().len();
+        let mesma = c.g.estado().entregues["ap-1"].clone();
+        c.g.estado().pendentes.push_back(mesma);
+        assert!(c.g.esperar(5000, |e| e.pendentes.is_empty()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(c.plano().historico(None, 50).unwrap().len(), antes);
+        let r = c.agir("ap-2", "aprovar", &params);
+        assert_eq!(r["ok"], false);
+        assert_eq!(c.pausas_da_digitalocean().len(), 1, "uma pausa só");
+    }
+
+    #[test]
+    fn recusar_a_proposta_de_pausa_nao_grava_nada() {
+        let c = cenario_com_roteiro(|oc, _| roteiro_da_pausa(oc), false);
+        c.ordem("acao-1", ORDEM_DE_PAUSA);
+        assert!(c.tela_tem("Aprovar"));
+        let r = c.agir("ds-1", "descartar", &c.params_de("descartar"));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(c.pausas_da_digitalocean().is_empty());
+        assert_eq!(
+            c.plano().propostas(false).unwrap()[0].estado,
+            EstadoDaProposta::Recusada
+        );
+        let card = c.g.tela("ciclo-2026-11").unwrap().to_string();
+        assert!(!card.contains("\"id\":\"pausadas\""));
+    }
+
+    #[test]
+    fn compromisso_que_mudou_antes_de_aceitar_recusa_com_mensagem_curta_e_nao_pausa() {
+        let c = cenario_com_roteiro(|oc, _| roteiro_da_pausa(oc), false);
+        c.ordem("acao-1", ORDEM_DE_PAUSA);
+        assert!(c.tela_tem("Aprovar"));
+        let params = c.params_de("aprovar");
+        // O usuário renomeia o compromisso no computador: a versão de base já é outra.
+        let mut plano = c.plano();
+        let base = plano
+            .recorrente(&c.rec)
+            .unwrap()
+            .unwrap()
+            .versao_do_registro;
+        plano
+            .aplicar(
+                Alteracao::Renomear {
+                    recorrente: c.rec.clone(),
+                    nome: "DigitalOcean (nuvem)".into(),
+                    versao_base: base,
+                },
+                Autor::Usuario,
+            )
+            .unwrap();
+        drop(plano);
+        let r = c.agir("ap-1", "aprovar", &params);
+        assert_eq!(
+            r,
+            json!({"ok": false, "message": "O compromisso mudou; a proposta precisa de nova revisão"})
+        );
+        assert!(c.pausas_da_digitalocean().is_empty());
+        assert_eq!(
+            c.plano().propostas(true).unwrap().len(),
+            1,
+            "segue pendente"
+        );
+    }
+
+    #[test]
+    fn a_ordem_de_voltar_vira_proposta_de_retomada_e_aceitar_devolve_o_mes_ao_falta_pagar() {
+        let c = cenario_com_roteiro(|oc, _| roteiro_da_pausa(oc), false);
+        c.ordem("acao-1", ORDEM_DE_PAUSA);
+        assert!(c.tela_tem("Aprovar"));
+        let r = c.agir("ap-1", "aprovar", &c.params_de("aprovar"));
+        assert_eq!(r["ok"], true, "{r}");
+        // Janeiro (card 2026-12) também está pausado, na seção Pausadas.
+        assert!(c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", true));
+
+        c.provedor.empilhar(chamadas(&[(
+            "buscar_compromisso",
+            json!({"nome": "DigitalOcean"}),
+        )]));
+        c.provedor.empilhar(chamadas(&[(
+            "propor_retomada",
+            json!({"compromisso": "DigitalOcean", "desde": "2027-01"}),
+        )]));
+        c.provedor.empilhar(fim("pronto"));
+        c.ordem("acao-2", "volta a DigitalOcean a partir de janeiro");
+        assert!(
+            c.tela_tem("Retomar DigitalOcean a partir de 01/2027"),
+            "{}",
+            c.tela_propostas()
+        );
+        assert_eq!(c.pausas_da_digitalocean()[0].ate, None, "propor não retoma");
+        let r = c.agir("ap-3", "aprovar", &c.params_de("aprovar"));
+        assert_eq!(r["ok"], true, "{r}");
+        assert_eq!(c.pausas_da_digitalocean()[0].ate, Some(comp(2027, 1)));
+        // Janeiro volta a gerar o que pagar; dezembro segue pausado.
+        assert!(
+            c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", false),
+            "{}",
+            c.g.tela("ciclo-2026-12").unwrap()
+        );
+        assert!(
+            c.g.tela("ciclo-2026-12")
+                .unwrap()
+                .to_string()
+                .contains("DigitalOcean")
+        );
+        assert!(
+            c.g.tela("ciclo-2026-11")
+                .unwrap()
+                .to_string()
+                .contains("\"id\":\"pausadas\"")
+        );
+    }
+
+    #[test]
+    fn o_motivo_com_cpf_ou_chave_pix_nao_chega_ao_provedor_nem_ao_celular() {
+        let c = cenario_com_roteiro(
+            |_, _| {
+                vec![
+                    chamadas(&[(
+                        "propor_pausa",
+                        json!({
+                            "compromisso": "DigitalOcean", "desde": "2026-12",
+                            "motivo": "paga ela, CPF 123.456.789-09, pix 12345678901"
+                        }),
+                    )]),
+                    fim("pronto"),
+                ]
+            },
+            false,
+        );
+        c.ordem(
+            "acao-1",
+            "tira a DigitalOcean, paga o CPF 123.456.789-09 pela chave 12345678901",
+        );
+        assert!(c.tela_tem("Aprovar"));
+        let r = c.agir("ap-1", "aprovar", &c.params_de("aprovar"));
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", true));
+        for tela in c.g.estado().telas.values() {
+            let t = tela.to_string();
+            assert!(
+                !t.contains("123.456.789") && !t.contains("12345678901"),
+                "{t}"
+            );
+        }
+        for p in c.provedor.pedidos() {
+            for m in p.mensagens {
+                let t = match m {
+                    Mensagem::Sistema(t) | Mensagem::Usuario(t) => t,
+                    Mensagem::Assistente { texto, chamadas } => {
+                        texto.unwrap_or_default()
+                            + &chamadas
+                                .iter()
+                                .map(|c| c.argumentos.to_string())
+                                .collect::<String>()
+                    }
+                    Mensagem::Ferramenta { conteudo, .. } => conteudo,
+                };
+                assert!(
+                    !t.contains("123.456.789") && !t.contains("12345678901"),
+                    "{t}"
+                );
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ pausar e retomar pelo detalhe
+
+    /// O `screenId` do detalhe e a revisão de uma ocorrência do ciclo `ciclo`, lidos do plano real.
+    fn detalhe_e_revisao(c: &Cenario, ciclo: &str, oc: &str) -> (String, String) {
+        use sbf_hub::PlanoDoHub as _;
+        let plano = crate::hub::PlanoDoHubSqlite::novo(c.cofre.clone(), || DIA);
+        let ciclo = sbf_livro::Ciclo::do_nome(ciclo, sbf_livro::DiaDeCorte::PADRAO).unwrap();
+        let v = plano.visao_do_ciclo(ciclo, DIA).unwrap();
+        let l = v
+            .com_detalhe()
+            .find(|l| l.id == oc)
+            .unwrap_or_else(|| panic!("sem {oc} no ciclo"))
+            .clone();
+        (sbf_hub::telas::id_da_tela_da_linha(&l), l.revisao)
+    }
+
+    fn tela_de(c: &Cenario, id: &str) -> String {
+        c.g.tela(id).map(|t| t.to_string()).unwrap_or_default()
+    }
+
+    #[test]
+    fn pausar_daqui_para_frente_pelo_detalhe_aplica_no_plano_real_uma_vez_e_retomar_volta_um_mes() {
+        let c = cenario(Vec::new(), true, false);
+        let dez = id_dez(&c.rec);
+        let (tela_dez, rev) = detalhe_e_revisao(&c, "2026-11", &dez);
+        assert!(c.g.esperar(5000, |e| e.telas.contains_key(&tela_dez)));
+        assert!(tela_de(&c, &tela_dez).contains("\"actionId\":\"pausar\""));
+
+        // Revisão velha: recusa curta, nada gravado.
+        c.g.enfileirar(
+            "p-velha",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": "velha", "motivo": "x"}),
+        );
+        let r = c.resultado("p-velha");
+        assert_eq!(
+            r,
+            json!({"ok": false, "message": "A ocorrência mudou; confira e envie de novo"})
+        );
+        assert!(c.pausas_da_digitalocean().is_empty());
+
+        c.g.enfileirar(
+            "p-1",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": rev, "motivo": "agora quem paga é ela"}),
+        );
+        assert_eq!(
+            c.resultado("p-1"),
+            json!({"ok": true, "message": "Pausado a partir de 12/2026."})
+        );
+        let pausas = c.pausas_da_digitalocean();
+        assert_eq!(pausas.len(), 1);
+        assert_eq!((pausas[0].desde, pausas[0].ate), (comp(2026, 12), None));
+        let historico = c.plano().historico(Some(&c.rec), 10).unwrap();
+        assert!(historico.iter().any(|e| e.autor == Autor::Hub));
+        // Os cards publicados daqui para frente foram republicados (dezembro e janeiro).
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", true));
+        assert!(c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", true));
+        assert!(c.card_tem(
+            &tela_dez,
+            "Pausada desde 12/2026 — agora quem paga é ela",
+            true
+        ));
+
+        // O mesmo toque de novo: um efeito só.
+        let antes = c.plano().historico(None, 100).unwrap().len();
+        let mesma = c.g.estado().entregues["p-1"].clone();
+        c.g.estado().pendentes.push_back(mesma);
+        assert!(c.g.esperar(5000, |e| e.pendentes.is_empty()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(c.plano().historico(None, 100).unwrap().len(), antes);
+
+        // No mês em que a pausa começa não há retomada (o plano recusa; o botão nem aparece).
+        assert!(!tela_de(&c, &tela_dez).contains("\"actionId\":\"retomar\""));
+        let (_, rev_dez) = detalhe_e_revisao(&c, "2026-11", &dez);
+        c.g.enfileirar(
+            "r-0",
+            &tela_dez,
+            "retomar",
+            &json!({"ocorrencia": dez, "revisao": rev_dez}),
+        );
+        let r0 = c.resultado("r-0");
+        assert_eq!(r0["ok"], false);
+        assert_eq!(
+            r0["message"],
+            "A pausa começa neste mês: use Desfazer a pausa."
+        );
+        assert_eq!(c.pausas_da_digitalocean()[0].ate, None);
+        // No mês em que a pausa começa o botão é Desfazer a pausa.
+        assert!(tela_de(&c, &tela_dez).contains("\"actionId\":\"desfazer-pausa\""));
+
+        // Retomar a partir de janeiro: abre o detalhe de janeiro (sob demanda) e toca em Retomar.
+        let jan = format!("{}:2027-01", c.rec);
+        let (tela_jan, rev_jan) = detalhe_e_revisao(&c, "2026-12", &jan);
+        c.g.enfileirar(
+            "abrir-jan",
+            "ciclo-2026-12",
+            "abrir-tela",
+            &json!({"screenId": tela_jan}),
+        );
+        assert_eq!(c.resultado("abrir-jan")["ok"], true);
+        assert!(tela_de(&c, &tela_jan).contains("\"actionId\":\"retomar\""));
+        c.g.enfileirar(
+            "r-1",
+            &tela_jan,
+            "retomar",
+            &json!({"ocorrencia": jan, "revisao": rev_jan}),
+        );
+        assert_eq!(
+            c.resultado("r-1"),
+            json!({"ok": true, "message": "Retomado a partir de 01/2027."})
+        );
+        assert_eq!(c.pausas_da_digitalocean()[0].ate, Some(comp(2027, 1)));
+        assert!(c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", false));
+        assert!(
+            tela_de(&c, "ciclo-2026-11").contains("\"id\":\"pausadas\""),
+            "dezembro segue pausado"
+        );
+    }
+
+    #[test]
+    fn desfazer_a_pausa_pelo_detalhe_remove_a_pausa_inteira_no_plano_real_e_sai_das_pausadas() {
+        let c = cenario(Vec::new(), true, false);
+        let dez = id_dez(&c.rec);
+        let (tela_dez, rev) = detalhe_e_revisao(&c, "2026-11", &dez);
+        assert!(c.g.esperar(5000, |e| e.telas.contains_key(&tela_dez)));
+        c.g.enfileirar(
+            "p-1",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": rev, "motivo": "por engano"}),
+        );
+        assert_eq!(c.resultado("p-1")["ok"], true);
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", true));
+        let (_, rev2) = detalhe_e_revisao(&c, "2026-11", &dez);
+        c.g.enfileirar(
+            "d-1",
+            &tela_dez,
+            "desfazer-pausa",
+            &json!({"ocorrencia": dez, "revisao": rev2}),
+        );
+        assert_eq!(
+            c.resultado("d-1"),
+            json!({"ok": true, "message": "Pausa de 12/2026 desfeita."})
+        );
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", false));
+        assert!(c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", false));
+        // A pausa vazia fica no histórico (com Desfazer na janela) e já não suprime nada.
+        let historico = c.plano().historico(Some(&c.rec), 10).unwrap();
+        assert!(historico.iter().filter(|e| e.autor == Autor::Hub).count() >= 2);
+        // Outra pausa no mesmo lugar volta a valer.
+        let (_, rev3) = detalhe_e_revisao(&c, "2026-11", &dez);
+        c.g.enfileirar(
+            "p-2",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": rev3, "motivo": "de novo"}),
+        );
+        assert_eq!(c.resultado("p-2")["ok"], true);
+    }
 }

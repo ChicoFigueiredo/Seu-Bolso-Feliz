@@ -11,10 +11,11 @@ use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, EntradasDoHub, ErroDoPlano, EstadoDaLinha,
-    LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita,
-    PlanoDoHub, PropostaDoHub, ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas,
+    AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta,
+    AcaoDeRetomar, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub,
+    MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita, PausaDaLinha, PlanoDoHub,
+    PropostaDoHub, ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
 };
 use crate::telas::ciclo_a;
 
@@ -50,7 +51,31 @@ pub fn linha_de_teste(id: &str, nome: &str, vencimento: Data, previsto: i64) -> 
         revisao: String::new(),
         pagamentos: Vec::new(),
         provas: Vec::new(),
+        pausa: None,
     };
+    l.revisao = revisao_de(&l);
+    l
+}
+
+/// Uma linha de teste suprimida por pausa: o previsto fica e a pagar é zero.
+#[must_use]
+pub fn pausada_de_teste(
+    id: &str,
+    nome: &str,
+    vencimento: Data,
+    previsto: i64,
+    desde: &str,
+    motivo: &str,
+) -> LinhaDoHub {
+    let mut l = linha_de_teste(id, nome, vencimento, previsto);
+    l.estado = EstadoDaLinha::Pausada;
+    l.falta = 0;
+    l.pausa = Some(PausaDaLinha {
+        desde: desde.to_owned(),
+        ate: None,
+        motivo: motivo.to_owned(),
+        comeca_neste_mes: false,
+    });
     l.revisao = revisao_de(&l);
     l
 }
@@ -219,10 +244,24 @@ fn recalcular(l: &mut LinhaDoHub) {
     } else {
         l.estado
     };
+    if l.estado != EstadoDaLinha::Pausada {
+        l.pausa = None;
+    }
     for p in &mut l.pagamentos {
         p.desfazivel = l.conciliado == 0;
     }
     l.revisao = revisao_de(l);
+}
+
+fn ja_aplicada(r: &ResultadoDaAcao) -> ResultadoDaAcao {
+    match r {
+        ResultadoDaAcao::Aplicada { mensagem } | ResultadoDaAcao::JaAplicada { mensagem } => {
+            ResultadoDaAcao::JaAplicada {
+                mensagem: mensagem.clone(),
+            }
+        }
+        outra => outra.clone(),
+    }
 }
 
 fn achar<'a>(d: &'a mut Interno, id: &str) -> Option<&'a mut LinhaDoHub> {
@@ -244,6 +283,15 @@ impl PlanoDoHub for PlanoFalso {
                 .iter()
                 .filter(do_ciclo)
                 .filter(|l| l.natureza == NaturezaDaLinha::Saida)
+                .filter(|l| l.estado != EstadoDaLinha::Pausada)
+                .cloned()
+                .collect(),
+            pausadas: d
+                .linhas
+                .iter()
+                .filter(do_ciclo)
+                .filter(|l| l.natureza == NaturezaDaLinha::Saida)
+                .filter(|l| l.estado == EstadoDaLinha::Pausada)
                 .cloned()
                 .collect(),
             outras: d
@@ -372,6 +420,117 @@ impl PlanoDoHub for PlanoFalso {
         };
         if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
             d.proximo_pagamento += 1;
+            d.efeitos += 1;
+        }
+        d.aplicadas.insert(a.acao_id, resultado.clone());
+        Ok(resultado)
+    }
+
+    fn pausar(&mut self, a: AcaoDePausar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = d.aplicadas.get(&a.acao_id) {
+            return Ok(ja_aplicada(r));
+        }
+        let Some(l) = achar(&mut d, &a.ocorrencia) else {
+            return Ok(recusa(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let resultado = if l.revisao != a.revisao {
+            recusa(MotivoDaRecusa::OcorrenciaMudou)
+        } else if l.estado == EstadoDaLinha::Pausada {
+            recusa(MotivoDaRecusa::NaoAplicavel)
+        } else {
+            l.estado = EstadoDaLinha::Pausada;
+            l.falta = 0;
+            l.pausa = Some(PausaDaLinha {
+                desde: format!("{:02}/{:04}", l.vencimento.mes, l.vencimento.ano),
+                ate: None,
+                motivo: if a.motivo.trim().is_empty() {
+                    "pausado pelo celular".to_owned()
+                } else {
+                    a.motivo.trim().to_owned()
+                },
+                comeca_neste_mes: true,
+            });
+            l.revisao = revisao_de(l);
+            ResultadoDaAcao::Aplicada {
+                mensagem: format!(
+                    "Pausado a partir de {:02}/{:04}.",
+                    l.vencimento.mes, l.vencimento.ano
+                ),
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.efeitos += 1;
+        }
+        d.aplicadas.insert(a.acao_id, resultado.clone());
+        Ok(resultado)
+    }
+
+    fn desfazer_pausa(&mut self, a: AcaoDeDesfazerPausa) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = d.aplicadas.get(&a.acao_id) {
+            return Ok(ja_aplicada(r));
+        }
+        let Some(l) = achar(&mut d, &a.ocorrencia) else {
+            return Ok(recusa(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let resultado = if l.revisao != a.revisao {
+            recusa(MotivoDaRecusa::OcorrenciaMudou)
+        } else if l.pausa.as_ref().is_none_or(|p| !p.comeca_neste_mes) {
+            recusa(MotivoDaRecusa::NaoAplicavel)
+        } else {
+            l.estado = EstadoDaLinha::Prevista;
+            l.falta = l.previsto.unwrap_or(0);
+            l.pausa = None;
+            l.revisao = revisao_de(l);
+            ResultadoDaAcao::Aplicada {
+                mensagem: format!(
+                    "Pausa de {:02}/{:04} desfeita.",
+                    l.vencimento.mes, l.vencimento.ano
+                ),
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.efeitos += 1;
+        }
+        d.aplicadas.insert(a.acao_id, resultado.clone());
+        Ok(resultado)
+    }
+
+    fn retomar(&mut self, a: AcaoDeRetomar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = d.aplicadas.get(&a.acao_id) {
+            return Ok(ja_aplicada(r));
+        }
+        let Some(l) = achar(&mut d, &a.ocorrencia) else {
+            return Ok(recusa(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let resultado = if l.revisao != a.revisao {
+            recusa(MotivoDaRecusa::OcorrenciaMudou)
+        } else if l.estado != EstadoDaLinha::Pausada {
+            recusa(MotivoDaRecusa::NaoAplicavel)
+        } else {
+            l.estado = EstadoDaLinha::Prevista;
+            l.falta = l.previsto.unwrap_or(0);
+            l.pausa = None;
+            l.revisao = revisao_de(l);
+            ResultadoDaAcao::Aplicada {
+                mensagem: format!(
+                    "Retomado a partir de {:02}/{:04}.",
+                    l.vencimento.mes, l.vencimento.ano
+                ),
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
             d.efeitos += 1;
         }
         d.aplicadas.insert(a.acao_id, resultado.clone());

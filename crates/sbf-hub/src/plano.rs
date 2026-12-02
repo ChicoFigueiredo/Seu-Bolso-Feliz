@@ -24,6 +24,8 @@ pub enum EstadoDaLinha {
     EmAtraso,
     /// Vencimento movido por exceção; o `vencimento` da linha já é o novo.
     Adiada,
+    /// Suprimida por pausa do compromisso: fica o previsto, a pagar zero (a linha leva [`PausaDaLinha`]).
+    Pausada,
 }
 
 /// Como o dinheiro da linha se move (só as saídas têm o que pagar; as outras são informativas).
@@ -66,6 +68,20 @@ pub struct ProvaDoHub {
     pub valor: Option<i64>,
 }
 
+/// A pausa que suprime uma ocorrência: de quando, até quando e por quê.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PausaDaLinha {
+    /// O mês em que a pausa começou, `MM/AAAA`.
+    pub desde: String,
+    /// O mês em que ela termina (exclusivo), `MM/AAAA`; `None` = até retomar.
+    pub ate: Option<String>,
+    /// O motivo que o usuário deu (texto livre: a Tela o mascara).
+    pub motivo: String,
+    /// A pausa começa no mês desta ocorrência: o botão é "Desfazer a pausa" (remove a pausa
+    /// inteira); nos meses seguintes ao começo é "Retomar a partir deste mês".
+    pub comeca_neste_mes: bool,
+}
+
 /// Uma ocorrência como a Tela a mostra.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinhaDoHub {
@@ -103,6 +119,8 @@ pub struct LinhaDoHub {
     pub pagamentos: Vec<PagamentoDoHub>,
     /// As provas.
     pub provas: Vec<ProvaDoHub>,
+    /// A pausa que a suprime: só nas linhas de [`VisaoDoCiclo::pausadas`] (`estado` Pausada).
+    pub pausa: Option<PausaDaLinha>,
 }
 
 /// O que entra no ciclo: previsto e recebido, o salário à parte do resto (centavos).
@@ -128,11 +146,20 @@ pub struct VisaoDoCiclo {
     pub linhas: Vec<LinhaDoHub>,
     /// Desconto em folha, passagem e compra na fatura: aparecem, mas não são o que falta pagar.
     pub outras: Vec<LinhaDoHub>,
+    /// As saídas do ciclo suprimidas por pausa e sem pagamento, na ordem de prioridade (cada uma
+    /// com `pausa`). Ficam o previsto e a pagar zero; não entram no Falta pagar nem no checklist.
+    /// Uma pausada que já tem pagamento está em `linhas`, como paga.
+    pub pausadas: Vec<LinhaDoHub>,
     /// O resumo das entradas.
     pub entradas: EntradasDoHub,
 }
 
 impl VisaoDoCiclo {
+    /// As linhas que têm Tela de detalhe: as saídas e as pausadas.
+    pub fn com_detalhe(&self) -> impl Iterator<Item = &LinhaDoHub> {
+        self.linhas.iter().chain(self.pausadas.iter())
+    }
+
     /// Primeiro dia do ciclo.
     #[must_use]
     pub fn inicio(&self) -> Data {
@@ -188,6 +215,48 @@ pub struct AcaoDeInformarMarcados {
     pub hoje: Data,
 }
 
+/// "Pausar daqui para frente": pausa o compromisso da ocorrência a partir do mês dela, sem data
+/// para voltar. Decisão direta do usuário (sem proposta da Rita), autor [`AUTOR_HUB`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDePausar {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// A ocorrência de onde o usuário tocou.
+    pub ocorrencia: String,
+    /// A revisão que a Tela mostrava.
+    pub revisao: String,
+    /// O motivo, em texto livre (vazio: o plano escreve um padrão).
+    pub motivo: String,
+    /// O "hoje" do pedido (o dia de São Paulo, injetado).
+    pub hoje: Data,
+}
+
+/// "Retomar a partir deste mês": encerra a pausa que cobre a ocorrência, a partir do mês dela.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeRetomar {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// A ocorrência pausada de onde o usuário tocou.
+    pub ocorrencia: String,
+    /// A revisão que a Tela mostrava.
+    pub revisao: String,
+    /// O "hoje" do pedido (o dia de São Paulo, injetado).
+    pub hoje: Data,
+}
+
+/// "Desfazer a pausa": remove por inteiro a pausa que começa no mês da ocorrência.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeDesfazerPausa {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// A ocorrência pausada de onde o usuário tocou.
+    pub ocorrencia: String,
+    /// A revisão que a Tela mostrava.
+    pub revisao: String,
+    /// O "hoje" do pedido (o dia de São Paulo, injetado).
+    pub hoje: Data,
+}
+
 /// "Não paguei" / "Desfazer este": tira um pagamento informado.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcaoDeDesfazer {
@@ -227,6 +296,8 @@ pub enum MotivoDaRecusa {
     AlteracaoNaoEncontrada,
     /// O plano não conseguiu aplicar.
     NaoAplicavel,
+    /// A proposta é sobre um compromisso (pausa, retomada) e ele mudou desde que ela nasceu.
+    CompromissoMudou,
     /// Este plano não sabe fazer isso.
     NaoSuportada,
 }
@@ -472,6 +543,43 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn desfazer_pagamento(&mut self, a: AcaoDeDesfazer) -> Result<ResultadoDaAcao, ErroDoPlano>;
+
+    /// Pausa o compromisso da ocorrência daqui para frente (mesma garantia de idempotência e
+    /// conferência da revisão). Um plano que não sabe pausar recusa com `NaoSuportada`.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn pausar(&mut self, a: AcaoDePausar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
+
+    /// Remove a pausa que começa no mês da ocorrência (mesmas garantias).
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn desfazer_pausa(&mut self, a: AcaoDeDesfazerPausa) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
+
+    /// Retoma o compromisso da ocorrência pausada a partir do mês dela (mesmas garantias).
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn retomar(&mut self, a: AcaoDeRetomar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
 }
 
 /// A Rita no Hub (F2): a Tela de propostas e as ações que ela recebe. Injetada à parte do

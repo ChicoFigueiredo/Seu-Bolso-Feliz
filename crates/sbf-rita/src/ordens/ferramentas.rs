@@ -7,7 +7,8 @@
 //!   informado (só o da própria ordem, ou o que o usuário escolheu) e vincular documento.
 //! - **Propõe** (grava proposta no planejamento, nada vale até o usuário aprovar): conciliação
 //!   (uma ou várias, as retroativas da busca "para trás"), compromisso avulso, mudança de
-//!   centro, rascunho de padrão.
+//!   centro, pausa e retomada de um compromisso, rascunho de padrão. A Rita **nunca** exclui nem
+//!   cancela compromisso: tirar um compromisso "a partir de um mês" é propor a pausa.
 //! - **Pergunta**: não grava nada; encerra a ordem com as opções.
 //!
 //! Qualquer outro nome é recusado sem executar. O que muda o planejamento passa pelo trait
@@ -15,12 +16,12 @@
 //! planejamento de verdade.
 
 use sbf_ia::DefinicaoDeFerramenta;
-use sbf_planejamento::{Centavos, Data, OcorrenciaDoHub, VisaoDoPlano};
+use sbf_planejamento::{Centavos, Ciclo, Competencia, Data, OcorrenciaDoHub, VisaoDoPlano};
 use serde_json::{Value, json};
 
 /// Os nomes das ferramentas que o provedor recebe, e só estes. É a tabela "Operações da Rita
 /// no Hub" (spec 18, D15); a ordem aqui é a ordem em que aparecem para o modelo.
-pub const FERRAMENTAS_DA_ORDEM: [&str; 14] = [
+pub const FERRAMENTAS_DA_ORDEM: [&str; 16] = [
     "listar_ocorrencias",
     "ver_ocorrencia",
     "buscar_compromisso",
@@ -34,6 +35,8 @@ pub const FERRAMENTAS_DA_ORDEM: [&str; 14] = [
     "propor_conciliacoes",
     "propor_compromisso_avulso",
     "propor_mudanca_de_centro",
+    "propor_pausa",
+    "propor_retomada",
     "propor_padrao",
 ];
 
@@ -158,6 +161,33 @@ pub struct NovoAvulso {
     pub centro: Option<String>,
 }
 
+/// Uma pausa que a ordem pede: o compromisso deixa de gerar o que pagar a partir de `desde`.
+#[derive(Debug, Clone, Copy)]
+pub struct PedidoDePausa<'a> {
+    pub ordem_id: &'a str,
+    /// O compromisso (id, id de uma ocorrência dele ou nome).
+    pub compromisso: &'a str,
+    pub desde: Competencia,
+    /// Exclusivo. `None` = até retomar.
+    pub ate: Option<Competencia>,
+    /// O motivo, tirado da ordem (já sem dado sensível).
+    pub motivo: &'a str,
+    /// O ciclo do card de onde a ordem saiu, se saiu de um: `desde` não passa do último mês que
+    /// começa até o fim dele (sem ciclo, do mês de `hoje`).
+    pub ciclo: Option<Ciclo>,
+    pub hoje: Data,
+}
+
+/// Uma retomada que a ordem pede: o compromisso volta a gerar o que pagar a partir de `desde`.
+#[derive(Debug, Clone, Copy)]
+pub struct PedidoDeRetomada<'a> {
+    pub ordem_id: &'a str,
+    /// O compromisso (id, id de uma ocorrência dele ou nome).
+    pub compromisso: &'a str,
+    pub desde: Competencia,
+    pub hoje: Data,
+}
+
 /// O que as ferramentas de uma ordem sabem fazer. Cada método é uma operação **fechada**: o
 /// modelo não chega ao planejamento por outro caminho. Os erros são texto para o modelo (a
 /// ordem continua); nunca levam dado sensível.
@@ -280,6 +310,28 @@ pub trait FerramentasDaOrdem {
         ocorrencia: &str,
         centro: &str,
     ) -> Result<Proposto, String>;
+
+    /// PROPÕE: pausar o compromisso a partir de uma competência (a versão de base do compromisso
+    /// vai na proposta: se ele mudar antes de o usuário aprovar, a aprovação é recusada). Não
+    /// exclui nem cancela; as ocorrências ficam com o previsto e a pagar zero.
+    ///
+    /// # Errors
+    /// Compromisso inexistente, ambíguo, excluído ou cancelado; pausa aberta que já existe;
+    /// motivo vazio; fim antes do começo.
+    fn propor_pausa(&mut self, pedido: &PedidoDePausa<'_>) -> Result<Proposto, String> {
+        let _ = pedido;
+        Err("pausar compromisso não está disponível nesta instalação".to_owned())
+    }
+
+    /// PROPÕE: retomar o compromisso a partir de uma competência (encerra a pausa que está aberta
+    /// nela).
+    ///
+    /// # Errors
+    /// Compromisso inexistente ou ambíguo; não há pausa para retomar nessa competência.
+    fn propor_retomada(&mut self, pedido: &PedidoDeRetomada<'_>) -> Result<Proposto, String> {
+        let _ = pedido;
+        Err("retomar compromisso não está disponível nesta instalação".to_owned())
+    }
 
     /// PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa). Quem não tem catálogo
     /// de padrões recusa.
@@ -459,6 +511,30 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
                     "centro": {"type": "string"}
                 }),
                 &["ocorrencia", "centro"],
+            ),
+        ),
+        ferramenta(
+            "propor_pausa",
+            "PROPÕE (nada vale até o usuário aprovar): pausar um compromisso a partir de um mês, para a ordem de TIRAR, REMOVER, DELETAR, EXCLUIR ou PARAR um compromisso dali em diante. Você nunca exclui nem cancela: a pausa mantém o compromisso, o previsto e o histórico, e o a pagar fica em R$ 0 nos meses pausados; o usuário a desfaz retomando. `compromisso` é o nome (ou o id de `buscar_compromisso`); `desde` é o primeiro mês pausado (AAAA-MM); `ate` (opcional, EXCLUSIVO) é o primeiro mês que volta; `motivo` é o porquê, com as palavras da ordem. Se o mês ou o compromisso forem ambíguos, pergunte antes.",
+            objeto(
+                &json!({
+                    "compromisso": {"type": "string", "description": "O nome do compromisso, ou o id dele ou de uma ocorrência dele (de `buscar_compromisso`)."},
+                    "desde": {"type": "string", "description": "AAAA-MM: o primeiro mês pausado."},
+                    "ate": {"type": "string", "description": "AAAA-MM, exclusivo: o primeiro mês que volta a gerar. Omita para pausar até retomar."},
+                    "motivo": {"type": "string", "description": "Por que pausar, tirado da ordem (sem CPF, conta nem chave)."}
+                }),
+                &["compromisso", "desde", "motivo"],
+            ),
+        ),
+        ferramenta(
+            "propor_retomada",
+            "PROPÕE (nada vale até o usuário aprovar): retomar um compromisso pausado, a partir de um mês: ele volta a gerar o que pagar. `desde` é o primeiro mês que volta (AAAA-MM) e precisa ser depois do começo da pausa.",
+            objeto(
+                &json!({
+                    "compromisso": {"type": "string", "description": "O nome do compromisso, ou o id dele (de `buscar_compromisso`)."},
+                    "desde": {"type": "string", "description": "AAAA-MM: o primeiro mês que volta a gerar."}
+                }),
+                &["compromisso", "desde"],
             ),
         ),
         ferramenta(

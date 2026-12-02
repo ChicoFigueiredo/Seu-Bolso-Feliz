@@ -9,7 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use comum::{CLIENT_ID, GatewayFalso, SEGREDO, ciclos_em};
-use sbf_hub::falso::{PlanoFalso, RelogioFalso, linha_de_teste};
+use sbf_hub::falso::{PlanoFalso, RelogioFalso, linha_de_teste, pausada_de_teste};
 use sbf_hub::plano::{EstadoDaLinha, PlanoDoHub};
 use sbf_hub::telas::{ciclo_a, id_da_tela_da_linha, id_da_tela_do_ciclo, ordem_do_ciclo};
 use sbf_hub::{Config, Credenciais, EstadoDaPonte, Ponte};
@@ -1155,4 +1155,210 @@ fn carregar_ciclos_com_order_nos_extremos_do_i64_nao_da_panico_e_responde() {
         );
         assert_eq!(c.g.resultado(&id).unwrap()["ok"], false, "{id}");
     }
+}
+
+// ------------------------------------------------------------------ pausadas
+
+/// O texto de todos os componentes de uma Tela (de qualquer fundura), numa só string.
+fn tela_em_texto(c: &Cenario, id: &str) -> String {
+    c.g.tela(id).map(|t| t.to_string()).unwrap_or_default()
+}
+
+#[test]
+fn a_pausada_vai_para_a_secao_pausadas_do_card_o_detalhe_diz_desde_quando_e_pagar_a_tira_de_la() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    assert!(!tela_em_texto(&c, "ciclo-2026-11").contains("\"id\":\"pausadas\""));
+    let total_antes = c.g.tela("ciclo-2026-11").unwrap()["components"][1]["value"].clone();
+
+    c.relogio.avancar(5_000);
+    c.plano.acrescentar(pausada_de_teste(
+        "pa1",
+        "Psicóloga",
+        d("2026-12-08"),
+        40_000,
+        "12/2026",
+        "agora quem paga é ela",
+    ));
+    assert!(
+        c.g.esperar(3000, |e| e
+            .telas
+            .get("ciclo-2026-11")
+            .is_some_and(|t| t.to_string().contains("\"id\":\"pausadas\""))),
+        "a seção Pausadas devia chegar ao card"
+    );
+    let card = c.g.tela("ciclo-2026-11").unwrap();
+    let cs = card["components"].as_array().unwrap();
+    let secao = cs.iter().find(|x| x["id"] == "pausadas").unwrap();
+    assert_eq!(secao["collapsed"], true);
+    assert_eq!(secao["summary"], "1 pausada · R$ 400,00 previsto");
+    assert_eq!(
+        cs[cs.len() - 2]["id"],
+        "pausadas",
+        "no fim, antes do rodapé"
+    );
+    assert_eq!(
+        card["components"][1]["value"], total_antes,
+        "não entra no Falta pagar"
+    );
+
+    // O detalhe do ciclo corrente já está publicado e diz desde quando e por quê.
+    let pa = c.plano.linha("pa1").unwrap();
+    let tela_id = id_da_tela_da_linha(&pa);
+    assert!(
+        c.g.esperar(3000, |e| e.telas.contains_key(&tela_id)),
+        "o detalhe da pausada devia estar publicado"
+    );
+    let detalhe = tela_em_texto(&c, &tela_id);
+    assert!(
+        detalhe.contains("Pausada desde 12/2026 — agora quem paga é ela"),
+        "{detalhe}"
+    );
+
+    // Pagar uma pausada é legítimo e a tira da seção.
+    c.relogio.avancar(5_000);
+    c.g.enfileirar(
+        "paga-pausada",
+        &tela_id,
+        "paguei",
+        &json!({"ocorrencia": "pa1", "revisao": pa.revisao, "valor": 40_000, "data": "2026-12-01"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("paga-pausada")));
+    assert_eq!(c.g.resultado("paga-pausada").unwrap()["ok"], true);
+    assert!(
+        c.g.esperar(3000, |e| e
+            .telas
+            .get("ciclo-2026-11")
+            .is_some_and(|t| !t.to_string().contains("\"id\":\"pausadas\""))),
+        "paga, ela sai das Pausadas"
+    );
+    assert!(
+        tela_em_texto(&c, "ciclo-2026-11").contains("Psicóloga"),
+        "e aparece como paga"
+    );
+}
+
+#[test]
+fn abrir_tela_publica_o_detalhe_de_uma_pausada_de_outro_ciclo() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    // Uma pausada de 2026-09 (20/09 a 19/10): fora do ciclo corrente, o detalhe é sob demanda.
+    c.plano.acrescentar(pausada_de_teste(
+        "pa-velha",
+        "Revista",
+        d("2026-10-02"),
+        3_000,
+        "09/2026",
+        "viagem",
+    ));
+    let pa = c.plano.linha("pa-velha").unwrap();
+    let tela_id = id_da_tela_da_linha(&pa);
+    assert!(c.g.tela(&tela_id).is_none());
+    c.g.enfileirar(
+        "abrir-pa",
+        "ciclo-2026-09",
+        "abrir-tela",
+        &json!({"screenId": tela_id}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("abrir-pa")));
+    assert_eq!(c.g.resultado("abrir-pa").unwrap()["ok"], true);
+    let detalhe = tela_em_texto(&c, &tela_id);
+    assert!(
+        detalhe.contains("Pausada desde 09/2026 — viagem"),
+        "{detalhe}"
+    );
+}
+
+#[test]
+fn pausar_daqui_para_frente_aplica_uma_vez_republica_o_card_e_desfazer_a_pausa_volta() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    let oc = c.plano.linha("oc1").unwrap();
+    let tela_id = det("oc1");
+    // O detalhe oferece Pausar (e não Retomar).
+    let detalhe = tela_em_texto(&c, &tela_id);
+    assert!(detalhe.contains("\"actionId\":\"pausar\""), "{detalhe}");
+    assert!(!detalhe.contains("\"actionId\":\"retomar\""));
+    assert!(!tela_em_texto(&c, "ciclo-2026-11").contains("\"id\":\"pausadas\""));
+
+    // Revisão velha: recusa com mensagem curta e nada muda.
+    c.g.enfileirar(
+        "pausa-velha",
+        &tela_id,
+        "pausar",
+        &json!({"ocorrencia": "oc1", "revisao": "velha", "motivo": "x"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("pausa-velha")));
+    assert_eq!(
+        c.g.resultado("pausa-velha").unwrap(),
+        json!({"ok": false, "message": "A ocorrência mudou; confira e envie de novo"})
+    );
+    assert_eq!(c.plano.efeitos(), 0);
+
+    c.relogio.avancar(5_000);
+    c.g.enfileirar(
+        "pausa-1",
+        &tela_id,
+        "pausar",
+        &json!({"ocorrencia": "oc1", "revisao": oc.revisao, "motivo": "agora quem paga é ela"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("pausa-1")));
+    assert_eq!(
+        c.g.resultado("pausa-1").unwrap(),
+        json!({"ok": true, "message": "Pausado a partir de 12/2026."})
+    );
+    assert_eq!(c.plano.efeitos(), 1);
+    // O card foi republicado com a ocorrência nas Pausadas, e o detalhe diz o motivo.
+    assert!(
+        c.g.esperar(3000, |e| e
+            .telas
+            .get("ciclo-2026-11")
+            .is_some_and(|t| t.to_string().contains("\"id\":\"pausadas\""))),
+        "o card devia ganhar as Pausadas"
+    );
+    let detalhe = tela_em_texto(&c, &tela_id);
+    assert!(
+        detalhe.contains("Pausada desde 12/2026 — agora quem paga é ela"),
+        "{detalhe}"
+    );
+    assert!(!detalhe.contains("\"actionId\":\"pausar\""), "já pausada");
+
+    // O mesmo id outra vez: um efeito só.
+    let mesma = c.g.estado().entregues["pausa-1"].clone();
+    c.g.estado().pendentes.push_back(mesma);
+    assert!(c.g.esperar(3000, |e| e.pendentes.is_empty()));
+    std::thread::sleep(std::time::Duration::from_millis(200));
+    assert_eq!(c.plano.efeitos(), 1);
+
+    // A pausa começa nesta ocorrência: o botão é "Desfazer a pausa", não "Retomar".
+    assert!(
+        detalhe.contains("\"actionId\":\"desfazer-pausa\""),
+        "{detalhe}"
+    );
+    assert!(!detalhe.contains("\"actionId\":\"retomar\""));
+    // Desfazer a pausa: volta para o Falta pagar e sai das Pausadas.
+    let pausada = c.plano.linha("oc1").unwrap();
+    c.relogio.avancar(5_000);
+    c.g.enfileirar(
+        "desfaz-1",
+        &tela_id,
+        "desfazer-pausa",
+        &json!({"ocorrencia": "oc1", "revisao": pausada.revisao}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("desfaz-1")));
+    assert_eq!(
+        c.g.resultado("desfaz-1").unwrap(),
+        json!({"ok": true, "message": "Pausa de 12/2026 desfeita."})
+    );
+    assert!(
+        c.g.esperar(3000, |e| e
+            .telas
+            .get("ciclo-2026-11")
+            .is_some_and(|t| !t.to_string().contains("\"id\":\"pausadas\""))),
+        "retomada, ela sai das Pausadas"
+    );
+    assert_eq!(
+        c.plano.linha("oc1").unwrap().estado,
+        EstadoDaLinha::Prevista
+    );
 }

@@ -578,3 +578,640 @@ fn a_entrada_de_nome_salarial_conta_como_salario() {
     assert_eq!(v.entradas.salario_previsto, Centavos(200_000));
     assert_eq!(v.entradas.outras_previsto, Centavos(30_000));
 }
+
+fn com_mensagem(r: &ResultadoDoHub, esperada: &str) {
+    assert_eq!(
+        r,
+        &ResultadoDoHub::RecusadaComMensagem {
+            motivo: MotivoDaRecusa::NaoAplicavel,
+            mensagem: esperada.to_owned()
+        }
+    );
+}
+
+fn pausar(s: &mut PlanejamentoSqlite, rec: &str, desde: Competencia, ate: Option<Competencia>) {
+    let base = s
+        .recorrente(rec)
+        .expect("ler")
+        .expect("existe")
+        .versao_do_registro;
+    s.aplicar(
+        Alteracao::Pausar {
+            recorrente: rec.into(),
+            desde,
+            ate,
+            motivo: "agora quem paga é a esposa".into(),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("pausar");
+}
+
+#[test]
+fn a_pausada_do_ciclo_vem_separada_com_o_previsto_a_pagar_zero_e_o_motivo() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+
+    let v = visao(&s, "2026-10");
+    assert_eq!(nomes(&v.saidas), ["Aluguel"], "a pausada não é saída");
+    assert_eq!(v.pausadas.len(), 1);
+    let p = &v.pausadas[0];
+    assert_eq!(p.ocorrencia.nome, "Psicóloga");
+    assert_eq!(p.ocorrencia.estado, EstadoDaOcorrencia::SuprimidaPorPausa);
+    assert_eq!(
+        p.ocorrencia.previsto,
+        Some(Centavos(40_000)),
+        "fica o previsto"
+    );
+    assert_eq!(p.ocorrencia.falta, Centavos(0), "a pagar zero");
+    assert_eq!(p.desde, comp(2026, 11));
+    assert_eq!(p.ate, None);
+    assert_eq!(p.motivo, "agora quem paga é a esposa");
+
+    // O ciclo anterior à pausa não traz pausada, e a saída dele segue como era.
+    assert!(visao(&s, "2026-09").pausadas.is_empty());
+    assert_eq!(
+        nomes(&visao(&s, "2026-09").saidas),
+        ["Psicóloga", "Aluguel"]
+    );
+}
+
+#[test]
+fn pausa_com_fim_so_suprime_o_intervalo_e_a_retomada_devolve_a_saida() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), Some(comp(2027, 1)));
+    let v = visao(&s, "2026-10");
+    assert_eq!(v.pausadas.len(), 1);
+    assert_eq!(v.pausadas[0].ate, Some(comp(2027, 1)));
+    // Janeiro já não é pausa.
+    assert!(
+        visao(&s, "2026-12")
+            .pausadas
+            .iter()
+            .all(|p| p.ocorrencia.id.ends_with("2026-12"))
+    );
+    assert_eq!(nomes(&visao(&s, "2026-12").saidas), ["Psicóloga"]);
+
+    let base = s.recorrente(&psi).unwrap().unwrap().versao_do_registro;
+    s.aplicar(
+        Alteracao::Retomar {
+            recorrente: psi.clone(),
+            desde: comp(2026, 12),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("retomar");
+    assert_eq!(nomes(&visao(&s, "2026-11").saidas), ["Psicóloga"]);
+    assert_eq!(
+        visao(&s, "2026-10").pausadas.len(),
+        1,
+        "novembro segue pausado"
+    );
+}
+
+#[test]
+fn pausada_com_pagamento_continua_como_saida_paga_e_cancelada_fica_fora() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    let cancelada = criar(
+        &mut s,
+        "Revista",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        3_000,
+        6,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+    let base = s
+        .recorrente(&cancelada)
+        .unwrap()
+        .unwrap()
+        .versao_do_registro;
+    s.aplicar(
+        Alteracao::Cancelar {
+            recorrente: cancelada,
+            desde: comp(2026, 11),
+            motivo: "não quero mais".into(),
+            comprovado: false,
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("cancelar");
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id(&psi, comp(2026, 11)),
+            valor: Centavos(40_000),
+            data: data(2026, 11, 5),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pagar");
+    let v = visao(&s, "2026-10");
+    assert!(
+        v.pausadas.is_empty(),
+        "paga, ela continua onde aparece hoje: {:?}",
+        v.pausadas
+    );
+    assert_eq!(nomes(&v.saidas), ["Psicóloga"]);
+    assert_eq!(v.saidas[0].falta, Centavos(0));
+}
+
+#[test]
+fn so_saida_entra_nas_pausadas() {
+    let mut s = servico();
+    let renda = criar(
+        &mut s,
+        "Aluguel recebido",
+        "Renda",
+        None,
+        1,
+        Natureza::Entrada,
+        200_000,
+        8,
+    );
+    pausar(&mut s, &renda, comp(2026, 11), None);
+    assert!(visao(&s, "2026-10").pausadas.is_empty());
+}
+
+#[test]
+fn pagar_uma_pausada_pelo_hub_vale_e_a_tira_das_pausadas() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+    let antes = visao(&s, "2026-10");
+    let o = &antes.pausadas[0].ocorrencia;
+    let ocorrencia = IdOcorrencia::de_texto(&o.id).expect("id");
+    let r = s
+        .informar_pagamento_do_hub(
+            "acao-1",
+            &ocorrencia,
+            &o.revisao,
+            Centavos(40_000),
+            data(2026, 11, 5),
+            Autor::Hub,
+            None,
+            None,
+            OrigemDoPagamento::Manual,
+            HOJE,
+        )
+        .expect("pagar");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+    let depois = visao(&s, "2026-10");
+    assert!(depois.pausadas.is_empty());
+    assert_eq!(nomes(&depois.saidas), ["Psicóloga"]);
+    assert_eq!(depois.saidas[0].falta, Centavos(0));
+}
+
+// ------------------------------------------------------------------ pausar e retomar pelo Hub
+
+fn ocorrencia_de(
+    s: &PlanejamentoSqlite,
+    ciclo_nome: &str,
+    rec: &str,
+    c: Competencia,
+) -> (IdOcorrencia, String) {
+    let v = visao(s, ciclo_nome);
+    let alvo = id(rec, c).to_string();
+    let o = v
+        .saidas
+        .iter()
+        .chain(v.pausadas.iter().map(|p| &p.ocorrencia))
+        .find(|o| o.id == alvo)
+        .expect("a ocorrência está no ciclo");
+    (id(rec, c), o.revisao.clone())
+}
+
+#[test]
+fn pausar_pelo_hub_pausa_dali_em_diante_com_autor_hub_e_o_mesmo_id_nao_repete() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    let r = s
+        .pausar_do_hub(
+            "acao-1",
+            &oc,
+            &rev,
+            "agora quem paga é ela",
+            Autor::Hub,
+            HOJE,
+        )
+        .expect("pausar");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Aplicada {
+            mensagem: "Pausado a partir de 11/2026.".into(),
+            pagamento_id: None
+        }
+    );
+    let pausa = &s.recorrente(&psi).unwrap().unwrap().pausas[0];
+    assert_eq!((pausa.desde, pausa.ate), (comp(2026, 11), None));
+    assert_eq!(pausa.motivo, "agora quem paga é ela");
+    assert!(
+        s.historico(Some(&psi), 10)
+            .unwrap()
+            .iter()
+            .any(|e| e.autor == Autor::Hub)
+    );
+    // Pausa dali em diante: o ciclo seguinte também está pausado.
+    assert_eq!(visao(&s, "2026-10").pausadas.len(), 1);
+    assert!(!visao(&s, "2026-11").pausadas.is_empty());
+    let antes = s.historico(None, 100).unwrap().len();
+    // O mesmo id: um efeito só.
+    let de_novo = s
+        .pausar_do_hub("acao-1", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("de novo");
+    assert!(
+        matches!(de_novo, ResultadoDoHub::JaAplicada { .. }),
+        "{de_novo:?}"
+    );
+    // Outro id sobre a ocorrência que já mudou: recusa pela revisão, sem gravar.
+    let velha = s
+        .pausar_do_hub("acao-2", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("velha");
+    assert_eq!(
+        velha,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::OcorrenciaMudou
+        }
+    );
+    assert_eq!(s.historico(None, 100).unwrap().len(), antes);
+}
+
+#[test]
+fn pausar_pelo_hub_sem_motivo_usa_o_padrao_e_ocorrencia_inexistente_ou_suprimida_e_recusada() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    let r = s
+        .pausar_do_hub("acao-1", &oc, &rev, "   ", Autor::Hub, HOJE)
+        .expect("pausar");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }));
+    assert_eq!(
+        s.recorrente(&psi).unwrap().unwrap().pausas[0].motivo,
+        "pausado pelo celular"
+    );
+    // Já pausada: pausar de novo (revisão nova) é recusado, e nada se grava.
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    let r = s
+        .pausar_do_hub("acao-2", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("de novo");
+    com_mensagem(&r, "Esta ocorrência já está pausada.");
+    // Não existe.
+    let fantasma = id("rec_que_nao_existe", comp(2026, 11));
+    let r = s
+        .pausar_do_hub("acao-3", &fantasma, "x", "x", Autor::Hub, HOJE)
+        .expect("fantasma");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::OcorrenciaNaoEncontrada
+        }
+    );
+}
+
+#[test]
+fn retomar_pelo_hub_volta_a_partir_do_mes_e_so_vale_para_pausada() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+    // Retomar a de dezembro (ciclo 2026-11): novembro segue pausado, dezembro em diante volta.
+    let (oc, rev) = ocorrencia_de(&s, "2026-11", &psi, comp(2026, 12));
+    let r = s
+        .retomar_do_hub("acao-1", &oc, &rev, Autor::Hub, HOJE)
+        .expect("retomar");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Aplicada {
+            mensagem: "Retomado a partir de 12/2026.".into(),
+            pagamento_id: None
+        }
+    );
+    assert_eq!(
+        visao(&s, "2026-10").pausadas.len(),
+        1,
+        "novembro segue pausado"
+    );
+    assert!(visao(&s, "2026-11").pausadas.is_empty());
+    assert_eq!(nomes(&visao(&s, "2026-11").saidas), ["Psicóloga"]);
+    let de_novo = s
+        .retomar_do_hub("acao-1", &oc, &rev, Autor::Hub, HOJE)
+        .expect("de novo");
+    assert!(matches!(de_novo, ResultadoDoHub::JaAplicada { .. }));
+    // Uma ocorrência que não está pausada não se retoma; revisão velha também é recusada.
+    let (oc2, rev2) = ocorrencia_de(&s, "2026-11", &psi, comp(2026, 12));
+    let r = s
+        .retomar_do_hub("acao-2", &oc2, &rev2, Autor::Hub, HOJE)
+        .expect("não pausada");
+    com_mensagem(&r, "Esta ocorrência não está pausada.");
+    let r = s
+        .retomar_do_hub("acao-3", &oc, "revisao-velha", Autor::Hub, HOJE)
+        .expect("velha");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::OcorrenciaMudou
+        }
+    );
+    // Retomar a ocorrência do mês em que a pausa começa não vale (a pausa tem de começar antes).
+    let (oc3, rev3) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    let r = s
+        .retomar_do_hub("acao-4", &oc3, &rev3, Autor::Hub, HOJE)
+        .expect("início");
+    com_mensagem(&r, "A pausa começa neste mês: use Desfazer a pausa.");
+}
+
+// ------------------------------------------------------------------ revisão independente
+
+#[test]
+fn desfazer_a_pausa_pelo_hub_remove_a_pausa_do_mes_com_historico_e_idempotencia() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    s.pausar_do_hub("acao-1", &oc, &rev, "por engano", Autor::Hub, HOJE)
+        .expect("pausar");
+    assert_eq!(visao(&s, "2026-10").pausadas.len(), 1);
+
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    // A pausa não começa antes deste mês: Retomar é recusado e manda usar o Desfazer.
+    let r = s
+        .retomar_do_hub("acao-2", &oc, &rev, Autor::Hub, HOJE)
+        .expect("retomar");
+    com_mensagem(&r, "A pausa começa neste mês: use Desfazer a pausa.");
+    let antes = s.historico(None, 100).unwrap().len();
+    let r = s
+        .desfazer_pausa_do_hub("acao-3", &oc, &rev, Autor::Hub, HOJE)
+        .expect("desfazer");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Aplicada {
+            mensagem: "Pausa de 11/2026 desfeita.".into(),
+            pagamento_id: None
+        }
+    );
+    assert!(visao(&s, "2026-10").pausadas.is_empty());
+    assert_eq!(nomes(&visao(&s, "2026-10").saidas), ["Psicóloga"]);
+    assert_eq!(s.historico(None, 100).unwrap().len(), antes + 1);
+    assert!(s.historico(Some(&psi), 3).unwrap()[0].autor == Autor::Hub);
+    // O mesmo id: um efeito só; outro id sobre a revisão velha: recusa.
+    let r = s
+        .desfazer_pausa_do_hub("acao-3", &oc, &rev, Autor::Hub, HOJE)
+        .expect("de novo");
+    assert!(matches!(r, ResultadoDoHub::JaAplicada { .. }));
+    let r = s
+        .desfazer_pausa_do_hub("acao-4", &oc, &rev, Autor::Hub, HOJE)
+        .expect("velha");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::OcorrenciaMudou
+        }
+    );
+    // Tem inversa: desfazer o desfazer (pela janela) devolve a pausa.
+    let entrada = s.historico(Some(&psi), 1).unwrap().remove(0);
+    s.desfazer(&entrada.id, Autor::Usuario).expect("inversa");
+    assert_eq!(visao(&s, "2026-10").pausadas.len(), 1);
+}
+
+#[test]
+fn desfazer_a_pausa_so_vale_no_mes_em_que_ela_comeca_e_a_vazia_nao_bloqueia_pausar_antes() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+    let (oc, rev) = ocorrencia_de(&s, "2026-11", &psi, comp(2026, 12));
+    let r = s
+        .desfazer_pausa_do_hub("acao-1", &oc, &rev, Autor::Hub, HOJE)
+        .expect("desfazer");
+    com_mensagem(
+        &r,
+        "A pausa não começa neste mês: use Retomar a partir deste mês.",
+    );
+    // Desfaz a de novembro, que fica vazia; pausar de outubro em diante deixa de ser sobreposição.
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    s.desfazer_pausa_do_hub("acao-2", &oc, &rev, Autor::Hub, HOJE)
+        .expect("desfazer");
+    let (oc, rev) = ocorrencia_de(&s, "2026-09", &psi, comp(2026, 10));
+    let r = s
+        .pausar_do_hub("acao-3", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("pausar");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+}
+
+#[test]
+fn pausar_recusa_pausa_que_se_sobrepoe_a_outra_aberta_ou_fechada_com_o_periodo() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    // Fechada: de 12/2026 a 02/2027 (fim exclusivo 03/2027).
+    pausar(&mut s, &psi, comp(2026, 12), Some(comp(2027, 3)));
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    // Pausar de novembro sem fim cobriria a de dezembro: sobreposição.
+    let r = s
+        .pausar_do_hub("acao-1", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("pausar");
+    com_mensagem(&r, "Já há uma pausa nesse período (de 12/2026 a 02/2027).");
+    assert_eq!(s.recorrente(&psi).unwrap().unwrap().pausas.len(), 1);
+    // Depois do fim da fechada, vale.
+    let (oc, rev) = ocorrencia_de(&s, "2027-02", &psi, comp(2027, 3));
+    let r = s
+        .pausar_do_hub("acao-2", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("pausar");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+    // Agora há uma aberta: pausar em qualquer mês depois dela, ou antes, é sobreposição.
+    let (oc, rev) = ocorrencia_de(&s, "2027-04", &psi, comp(2027, 5));
+    let r = s
+        .pausar_do_hub("acao-3", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("pausar");
+    assert!(
+        matches!(r, ResultadoDoHub::RecusadaComMensagem { .. }),
+        "{r:?}"
+    );
+}
+
+#[test]
+fn pausar_recusa_ocorrencia_com_pagamento_parcial_ou_conciliada_e_diz_para_pausar_no_mes_seguinte()
+{
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id(&psi, comp(2026, 11)),
+            valor: Centavos(10_000),
+            data: data(2026, 11, 5),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pagar em parte");
+    let (oc, rev) = ocorrencia_de(&s, "2026-10", &psi, comp(2026, 11));
+    let r = s
+        .pausar_do_hub("acao-1", &oc, &rev, "x", Autor::Hub, HOJE)
+        .expect("pausar");
+    com_mensagem(
+        &r,
+        "Esta ocorrência já tem pagamento; pause a partir do mês seguinte.",
+    );
+    assert!(s.recorrente(&psi).unwrap().unwrap().pausas.is_empty());
+}
+
+#[test]
+fn com_duas_pausas_cobrindo_o_mes_a_tela_e_a_retomada_usam_a_mesma_a_de_inicio_mais_recente() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    // Duas pausas que a escrita de domínio aceita sobrepostas (legado): A e B cobrem 2027-01.
+    pausar(&mut s, &psi, comp(2026, 11), Some(comp(2027, 6)));
+    pausar(&mut s, &psi, comp(2026, 12), Some(comp(2027, 3)));
+    let v = visao(&s, "2026-12");
+    let p = v
+        .pausadas
+        .iter()
+        .find(|p| p.ocorrencia.id == id(&psi, comp(2027, 1)).to_string())
+        .expect("janeiro pausado");
+    assert_eq!(
+        p.desde,
+        comp(2026, 12),
+        "a Tela mostra a de início mais recente"
+    );
+    let (oc, rev) = ocorrencia_de(&s, "2026-12", &psi, comp(2027, 1));
+    let r = s
+        .retomar_do_hub("acao-1", &oc, &rev, Autor::Hub, HOJE)
+        .expect("retomar");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+    let pausas = s.recorrente(&psi).unwrap().unwrap().pausas;
+    let b = pausas.iter().find(|p| p.desde == comp(2026, 12)).unwrap();
+    let a = pausas.iter().find(|p| p.desde == comp(2026, 11)).unwrap();
+    assert_eq!(
+        b.ate,
+        Some(comp(2027, 1)),
+        "a que a Tela mostrou foi a retomada"
+    );
+    assert_eq!(a.ate, Some(comp(2027, 6)), "a outra ficou como estava");
+}

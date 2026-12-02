@@ -15,11 +15,12 @@ use sha2::{Digest, Sha256};
 
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
-use crate::despacho::ACAO_PAGUEI_MARCADOS;
+use crate::despacho::{ACAO_DESFAZER_PAUSA, ACAO_PAGUEI_MARCADOS, ACAO_PAUSAR, ACAO_RETOMAR};
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
     EntradasDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, PagamentoDoHub,
-    PainelDaRita, PlanoDoHub, PropostaDoHub, ProvaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    PainelDaRita, PausaDaLinha, PlanoDoHub, PropostaDoHub, ProvaDoHub, SituacaoDaOrdem,
+    VisaoDoCiclo,
 };
 use crate::privacidade::mascarar_texto;
 
@@ -29,6 +30,9 @@ pub const GRUPO_DOS_CICLOS: &str = "ciclos";
 pub const ACAO_CARREGAR_CICLOS: &str = "carregar-ciclos";
 /// O `screenId` da Tela de propostas da Rita.
 pub const TELA_PROPOSTAS: &str = "propostas";
+/// O texto do botão de envio do campo de ordem (`search.submitLabel`, 1 a 24 caracteres); sem ele
+/// o app mostraria "Buscar".
+pub const ROTULO_DO_ENVIO_DA_ORDEM: &str = "Mandar para a Rita";
 /// O `placeholder` do campo de ordem.
 pub const PLACEHOLDER_DA_ORDEM: &str = "Diga o que pagou ou pergunte";
 /// Quantas propostas abertas a Tela mostra por vez (o resto aparece depois de decidir).
@@ -44,6 +48,7 @@ pub const MAXIMO_DE_ORDENS: usize = 5;
 /// O `id` do componente do rodapé: fora da chave de conteúdo (a hora de leitura anda sozinha).
 pub const ID_DO_RODAPE: &str = "rodape";
 const ID_DAS_SAIDAS: &str = "saidas";
+const ID_DAS_PAUSADAS: &str = "pausadas";
 /// Quantos itens cabem numa lista (limite do SDK).
 pub const MAXIMO_POR_LISTA: usize = 100;
 /// Quantas Telas de detalhe a ponte mantém publicadas no máximo (cache por uso recente; o Gateway
@@ -310,6 +315,7 @@ fn rotulo_do_estado(e: EstadoDaLinha) -> &'static str {
         EstadoDaLinha::Conciliada => "conciliada",
         EstadoDaLinha::EmAtraso => "em atraso",
         EstadoDaLinha::Adiada => "adiada",
+        EstadoDaLinha::Pausada => "pausada",
     }
 }
 
@@ -372,6 +378,7 @@ fn campo_de_ordem(ocorrencia: Option<&str>) -> Value {
     let mut c = json!({
         "type": "search", "id": "ordem", "actionId": "ordem",
         "placeholder": PLACEHOLDER_DA_ORDEM, "dictation": true, "durable": true,
+        "submitLabel": ROTULO_DO_ENVIO_DA_ORDEM,
     });
     if let Some(o) = ocorrencia {
         c["params"] = json!({"ocorrencia": o});
@@ -645,6 +652,72 @@ fn secao_de_outras(id: &str, titulo: &str, linhas: &[&LinhaDoHub]) -> Value {
     })
 }
 
+/// O texto da pausa de uma linha: `Pausada desde 08/2026 — motivo`, com o fim (exclusivo) se tem.
+fn texto_da_pausa(p: &PausaDaLinha) -> String {
+    let mut t = format!("Pausada desde {}", p.desde);
+    if let Some(ate) = &p.ate {
+        t.push_str(&format!(" até {ate} (sem incluir {ate})"));
+    }
+    let motivo = mascarar_texto(p.motivo.trim());
+    if !motivo.is_empty() {
+        t.push_str(&format!(" — {motivo}"));
+    }
+    t
+}
+
+/// O item de uma pausada no card: nome, previsto, "a pagar R$ 0" e o motivo; o toque abre o
+/// detalhe (sob demanda), onde o "Paguei" continua valendo.
+fn item_de_pausada(l: &LinhaDoHub) -> Value {
+    let mut partes = vec![format!("vence {}", dia_mes(l.vencimento))];
+    partes.push(match l.previsto {
+        Some(p) => format!("previsto {}", brl(p)),
+        None => "valor a confirmar".to_owned(),
+    });
+    partes.push("a pagar R$ 0".to_owned());
+    if let Some(p) = &l.pausa {
+        let motivo = mascarar_texto(p.motivo.trim());
+        if !motivo.is_empty() {
+            partes.push(motivo);
+        }
+    }
+    json!({
+        "id": id_de_componente(&l.id),
+        "title": cortar(&mascarar_texto(&l.nome), 120),
+        "subtitle": cortar(&partes.join(" · "), 200),
+        "status": "neutral",
+        "trailing": "pausada",
+        "screenId": id_da_tela_da_linha(l),
+    })
+}
+
+/// A seção "Pausadas", de topo e recolhida, no fim do card: as saídas do ciclo suprimidas por
+/// pausa, com o previsto (que fica) e a pagar zero. Não entram no Falta pagar nem no checklist.
+fn secao_das_pausadas(pausadas: &[LinhaDoHub]) -> Option<Value> {
+    if pausadas.is_empty() {
+        return None;
+    }
+    let previsto: i64 = pausadas.iter().map(|l| l.previsto.unwrap_or(0)).sum();
+    let mut itens: Vec<Value> = pausadas.iter().map(item_de_pausada).collect();
+    if itens.len() > MAXIMO_POR_LISTA {
+        let mais = itens.len() - (MAXIMO_POR_LISTA - 1);
+        itens.truncate(MAXIMO_POR_LISTA - 1);
+        itens.push(json!({"id": "mais", "title": format!("mais {mais}"), "status": "neutral"}));
+    }
+    Some(json!({
+        "type": "section", "id": ID_DAS_PAUSADAS, "title": "Pausadas",
+        "collapsed": true,
+        "summary": cortar(
+            &format!(
+                "{} · {} previsto",
+                plural(pausadas.len(), "pausada", "pausadas"),
+                brl(previsto)
+            ),
+            80,
+        ),
+        "children": [{"type": "list", "id": "l-pausadas", "items": itens}],
+    }))
+}
+
 fn agrupar_por_grupo(v: &VisaoDoCiclo) -> Vec<(String, Vec<&LinhaDoHub>)> {
     let mut grupos: Vec<(String, Vec<&LinhaDoHub>)> = Vec::new();
     for l in &v.linhas {
@@ -763,6 +836,8 @@ pub fn tela_do_ciclo_com(
             componentes.push(secao_de_outras(id, titulo, &linhas));
         }
     }
+    // As pausadas ficam no fim do card, recolhidas: não são o que falta pagar.
+    componentes.extend(secao_das_pausadas(&v.pausadas));
     let mut rodape = format!("lida às {}", hora_minuto(c.agora_ms));
     if truncou > 0 {
         rodape.push_str(&format!(" · mais {truncou} na janela do computador"));
@@ -861,6 +936,58 @@ fn formulario_paguei(l: &LinhaDoHub, hoje: Data) -> Value {
     })
 }
 
+/// "Pausar daqui para frente" vale para a ocorrência sem pagamento e que não está pausada.
+fn pode_pausar(l: &LinhaDoHub) -> bool {
+    // Com algum pagamento (paga, a conferir, parcial ou conciliada) o plano recusa: a pausa é do
+    // mês seguinte em diante.
+    l.estado != EstadoDaLinha::Pausada && l.informado == 0 && l.conciliado == 0
+}
+
+/// O formulário "Pausar daqui para frente": motivo opcional e uma confirmação. É decisão direta do
+/// usuário (sem proposta da Rita); o plano confere a revisão.
+fn formulario_pausar(l: &LinhaDoHub) -> Value {
+    json!({
+        "type": "form",
+        "id": format!("pausar-{}", curto(&l.id)),
+        "actionId": ACAO_PAUSAR,
+        "submitLabel": "Pausar daqui para frente",
+        "durable": true,
+        "confirm": "Pausar este compromisso daqui para frente? Fica o previsto e o a pagar vira R$ 0.",
+        "params": {"ocorrencia": l.id, "revisao": l.revisao},
+        "fields": [
+            {"name": "motivo", "label": "Motivo", "kind": "text", "required": false, "maxLength": 200},
+        ],
+    })
+}
+
+/// O botão "Desfazer a pausa" de uma ocorrência cuja pausa começa no mês dela.
+fn acao_de_desfazer_pausa(l: &LinhaDoHub) -> Value {
+    json!({
+        "type": "action",
+        "id": format!("desfazer-pausa-{}", curto(&l.id)),
+        "actionId": ACAO_DESFAZER_PAUSA,
+        "label": "Desfazer a pausa",
+        "style": "secondary",
+        "durable": true,
+        "confirm": "Desfazer a pausa? O compromisso volta a gerar o que pagar a partir deste mês.",
+        "params": {"ocorrencia": l.id, "revisao": l.revisao},
+    })
+}
+
+/// O botão "Retomar a partir deste mês" de uma ocorrência pausada.
+fn acao_de_retomar(l: &LinhaDoHub) -> Value {
+    json!({
+        "type": "action",
+        "id": format!("retomar-{}", curto(&l.id)),
+        "actionId": ACAO_RETOMAR,
+        "label": "Retomar a partir deste mês",
+        "style": "secondary",
+        "durable": true,
+        "confirm": "Retomar este compromisso a partir deste mês? Ele volta a gerar o que pagar.",
+        "params": {"ocorrencia": l.id, "revisao": l.revisao},
+    })
+}
+
 fn curto(id: &str) -> String {
     if so_seguro(id) && id.len() <= 40 {
         id.to_owned()
@@ -896,24 +1023,49 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
         Some(p) => resumo.push_str(&format!(" · previsto {}", brl(p))),
         None => resumo.push_str(" · valor ainda não confirmado (estimativa)"),
     }
-    let mut metrica = json!({
-        "type": "metric", "id": "falta", "label": "Falta pagar",
-        "value": reais(l.falta), "unit": "R$", "band": band,
-    });
-    if let Some(p) = l.previsto.filter(|p| *p > 0) {
+    let sem_valor_definido = sem_valor(l) && l.estado != EstadoDaLinha::Pausada;
+    let mut metrica = if sem_valor_definido {
+        // Sem previsto não há o que dizer de falta nem de atraso: nada de faixa crítica.
+        json!({
+            "type": "metric", "id": "falta", "label": "Falta pagar: sem valor definido",
+            "value": 0, "caption": "Informe o valor ao registrar o pagamento",
+        })
+    } else if l.estado == EstadoDaLinha::Pausada {
+        // Pausada não está paga: nada de faixa de "ok" nem de barra. O texto da pausa diz o estado.
+        json!({
+            "type": "metric", "id": "falta", "label": "Falta pagar",
+            "value": 0, "unit": "R$", "caption": "pausada: fica o previsto e o a pagar é zero",
+        })
+    } else {
+        json!({
+            "type": "metric", "id": "falta", "label": "Falta pagar",
+            "value": reais(l.falta), "unit": "R$", "band": band,
+        })
+    };
+    if let Some(p) = l.previsto.filter(|p| *p > 0)
+        && l.estado != EstadoDaLinha::Pausada
+    {
         metrica["max"] = json!(reais(p));
     }
-    let mut componentes = vec![
-        json!({"type": "text", "id": "resumo", "text": resumo}),
+    let mut componentes = vec![json!({"type": "text", "id": "resumo", "text": resumo})];
+    if let Some(p) = &l.pausa {
+        componentes.push(json!({
+            "type": "text", "id": "pausa", "style": "caption",
+            "text": cortar(&texto_da_pausa(p), 300),
+        }));
+    }
+    componentes.extend([
         metrica,
         json!({
             "type": "text", "id": "situacao", "style": "caption",
             "text": format!(
                 "{} · informado {} · conciliado {}",
-                rotulo_do_estado(l.estado), brl(l.informado), brl(l.conciliado)
+                if sem_valor_definido { "sem valor definido" } else { rotulo_do_estado(l.estado) },
+                brl(l.informado),
+                brl(l.conciliado)
             ),
         }),
-    ];
+    ]);
 
     if !l.pagamentos.is_empty() {
         let itens: Vec<Value> = l.pagamentos.iter().map(item_de_pagamento).collect();
@@ -947,6 +1099,16 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
 
     if l.estado != EstadoDaLinha::Conciliada {
         componentes.push(formulario_paguei(l, hoje));
+    }
+    if pode_pausar(l) {
+        componentes.push(formulario_pausar(l));
+    }
+    if let Some(p) = &l.pausa {
+        componentes.push(if p.comeca_neste_mes {
+            acao_de_desfazer_pausa(l)
+        } else {
+            acao_de_retomar(l)
+        });
     }
     let mut ordem = campo_de_ordem(Some(&l.id));
     // A ordem leva o ciclo da ocorrência: a Rita lista o ciclo dela, também o de um card antigo.
@@ -1002,7 +1164,7 @@ pub fn telas_da_janela(
     for ciclo in ciclos {
         let v = plano.visao_do_ciclo(ciclo, hoje)?;
         if ciclo == corrente {
-            for l in v.linhas.iter().take(MAXIMO_DE_DETALHES) {
+            for l in v.com_detalhe().take(MAXIMO_DE_DETALHES) {
                 detalhes.push((
                     id_da_tela_da_linha(l),
                     tela_ocorrencia_com(l, painel, hoje, c),
@@ -1340,7 +1502,7 @@ pub fn chave_de_conteudo(tela: &Value) -> String {
 #[cfg(test)]
 mod testes {
     use super::*;
-    use crate::falso::linha_de_teste;
+    use crate::falso::{linha_de_teste, pausada_de_teste};
 
     fn d(t: &str) -> Data {
         Data::de_iso(t).expect("data")
@@ -1362,6 +1524,7 @@ mod testes {
             ciclo: ciclo_de("2026-12-01"),
             linhas,
             outras: vec![],
+            pausadas: vec![],
             entradas: EntradasDoHub::default(),
         }
     }
@@ -2101,7 +2264,11 @@ mod testes {
         assert_eq!(tela["screenId"], det("oc9"));
         assert_eq!(tela["title"], "Diarista");
         let forms = componentes_de(&tela, "form");
-        assert_eq!(forms.len(), 1);
+        assert_eq!(
+            forms.len(),
+            1,
+            "com pagamento só o Paguei: o Pausar não vale"
+        );
         let f = forms[0];
         assert_eq!(f["actionId"], "paguei");
         assert_eq!(f["durable"], true);
@@ -2201,7 +2368,11 @@ mod testes {
             C,
         );
         assert!(componentes_de(&tela, "action").is_empty());
-        assert_eq!(componentes_de(&tela, "form").len(), 1);
+        assert_eq!(
+            componentes_de(&tela, "form").len(),
+            2,
+            "o Paguei e o Pausar"
+        );
     }
 
     #[test]
@@ -2834,5 +3005,420 @@ mod testes {
             let re = regex::Regex::new(p).unwrap();
             assert!(!re.is_match(&texto), "{p} casou em {texto}");
         }
+    }
+
+    // ------------------------------------------------------------------ pausadas
+
+    fn com_pausadas(linhas: Vec<LinhaDoHub>, pausadas: Vec<LinhaDoHub>) -> VisaoDoCiclo {
+        VisaoDoCiclo {
+            pausadas,
+            ..visao(linhas)
+        }
+    }
+
+    fn componentes(tela: &Value) -> &Vec<Value> {
+        tela["components"].as_array().unwrap()
+    }
+
+    #[test]
+    fn as_pausadas_ficam_no_fim_do_card_recolhidas_com_o_resumo_e_o_previsto() {
+        let v = com_pausadas(
+            vec![no_grupo(
+                linha_de_teste("a", "Aluguel", d("2026-12-05"), 100_000),
+                "Essencial",
+                None,
+            )],
+            vec![
+                no_grupo(
+                    pausada_de_teste(
+                        "p1",
+                        "Psicóloga",
+                        d("2026-12-08"),
+                        40_000,
+                        "12/2026",
+                        "agora quem paga é ela",
+                    ),
+                    "Essencial",
+                    None,
+                ),
+                no_grupo(
+                    pausada_de_teste("p2", "Revista", d("2026-12-10"), 3_000, "12/2026", "viagem"),
+                    "Lar",
+                    None,
+                ),
+            ],
+        );
+        let tela = card(&v, d("2026-12-01"));
+        let cs = componentes(&tela);
+        // A última seção é a das Pausadas, logo antes do rodapé; as de grupo vêm antes.
+        let secoes: Vec<&Value> = cs.iter().filter(|c| c["type"] == "section").collect();
+        assert_eq!(secoes.last().unwrap()["id"], "pausadas");
+        assert_eq!(cs.last().unwrap()["id"], ID_DO_RODAPE);
+        let posicao = cs.iter().position(|c| c["id"] == "pausadas").unwrap();
+        assert_eq!(posicao, cs.len() - 2, "no fim, só o rodapé depois");
+        let p = secao(&tela, "pausadas").unwrap();
+        assert_eq!(p["title"], "Pausadas");
+        assert_eq!(p["collapsed"], true);
+        assert_eq!(p["summary"], "2 pausadas · R$ 430,00 previsto");
+        let itens = p["children"][0]["items"].as_array().unwrap();
+        assert_eq!(itens.len(), 2);
+        assert_eq!(itens[0]["title"], "Psicóloga");
+        let sub = itens[0]["subtitle"].as_str().unwrap();
+        assert!(
+            sub.contains("previsto R$ 400,00")
+                && sub.contains("a pagar R$ 0")
+                && sub.contains("agora quem paga é ela"),
+            "{sub}"
+        );
+        assert_eq!(itens[0]["screenId"], id_da_tela_da_linha(&v.pausadas[0]));
+        // As pausadas não viram seção de grupo, mesmo as de um grupo que só elas têm.
+        let de_grupo = secoes
+            .iter()
+            .filter(|c| c["id"].as_str().is_some_and(|i| i.starts_with("g-")))
+            .count();
+        assert_eq!(de_grupo, 1, "só o grupo do aluguel");
+        assert_sem_tres_niveis(&tela);
+    }
+
+    #[test]
+    fn a_pausada_nao_entra_no_falta_pagar_nem_no_checklist_nem_no_total() {
+        let so_saidas = visao(vec![no_grupo(
+            linha_de_teste("a", "Aluguel", d("2026-12-05"), 100_000),
+            "Essencial",
+            None,
+        )]);
+        let com = com_pausadas(
+            so_saidas.linhas.clone(),
+            vec![no_grupo(
+                pausada_de_teste("p1", "Psicóloga", d("2026-12-08"), 40_000, "12/2026", "x"),
+                "Essencial",
+                None,
+            )],
+        );
+        assert_eq!(
+            totais(&com, d("2026-12-01")),
+            totais(&so_saidas, d("2026-12-01"))
+        );
+        let tela = card(&com, d("2026-12-01"));
+        assert_eq!(
+            tela["components"][1]["value"],
+            json!(1000.0),
+            "Falta pagar só do aluguel"
+        );
+        // O checklist só tem o que está em aberto nas saídas.
+        let ck = tela.to_string();
+        assert_eq!(ck.matches("\"type\":\"checklist\"").count(), 1);
+        let grupo = componentes(&tela)
+            .iter()
+            .find(|c| {
+                c["type"] == "section" && c["id"].as_str().is_some_and(|i| i.starts_with("g-"))
+            })
+            .unwrap();
+        let itens_do_checklist = grupo["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "checklist")
+            .unwrap()["groups"][0]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(itens_do_checklist.len(), 1);
+        // O nome da pausada só aparece na seção Pausadas.
+        assert_eq!(ck.matches("Psicóloga").count(), 1);
+    }
+
+    #[test]
+    fn ciclo_so_com_pausadas_diz_que_nao_ha_saida_e_mostra_as_pausadas() {
+        let v = com_pausadas(
+            vec![],
+            vec![pausada_de_teste(
+                "p1",
+                "Psicóloga",
+                d("2026-12-08"),
+                40_000,
+                "12/2026",
+                "x",
+            )],
+        );
+        let tela = card(&v, d("2026-12-01"));
+        assert_eq!(
+            texto_de(&tela, "vazio").as_deref(),
+            Some("Nenhuma saída prevista neste ciclo")
+        );
+        assert_eq!(
+            secao(&tela, "pausadas").unwrap()["summary"],
+            "1 pausada · R$ 400,00 previsto"
+        );
+    }
+
+    #[test]
+    fn sem_pausadas_nao_ha_secao() {
+        let v = visao(vec![linha_de_teste(
+            "a",
+            "Aluguel",
+            d("2026-12-05"),
+            100_000,
+        )]);
+        assert!(secao(&card(&v, d("2026-12-01")), "pausadas").is_none());
+    }
+
+    #[test]
+    fn o_detalhe_da_pausada_diz_desde_quando_e_por_que_e_mantem_o_paguei() {
+        let mut l = pausada_de_teste(
+            "p1",
+            "Psicóloga",
+            d("2026-12-08"),
+            40_000,
+            "08/2026",
+            "agora quem paga é ela",
+        );
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        assert_eq!(
+            texto_de(&tela, "pausa").as_deref(),
+            Some("Pausada desde 08/2026 — agora quem paga é ela")
+        );
+        let texto = tela.to_string();
+        assert!(texto.contains("\"type\":\"form\""), "o Paguei continua");
+        assert!(texto.contains("pausada · informado"), "{texto}");
+        // Com fim: diz até quando (exclusivo).
+        l.pausa.as_mut().unwrap().ate = Some("11/2026".to_owned());
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        assert_eq!(
+            texto_de(&tela, "pausa").as_deref(),
+            Some("Pausada desde 08/2026 até 11/2026 (sem incluir 11/2026) — agora quem paga é ela")
+        );
+        // Uma linha comum não tem o texto.
+        let comum = linha_de_teste("a", "Aluguel", d("2026-12-05"), 100_000);
+        assert!(texto_de(&tela_ocorrencia(&comum, d("2026-12-01"), C), "pausa").is_none());
+    }
+
+    #[test]
+    fn o_motivo_com_cpf_ou_chave_pix_sai_mascarado_no_card_e_no_detalhe() {
+        let sujo = "paga ela, CPF 123.456.789-01, pix 12345678901, a@b.com";
+        let l = pausada_de_teste("p1", "Psicóloga", d("2026-12-08"), 40_000, "08/2026", sujo);
+        let v = com_pausadas(vec![], vec![l.clone()]);
+        for (nome, tela) in [
+            ("card", card(&v, d("2026-12-01"))),
+            ("detalhe", tela_ocorrencia(&l, d("2026-12-01"), C)),
+        ] {
+            let texto = tela.to_string();
+            for cru in ["123.456.789-01", "12345678901", "a@b.com"] {
+                assert!(!texto.contains(cru), "{nome} vazou {cru}: {texto}");
+            }
+            assert!(texto.contains("paga ela"), "{nome}");
+            assert!(texto.contains(crate::privacidade::MASCARA), "{nome}");
+        }
+    }
+
+    #[test]
+    fn o_nome_da_pausada_tambem_sai_mascarado() {
+        let l = pausada_de_teste(
+            "p1",
+            "Fulano PIX 12345678901",
+            d("2026-12-08"),
+            40_000,
+            "08/2026",
+            "x",
+        );
+        let tela = card(&com_pausadas(vec![], vec![l]), d("2026-12-01"));
+        assert!(!tela.to_string().contains("12345678901"));
+    }
+
+    #[test]
+    fn as_pausadas_passando_de_cem_viram_mais_n() {
+        let pausadas: Vec<LinhaDoHub> = (0..120)
+            .map(|i| {
+                pausada_de_teste(
+                    &format!("p{i}"),
+                    &format!("P{i}"),
+                    d("2026-12-08"),
+                    100,
+                    "08/2026",
+                    "x",
+                )
+            })
+            .collect();
+        let tela = card(&com_pausadas(vec![], pausadas), d("2026-12-01"));
+        let itens = secao(&tela, "pausadas").unwrap()["children"][0]["items"]
+            .as_array()
+            .unwrap();
+        assert_eq!(itens.len(), MAXIMO_POR_LISTA);
+        assert_eq!(itens.last().unwrap()["title"], "mais 21");
+    }
+
+    #[test]
+    fn o_ensaio_publica_o_detalhe_da_pausada_do_ciclo_corrente() {
+        use crate::falso::PlanoFalso;
+        let hoje = d("2026-12-01");
+        let plano = PlanoFalso::novo(
+            hoje,
+            vec![
+                linha_de_teste("a", "Aluguel", d("2026-12-05"), 100_000),
+                pausada_de_teste("p1", "Psicóloga", d("2026-12-08"), 40_000, "12/2026", "x"),
+            ],
+        );
+        let telas = telas_da_janela(&plano, &PainelDaRita::default(), hoje, C).unwrap();
+        let p = plano.linha("p1").unwrap();
+        assert!(telas.iter().any(|(id, _)| *id == id_da_tela_da_linha(&p)));
+        let card = &telas.last().unwrap().1;
+        assert!(secao(card, "pausadas").is_some());
+    }
+
+    // ------------------------------------------------------------------ pausar e retomar pelo detalhe
+
+    fn forms_de<'a>(tela: &'a Value, acao: &str) -> Vec<&'a Value> {
+        componentes_de(tela, "form")
+            .into_iter()
+            .filter(|f| f["actionId"] == acao)
+            .collect()
+    }
+
+    #[test]
+    fn o_detalhe_de_quem_nao_esta_paga_nem_pausada_traz_pausar_daqui_para_frente() {
+        let l = linha_de_teste("oc9", "Luz", d("2026-12-04"), 10_000);
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        let f = forms_de(&tela, "pausar");
+        assert_eq!(f.len(), 1);
+        assert_eq!(f[0]["submitLabel"], "Pausar daqui para frente");
+        assert_eq!(f[0]["durable"], true);
+        assert_eq!(
+            f[0]["params"],
+            json!({"ocorrencia": "oc9", "revisao": l.revisao})
+        );
+        assert!(f[0]["confirm"].as_str().unwrap().contains("Pausar"));
+        // Um campo de texto opcional, o motivo.
+        assert_eq!(
+            f[0]["fields"],
+            json!([{"name": "motivo", "label": "Motivo", "kind": "text", "required": false, "maxLength": 200}])
+        );
+        // Não oferece retomar a quem não está pausada.
+        assert!(forms_de(&tela, "retomar").is_empty());
+        assert!(
+            componentes_de(&tela, "action")
+                .iter()
+                .all(|a| a["actionId"] != "retomar")
+        );
+    }
+
+    #[test]
+    fn paga_pausada_e_conciliada_nao_oferecem_pausar() {
+        let paga = paga_de_teste("p", "Luz", "2026-12-04", 10_000);
+        let pausada = pausada_de_teste("q", "Luz", d("2026-12-04"), 10_000, "12/2026", "x");
+        let mut conciliada = linha_de_teste("r", "Luz", d("2026-11-28"), 10_000);
+        conciliada.estado = EstadoDaLinha::Conciliada;
+        conciliada.conciliado = 10_000;
+        conciliada.falta = 0;
+        for l in [paga, pausada, conciliada] {
+            let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+            assert!(forms_de(&tela, "pausar").is_empty(), "{}", l.id);
+        }
+    }
+
+    fn botoes_de<'a>(tela: &'a Value, acao: &str) -> Vec<&'a Value> {
+        componentes_de(tela, "action")
+            .into_iter()
+            .filter(|a| a["actionId"] == acao)
+            .collect()
+    }
+
+    #[test]
+    fn a_pausada_oferece_retomar_nos_meses_seguintes_e_desfazer_a_pausa_no_mes_em_que_ela_comeca() {
+        let mut l = pausada_de_teste("q", "Luz", d("2026-12-04"), 10_000, "08/2026", "x");
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        let retomar = botoes_de(&tela, "retomar");
+        assert_eq!(retomar.len(), 1);
+        assert_eq!(retomar[0]["label"], "Retomar a partir deste mês");
+        assert_eq!(retomar[0]["durable"], true);
+        assert_eq!(
+            retomar[0]["params"],
+            json!({"ocorrencia": "q", "revisao": l.revisao})
+        );
+        assert!(botoes_de(&tela, "desfazer-pausa").is_empty());
+        // O Paguei continua e Pausar não.
+        assert_eq!(forms_de(&tela, "paguei").len(), 1);
+        assert!(forms_de(&tela, "pausar").is_empty());
+        // No mês em que a pausa começa, o botão vira "Desfazer a pausa" (remove a pausa inteira).
+        l.pausa.as_mut().unwrap().comeca_neste_mes = true;
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        assert!(botoes_de(&tela, "retomar").is_empty());
+        let desfazer = botoes_de(&tela, "desfazer-pausa");
+        assert_eq!(desfazer.len(), 1);
+        assert_eq!(desfazer[0]["label"], "Desfazer a pausa");
+        assert_eq!(desfazer[0]["durable"], true);
+        assert_eq!(
+            desfazer[0]["params"],
+            json!({"ocorrencia": "q", "revisao": l.revisao})
+        );
+    }
+
+    #[test]
+    fn parcial_ou_com_pagamento_nao_oferece_pausar_e_a_pausada_nao_tem_faixa_de_pago() {
+        let mut parcial = linha_de_teste("a", "Luz", d("2026-12-04"), 10_000);
+        parcial.estado = EstadoDaLinha::Parcial;
+        parcial.informado = 4_000;
+        parcial.falta = 6_000;
+        assert!(forms_de(&tela_ocorrencia(&parcial, d("2026-12-01"), C), "pausar").is_empty());
+        let mut a_conferir = linha_de_teste("b", "Luz", d("2026-12-04"), 10_000);
+        a_conferir.conciliado = 3_000;
+        assert!(forms_de(&tela_ocorrencia(&a_conferir, d("2026-12-01"), C), "pausar").is_empty());
+
+        let pausada = pausada_de_teste("q", "Luz", d("2026-12-04"), 10_000, "08/2026", "viagem");
+        let tela = tela_ocorrencia(&pausada, d("2026-12-01"), C);
+        let metrica = tela["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "metric")
+            .unwrap();
+        assert!(
+            metrica.get("band").is_none(),
+            "sem faixa de pago: {metrica}"
+        );
+        assert!(metrica.get("max").is_none(), "sem barra: {metrica}");
+        assert_eq!(
+            texto_de(&tela, "pausa").as_deref(),
+            Some("Pausada desde 08/2026 — viagem")
+        );
+    }
+
+    #[test]
+    fn o_detalhe_sem_valor_diz_sem_valor_definido_sem_faixa_critica_e_mantem_o_paguei() {
+        let mut l = linha_de_teste("oc9", "Diarista", d("2026-10-04"), 0);
+        l.previsto = None;
+        l.falta = 0;
+        l.estado = EstadoDaLinha::EmAtraso;
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        let metrica = tela["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "metric")
+            .unwrap();
+        assert!(
+            metrica["label"]
+                .as_str()
+                .unwrap()
+                .contains("sem valor definido")
+        );
+        assert!(metrica.get("band").is_none(), "nada de Crítico: {metrica}");
+        let texto = tela.to_string();
+        assert!(!texto.contains("em atraso"), "{texto}");
+        assert_eq!(forms_de(&tela, "paguei").len(), 1);
+        // Com valor, continua a faixa.
+        let com_valor = tela_ocorrencia(
+            &linha_de_teste("oc8", "Luz", d("2026-10-04"), 10_000),
+            d("2026-12-01"),
+            C,
+        );
+        assert!(texto_da_faixa(&com_valor).is_some());
+    }
+
+    fn texto_da_faixa(tela: &Value) -> Option<String> {
+        tela["components"]
+            .as_array()?
+            .iter()
+            .find(|c| c["type"] == "metric")?["band"]
+            .as_str()
+            .map(str::to_owned)
     }
 }

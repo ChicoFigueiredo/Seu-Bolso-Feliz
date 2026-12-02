@@ -50,8 +50,12 @@ pub enum MotivoDaRecusa {
     PropostaJaDecidida,
     /// Não há alteração da Rita com esse id (ou já foi desfeita).
     AlteracaoNaoEncontrada,
-    /// O plano não conseguiu aplicar (versão de base velha, alteração que já não vale).
+    /// O plano não conseguiu aplicar (alteração que já não vale). A recusa com texto próprio vem
+    /// em [`ResultadoDoHub::RecusadaComMensagem`].
     NaoAplicavel,
+    /// A proposta age sobre um compromisso (pausa, retomada) e ele mudou desde que ela nasceu:
+    /// a versão de base já não é a atual. Nada foi gravado; precisa de nova revisão.
+    CompromissoMudou,
 }
 
 /// O resultado de uma operação do Hub.
@@ -69,6 +73,12 @@ pub enum ResultadoDoHub {
     },
     Recusada {
         motivo: MotivoDaRecusa,
+    },
+    /// Não aplicada, e o plano sabe dizer por quê em uma frase (pausa que se sobrepõe a outra,
+    /// ocorrência que já tem pagamento...). Nada foi gravado.
+    RecusadaComMensagem {
+        motivo: MotivoDaRecusa,
+        mensagem: String,
     },
 }
 
@@ -159,13 +169,31 @@ pub struct EntradasDoCiclo {
     pub outras_recebido: Centavos,
 }
 
-/// A visão de um ciclo para o card do Hub: as saídas na ordem de prioridade (grupo → subgrupo →
-/// linha), o que não é saída de caixa e o resumo das entradas. Sem "em atraso de antes".
+/// Uma ocorrência de saída suprimida por pausa: fica o previsto, a pagar zero, e a pausa que a
+/// suprime (de quando e por quê).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PausadaDoHub {
+    /// A ocorrência (estado [`EstadoDaOcorrencia::SuprimidaPorPausa`], `falta` 0, previsto mantido).
+    pub ocorrencia: OcorrenciaDoHub,
+    /// Quando a pausa que a suprime começou.
+    pub desde: Competencia,
+    /// Quando ela termina (exclusivo); `None` = até retomar.
+    pub ate: Option<Competencia>,
+    /// O motivo gravado na pausa.
+    pub motivo: String,
+}
+
+/// A visão de UM ciclo para o card do Hub: as saídas na ordem de prioridade (grupo → subgrupo →
+/// linha), as pausadas à parte, o que não é saída de caixa e o resumo das entradas. Sem "em atraso
+/// de antes".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisaoDoCicloDoPlano {
     pub ciclo: Ciclo,
     /// As saídas (`Natureza::Saida`), na ordem de prioridade da janela.
     pub saidas: Vec<OcorrenciaDoHub>,
+    /// As saídas do ciclo suprimidas por pausa e sem pagamento, na mesma ordem de prioridade. Uma
+    /// pausada que já tem pagamento fica nas `saidas` (paga). Cancelada fica fora.
+    pub pausadas: Vec<PausadaDoHub>,
     /// Desconto em folha, passagem e compra dentro da fatura, por vencimento.
     pub outras: Vec<OcorrenciaDoHub>,
     pub entradas: EntradasDoCiclo,
@@ -268,6 +296,30 @@ pub(super) fn ocorrencia_atual(
 
 fn recusada(motivo: MotivoDaRecusa) -> ResultadoDoHub {
     ResultadoDoHub::Recusada { motivo }
+}
+
+fn recusada_com(mensagem: &str) -> ResultadoDoHub {
+    ResultadoDoHub::RecusadaComMensagem {
+        motivo: MotivoDaRecusa::NaoAplicavel,
+        mensagem: mensagem.to_owned(),
+    }
+}
+
+/// O que `pausa_do_hub` faz.
+#[derive(Clone, Copy)]
+enum PausaPedida<'a> {
+    Pausar(&'a str),
+    Retomar,
+    Desfazer,
+}
+
+/// `de MM/AAAA a MM/AAAA` (o fim é o último mês pausado), ou `de MM/AAAA em diante`.
+fn periodo_da_pausa(p: &crate::Pausa) -> String {
+    let mes = |c: Competencia| format!("{:02}/{:04}", c.mes, c.ano);
+    match p.ate {
+        Some(ate) => format!("de {} a {}", mes(p.desde), mes(ate.somar_meses(-1))),
+        None => format!("de {} em diante", mes(p.desde)),
+    }
 }
 
 impl PlanejamentoSqlite {
@@ -450,6 +502,221 @@ impl PlanejamentoSqlite {
         })
     }
 
+    /// "Pausar daqui para frente", vindo do Hub: pausa o compromisso da ocorrência a partir da
+    /// competência dela, sem data para voltar, uma vez só por `acao_id` e só se a ocorrência
+    /// ainda é a da Tela (`revisao_esperada`). A versão de base é a do compromisso lida dentro da
+    /// mesma transação. Sem motivo, vale "pausado pelo celular".
+    ///
+    /// Recusa sem gravar (e sem guardar o id), com a frase do porquê: ocorrência que não existe,
+    /// que mudou, que já tem pagamento, que já está suprimida, ou pausa que se sobrepõe a outra
+    /// (aberta ou fechada).
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn pausar_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        motivo: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        self.pausa_do_hub(
+            acao_id,
+            ocorrencia,
+            revisao_esperada,
+            PausaPedida::Pausar(motivo),
+            autor,
+            hoje,
+        )
+    }
+
+    /// "Retomar a partir deste mês", vindo do Hub: encerra a pausa que cobre a ocorrência na
+    /// competência dela (esta volta a gerar o que pagar). Só vale para ocorrência pausada cuja
+    /// pausa começou antes do mês dela; se começa neste mês, o caminho é
+    /// [`Self::desfazer_pausa_do_hub`]. Mesmas garantias de [`Self::pausar_do_hub`].
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn retomar_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        self.pausa_do_hub(
+            acao_id,
+            ocorrencia,
+            revisao_esperada,
+            PausaPedida::Retomar,
+            autor,
+            hoje,
+        )
+    }
+
+    /// "Desfazer a pausa", vindo do Hub: remove por inteiro a pausa que começa na competência da
+    /// ocorrência (a que o usuário acabou de abrir, talvez por engano). Fica no histórico, com
+    /// inversa. Mesmas garantias de [`Self::pausar_do_hub`].
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn desfazer_pausa_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        self.pausa_do_hub(
+            acao_id,
+            ocorrencia,
+            revisao_esperada,
+            PausaPedida::Desfazer,
+            autor,
+            hoje,
+        )
+    }
+
+    fn pausa_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        pedido: PausaPedida<'_>,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora = rfc3339(self.agora());
+        let calculadora = &self.calculadora;
+        let mut tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        let Some(atual) = ocorrencia_atual(&tx, calculadora, ocorrencia, hoje)? else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        if revisao_da_ocorrencia(&atual) != revisao_esperada {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let Some(rec) = banco::ler_recorrentes(&tx, Some(&ocorrencia.recorrente), true)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let competencia = ocorrencia.competencia;
+        let cobre = pausa_que_cobre(&rec.pausas, competencia);
+        let alteracao = match pedido {
+            PausaPedida::Pausar(motivo) => {
+                if atual.estado == EstadoDaOcorrencia::SuprimidaPorCancelamento {
+                    return Ok(recusada_com(
+                        "Este compromisso está cancelado nesse mês: não há o que pausar.",
+                    ));
+                }
+                if atual.estado == EstadoDaOcorrencia::SuprimidaPorPausa {
+                    return Ok(recusada_com("Esta ocorrência já está pausada."));
+                }
+                if atual.pago().is_some() {
+                    return Ok(recusada_com(
+                        "Esta ocorrência já tem pagamento; pause a partir do mês seguinte.",
+                    ));
+                }
+                // A nova pausa não tem fim: qualquer pausa que vá além do começo dela a
+                // sobrepõe (a vazia, com fim igual ao início, não conta).
+                if let Some(p) = rec
+                    .pausas
+                    .iter()
+                    .find(|p| p.ate != Some(p.desde) && p.ate.is_none_or(|a| a > competencia))
+                {
+                    return Ok(recusada_com(&format!(
+                        "Já há uma pausa nesse período ({}).",
+                        periodo_da_pausa(p)
+                    )));
+                }
+                Alteracao::Pausar {
+                    recorrente: rec.id.clone(),
+                    desde: competencia,
+                    ate: None,
+                    motivo: if motivo.trim().is_empty() {
+                        "pausado pelo celular".to_owned()
+                    } else {
+                        motivo.trim().to_owned()
+                    },
+                    versao_base: rec.versao_do_registro,
+                }
+            }
+            PausaPedida::Retomar => {
+                let Some(p) = cobre else {
+                    return Ok(recusada_com("Esta ocorrência não está pausada."));
+                };
+                if p.desde >= competencia {
+                    return Ok(recusada_com(
+                        "A pausa começa neste mês: use Desfazer a pausa.",
+                    ));
+                }
+                Alteracao::Retomar {
+                    recorrente: rec.id.clone(),
+                    desde: competencia,
+                    versao_base: rec.versao_do_registro,
+                }
+            }
+            PausaPedida::Desfazer => {
+                let Some(p) = cobre else {
+                    return Ok(recusada_com("Esta ocorrência não está pausada."));
+                };
+                if p.desde != competencia {
+                    return Ok(recusada_com(
+                        "A pausa não começa neste mês: use Retomar a partir deste mês.",
+                    ));
+                }
+                Alteracao::DesfazerPausa {
+                    recorrente: rec.id.clone(),
+                    desde: competencia,
+                    versao_base: rec.versao_do_registro,
+                }
+            }
+        };
+        // A alteração roda num ponto de salvamento: se o plano a recusar, nada dela fica.
+        let savepoint = tx.savepoint()?;
+        match aplicar_na(&savepoint, &alteracao, &autor, &agora) {
+            Ok(_) => savepoint.commit()?,
+            Err(crate::ErroDoPlanejamento::Banco(m)) => {
+                return Err(crate::ErroDoPlanejamento::Banco(m));
+            }
+            Err(crate::ErroDoPlanejamento::VersaoVelha { .. }) => {
+                drop(savepoint);
+                return Ok(recusada_com(
+                    "O compromisso mudou; confira e tente de novo.",
+                ));
+            }
+            Err(_) => {
+                drop(savepoint);
+                return Ok(recusada_com(
+                    "O plano não aceitou esta alteração; confira na janela.",
+                ));
+            }
+        }
+        let mes = format!("{:02}/{:04}", competencia.mes, competencia.ano);
+        let (tipo, mensagem) = match pedido {
+            PausaPedida::Pausar(_) => ("pausar", format!("Pausado a partir de {mes}.")),
+            PausaPedida::Retomar => ("retomar", format!("Retomado a partir de {mes}.")),
+            PausaPedida::Desfazer => ("desfazer_pausa", format!("Pausa de {mes} desfeita.")),
+        };
+        guardar_acao(&tx, acao_id, tipo, &mensagem, None, &agora)?;
+        tx.commit()?;
+        Ok(ResultadoDoHub::Aplicada {
+            mensagem,
+            pagamento_id: None,
+        })
+    }
+
     /// A visão do plano para a Tela "Falta pagar": o ciclo de `hoje` (corte no dia 20), as
     /// saídas que vencem nele e as saídas em atraso de ciclos anteriores. Dispensada e
     /// suprimida ficam fora; adiada vale pelo vencimento novo.
@@ -512,15 +779,25 @@ impl PlanejamentoSqlite {
     /// # Errors
     /// Falha do SQLite.
     pub fn visao_do_ciclo(&self, ciclo: Ciclo, hoje: Data) -> Resultado<VisaoDoCicloDoPlano> {
-        let controle = self.controle(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje)?;
+        let controle =
+            self.controle_completo(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje, true)?;
         let c = self.banco.conexao();
         let pagamentos = banco::ler_pagamentos(c, None, false)?;
         let conciliacoes = banco::ler_conciliacoes(c, None)?;
 
-        let visiveis: Vec<Ocorrencia> = controle
-            .linhas
+        // Uma projeção só: as suprimidas vêm junto e se separam aqui, em memória.
+        let (suprimidas, linhas): (Vec<Ocorrencia>, Vec<Ocorrencia>) =
+            controle.linhas.into_iter().partition(Ocorrencia::suprimida);
+        let visiveis: Vec<Ocorrencia> = linhas
             .into_iter()
-            .filter(|o| !o.suprimida() && o.estado != EstadoDaOcorrencia::Dispensada)
+            .filter(|o| o.estado != EstadoDaOcorrencia::Dispensada)
+            .collect();
+        let pausadas_cruas: Vec<Ocorrencia> = suprimidas
+            .into_iter()
+            .filter(|o| {
+                o.estado == EstadoDaOcorrencia::SuprimidaPorPausa
+                    && matches!(o.natureza, Natureza::Saida)
+            })
             .collect();
         let saidas_cruas: Vec<Ocorrencia> = visiveis
             .iter()
@@ -531,6 +808,33 @@ impl PlanejamentoSqlite {
         for g in crate::agrupar_por_prioridade(&controle.grupos, &saidas_cruas) {
             for o in g.linhas() {
                 saidas.push(ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?);
+            }
+        }
+        let mut pausadas = Vec::new();
+        let mut recorrentes_lidos: std::collections::HashMap<String, Option<crate::Recorrente>> =
+            std::collections::HashMap::new();
+        for g in crate::agrupar_por_prioridade(&controle.grupos, &pausadas_cruas) {
+            for o in g.linhas() {
+                let dono = &o.id.recorrente;
+                if !recorrentes_lidos.contains_key(dono) {
+                    let lido = banco::ler_recorrentes(c, Some(dono), true)?
+                        .into_iter()
+                        .next();
+                    recorrentes_lidos.insert(dono.clone(), lido);
+                }
+                let Some(pausa) = recorrentes_lidos
+                    .get(dono)
+                    .and_then(Option::as_ref)
+                    .and_then(|r| pausa_que_cobre(&r.pausas, o.id.competencia))
+                else {
+                    continue;
+                };
+                pausadas.push(PausadaDoHub {
+                    ocorrencia: ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?,
+                    desde: pausa.desde,
+                    ate: pausa.ate,
+                    motivo: pausa.motivo.clone(),
+                });
             }
         }
         let mut outras_cruas: Vec<&Ocorrencia> = visiveis
@@ -575,6 +879,7 @@ impl PlanejamentoSqlite {
         Ok(VisaoDoCicloDoPlano {
             ciclo,
             saidas,
+            pausadas,
             outras,
             entradas,
         })
@@ -710,6 +1015,16 @@ impl PlanejamentoSqlite {
             pagamento_id: None,
         })
     }
+}
+
+/// A pausa que cobre a competência: de início `<=` a ela e fim depois dela (a vazia, com fim igual
+/// ao início, não cobre nada). Se mais de uma cobre, a de início mais recente: é a que a Tela
+/// mostra e a que o plano retoma ou desfaz.
+pub(crate) fn pausa_que_cobre(pausas: &[crate::Pausa], c: Competencia) -> Option<&crate::Pausa> {
+    pausas
+        .iter()
+        .filter(|p| p.desde <= c && p.ate.is_none_or(|ate| c < ate))
+        .max_by_key(|p| p.desde)
 }
 
 /// A entrada é salário? A que tem composição de rubricas na competência (contracheque), ou a de

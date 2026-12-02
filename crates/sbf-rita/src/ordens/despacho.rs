@@ -10,7 +10,7 @@
 use std::collections::BTreeMap;
 
 use sbf_planejamento::{
-    Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
+    Centavos, Competencia, Data, EstadoDaOcorrencia, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
 };
 use sbf_regras::definicao::normalizar;
 use serde_json::{Value, json};
@@ -18,9 +18,11 @@ use sha2::{Digest, Sha256};
 
 use crate::ordens::ferramentas::{
     AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, FERRAMENTAS_DA_ORDEM,
-    FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PistaDoDocumento,
+    FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PedidoDePausa, PedidoDeRetomada,
+    PistaDoDocumento,
 };
 use crate::ordens::formato::{dia, reais};
+use crate::ordens::mascara::mascarar;
 use crate::ordens::similar::similaridade;
 use crate::ordens::tipos::{
     Aplicada, DocumentoDaOrdem, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem,
@@ -150,6 +152,18 @@ fn centavos_do(args: &Value, chave: &str) -> Result<Option<Centavos>, String> {
     }
 }
 
+/// Um mês `AAAA-MM` (ou o dia `AAAA-MM-DD`, de onde só o mês vale) de um argumento.
+fn competencia_do(args: &Value, chave: &str) -> Result<Competencia, String> {
+    let t = texto_do(args, chave)?;
+    let mes = if t.len() == 10 && t.as_bytes().get(7) == Some(&b'-') {
+        &t[..7]
+    } else {
+        t.as_str()
+    };
+    Competencia::de_texto(mes)
+        .ok_or_else(|| format!("`{chave}` deve ser um mês no formato AAAA-MM"))
+}
+
 /// `valor` aparece no texto da ordem (normalizado, com fronteira de palavra)?
 fn esta_no_texto(texto_normalizado: &str, valor: &str) -> bool {
     let v = normalizar(valor);
@@ -240,6 +254,8 @@ impl<'a> Despacho<'a> {
             "propor_conciliacoes" => self.propor_conciliacoes(args),
             "propor_compromisso_avulso" => self.propor_avulso(args),
             "propor_mudanca_de_centro" => self.propor_centro(args),
+            "propor_pausa" => self.propor_pausa(args),
+            "propor_retomada" => self.propor_retomada(args),
             "propor_padrao" => self.propor_padrao(args),
             _ => self.perguntar(args),
         };
@@ -781,6 +797,54 @@ impl<'a> Despacho<'a> {
             .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico)?;
         let sugeridos = self.sugeridos(&[("centro", Some(&canonico))]);
         Ok(self.registrar_proposta(p.proposta_id, p.descricao, sugeridos))
+    }
+
+    fn propor_pausa(&mut self, args: &Value) -> Result<Saida, String> {
+        let compromisso = texto_do(args, "compromisso")?;
+        let desde = competencia_do(args, "desde")?;
+        let ate = match args.get("ate") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(t)) if t.trim().is_empty() => None,
+            Some(_) => Some(competencia_do(args, "ate")?),
+        };
+        if ate.is_some_and(|a| a <= desde) {
+            return Err(
+                "`ate` é exclusivo e precisa ser um mês depois de `desde`. Nada foi proposto."
+                    .to_owned(),
+            );
+        }
+        // O motivo vai para o plano e para a Tela do celular: sem quebra de linha e nunca com CPF,
+        // conta nem chave. Mascara ANTES de cortar em 200 (cortar primeiro poderia partir um CPF
+        // ao meio e deixar um pedaço dele passar).
+        let bruto = args
+            .get("motivo")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .ok_or("falta `motivo`")?;
+        let uma_linha = bruto.replace(['\r', '\n'], " ");
+        let motivo: String = mascarar(uma_linha.trim()).chars().take(200).collect();
+        let p = self.ferramentas.propor_pausa(&PedidoDePausa {
+            ordem_id: &self.ordem.id,
+            compromisso: &compromisso,
+            desde,
+            ate,
+            motivo: &motivo,
+            ciclo: self.ordem.ciclo,
+            hoje: self.hoje,
+        })?;
+        Ok(self.registrar_proposta(p.proposta_id, p.descricao, Vec::new()))
+    }
+
+    fn propor_retomada(&mut self, args: &Value) -> Result<Saida, String> {
+        let compromisso = texto_do(args, "compromisso")?;
+        let desde = competencia_do(args, "desde")?;
+        let p = self.ferramentas.propor_retomada(&PedidoDeRetomada {
+            ordem_id: &self.ordem.id,
+            compromisso: &compromisso,
+            desde,
+            hoje: self.hoje,
+        })?;
+        Ok(self.registrar_proposta(p.proposta_id, p.descricao, Vec::new()))
     }
 
     fn propor_padrao(&mut self, args: &Value) -> Result<Saida, String> {

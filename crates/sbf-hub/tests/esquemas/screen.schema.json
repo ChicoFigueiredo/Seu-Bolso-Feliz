@@ -268,6 +268,7 @@
         "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
         "placeholder": { "type": "string", "maxLength": 80 },
         "dictation": { "type": "boolean", "description": "Offer the host's microphone button (default true)." },
+        "submitLabel": { "type": "string", "minLength": 1, "maxLength": 24, "pattern": "^[^\\r\\n]*\\S[^\\r\\n]*$", "description": "Text of the submit button (0.8.1), 1 to 24 characters, no line break, not blank. Without it the host shows \"Buscar\"." },
         "params": { "$ref": "#/$defs/scalarMap" },
         "durable": { "$ref": "#/$defs/durable" }
       }

@@ -26,17 +26,19 @@ use sbf_hub::Credenciais;
 use sbf_hub::cliente::{ClienteHub, ErroDoGateway};
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, EntradasDoHub, ErroDoPlano,
-    EstadoDaLinha, LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
-    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub, PropostaDoHub,
-    ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas,
+    AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta,
+    AcaoDeRetomar, AplicadaDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos,
+    LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub,
+    PainelDaRita, PausaDaLinha, PerguntaDoHub, PlanoDoHub, PropostaDoHub, ProvaDoHub,
+    RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_livro::{Ciclo, Data};
 use sbf_planejamento::{
     Autor, Centavos, ErroDoPlanejamento, EstadoDaOcorrencia, IdOcorrencia,
     MotivoDaRecusa as MotivoDoPlano, Natureza, OcorrenciaDoHub, OrigemDaOrdem, OrigemDoPagamento,
-    Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano, ResultadoDoHub, TipoDeDocumento,
+    PausadaDoHub as PausadaDoPlano, Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano,
+    ResultadoDoHub, TipoDeDocumento,
 };
 use sbf_rita::ordens::NaturezaDaProposta;
 use sbf_worker::config::Config;
@@ -130,9 +132,10 @@ fn erro_do_plano(e: ErroDoPlanejamento) -> ErroDoPlano {
 
 fn estado_da_linha(e: EstadoDaOcorrencia) -> EstadoDaLinha {
     match e {
-        EstadoDaOcorrencia::Prevista
-        | EstadoDaOcorrencia::SuprimidaPorPausa
-        | EstadoDaOcorrencia::SuprimidaPorCancelamento => EstadoDaLinha::Prevista,
+        EstadoDaOcorrencia::Prevista | EstadoDaOcorrencia::SuprimidaPorCancelamento => {
+            EstadoDaLinha::Prevista
+        }
+        EstadoDaOcorrencia::SuprimidaPorPausa => EstadoDaLinha::Pausada,
         EstadoDaOcorrencia::PagoInformado => EstadoDaLinha::PagoInformado,
         EstadoDaOcorrencia::Parcial => EstadoDaLinha::Parcial,
         EstadoDaOcorrencia::Conciliada | EstadoDaOcorrencia::Dispensada => {
@@ -246,6 +249,28 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
             })
             .collect(),
         provas,
+        pausa: None,
+    }
+}
+
+/// `MM/AAAA`, como a Tela escreve o mês da pausa.
+fn mes_e_ano(c: sbf_planejamento::Competencia) -> String {
+    format!("{:02}/{:04}", c.mes, c.ano)
+}
+
+/// A pausada do ciclo como linha do Hub: o previsto fica, a pagar é zero e a linha leva a pausa.
+fn pausada_do_hub(p: PausadaDoPlano) -> LinhaDoHub {
+    // No mês em que a pausa começa o botão é "Desfazer a pausa"; depois dele, "Retomar".
+    let comeca_neste_mes =
+        IdOcorrencia::de_texto(&p.ocorrencia.id).is_some_and(|i| p.desde == i.competencia);
+    LinhaDoHub {
+        pausa: Some(PausaDaLinha {
+            desde: mes_e_ano(p.desde),
+            ate: p.ate.map(mes_e_ano),
+            motivo: p.motivo,
+            comeca_neste_mes,
+        }),
+        ..linha_do_hub(p.ocorrencia)
     }
 }
 
@@ -273,6 +298,7 @@ fn motivo_da_recusa(m: MotivoDoPlano) -> MotivoDaRecusa {
         MotivoDoPlano::PropostaJaDecidida => MotivoDaRecusa::PropostaJaDecidida,
         MotivoDoPlano::AlteracaoNaoEncontrada => MotivoDaRecusa::AlteracaoNaoEncontrada,
         MotivoDoPlano::NaoAplicavel => MotivoDaRecusa::NaoAplicavel,
+        MotivoDoPlano::CompromissoMudou => MotivoDaRecusa::CompromissoMudou,
     }
 }
 
@@ -280,6 +306,10 @@ fn resultado_da_acao(r: ResultadoDoHub) -> ResultadoDaAcao {
     match r {
         ResultadoDoHub::Aplicada { mensagem, .. } => ResultadoDaAcao::Aplicada { mensagem },
         ResultadoDoHub::JaAplicada { mensagem } => ResultadoDaAcao::JaAplicada { mensagem },
+        ResultadoDoHub::RecusadaComMensagem { motivo, mensagem } => ResultadoDaAcao::Recusada {
+            motivo: motivo_da_recusa(motivo),
+            mensagem,
+        },
         // A frase do motivo é da ponte (`despacho`): o plano não escreve texto de tela.
         ResultadoDoHub::Recusada { motivo } => ResultadoDaAcao::Recusada {
             motivo: motivo_da_recusa(motivo),
@@ -309,6 +339,7 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             ciclo: v.ciclo,
             linhas: v.saidas.into_iter().map(linha_do_hub).collect(),
             outras: v.outras.into_iter().map(linha_do_hub).collect(),
+            pausadas: v.pausadas.into_iter().map(pausada_do_hub).collect(),
             entradas: EntradasDoHub {
                 salario_previsto: v.entradas.salario_previsto.0,
                 salario_recebido: v.entradas.salario_recebido.0,
@@ -357,6 +388,36 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                 OrigemDoPagamento::Manual,
                 hoje,
             )
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn pausar(&mut self, a: AcaoDePausar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let Some(id) = id_da_ocorrencia(&a.ocorrencia) else {
+            return Ok(nao_encontrada());
+        };
+        self.abrir()?
+            .pausar_do_hub(&a.acao_id, &id, &a.revisao, &a.motivo, Autor::Hub, a.hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn desfazer_pausa(&mut self, a: AcaoDeDesfazerPausa) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let Some(id) = id_da_ocorrencia(&a.ocorrencia) else {
+            return Ok(nao_encontrada());
+        };
+        self.abrir()?
+            .desfazer_pausa_do_hub(&a.acao_id, &id, &a.revisao, Autor::Hub, a.hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn retomar(&mut self, a: AcaoDeRetomar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let Some(id) = id_da_ocorrencia(&a.ocorrencia) else {
+            return Ok(nao_encontrada());
+        };
+        self.abrir()?
+            .retomar_do_hub(&a.acao_id, &id, &a.revisao, Autor::Hub, a.hoje)
             .map(resultado_da_acao)
             .map_err(erro_do_plano)
     }
@@ -1291,6 +1352,53 @@ mod testes {
         assert_eq!(l.estado, EstadoDaLinha::Prevista);
         assert_eq!(l.centro.as_deref(), Some("Casa"));
         assert!(!l.revisao.is_empty());
+    }
+
+    #[test]
+    fn a_pausada_vira_linha_com_a_pausa_fora_das_saidas_e_a_pagar_zero() {
+        let (cofre, rec) = cofre_com_diarista();
+        let mut s = PlanejamentoSqlite::novo(
+            Banco::abrir(cofre.path().join("planejamento.sqlite")).unwrap(),
+            Box::new(SemSaldos),
+        );
+        let base = s.recorrente(&rec).unwrap().unwrap().versao_do_registro;
+        s.aplicar(
+            Alteracao::Pausar {
+                recorrente: rec,
+                desde: Competencia { ano: 2026, mes: 11 },
+                ate: Some(Competencia { ano: 2027, mes: 2 }),
+                motivo: "agora quem paga é ela".into(),
+                versao_base: base,
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        drop(s);
+        let v = plano(cofre.path())
+            .visao_do_ciclo(ciclo_de_hoje(), HOJE)
+            .unwrap();
+        assert!(v.linhas.is_empty(), "fora das saídas: {:?}", v.linhas);
+        assert_eq!(v.pausadas.len(), 1);
+        let l = &v.pausadas[0];
+        assert_eq!(l.nome, "Diarista");
+        assert_eq!(l.estado, EstadoDaLinha::Pausada);
+        assert_eq!((l.previsto, l.falta), (Some(60_000), 0));
+        let pausa = l.pausa.as_ref().expect("a pausa");
+        assert_eq!(pausa.desde, "11/2026");
+        assert_eq!(pausa.ate.as_deref(), Some("02/2027"));
+        assert_eq!(pausa.motivo, "agora quem paga é ela");
+        // Uma ocorrência comum não leva pausa.
+        assert!(
+            plano(cofre.path())
+                .visao_do_ciclo(
+                    sbf_livro::Ciclo::da_data(d(2027, 2, 25), sbf_livro::DiaDeCorte::PADRAO),
+                    HOJE
+                )
+                .unwrap()
+                .linhas
+                .iter()
+                .all(|l| l.pausa.is_none())
+        );
     }
 
     #[test]

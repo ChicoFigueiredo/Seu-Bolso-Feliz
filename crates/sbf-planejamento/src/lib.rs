@@ -43,8 +43,9 @@ pub use projecao::{
 pub use rotulo::Rotulador;
 pub use servico::PlanejamentoSqlite;
 pub use servico::hub::{
-    EntradasDoCiclo, LimitesDosCiclos, MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
-    ResultadoDoHub, VisaoDoCicloDoPlano, VisaoDoPlano, revisao_da_ocorrencia,
+    EntradasDoCiclo, LimitesDosCiclos, MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub,
+    PausadaDoHub, ProvaDoHub, ResultadoDoHub, VisaoDoCicloDoPlano, VisaoDoPlano,
+    revisao_da_ocorrencia,
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
 pub use servico::propostas_do_hub::PropostaDoHubRegistrada;
@@ -1037,6 +1038,13 @@ pub enum Alteracao {
     },
     /// Encerra a pausa aberta nesta competência (exclusivo).
     Retomar {
+        recorrente: String,
+        desde: Competencia,
+        versao_base: i64,
+    },
+    /// Remove por inteiro a pausa que começa em `desde` (a esvazia: fim igual ao início). Fica no
+    /// histórico, com inversa.
+    DesfazerPausa {
         recorrente: String,
         desde: Competencia,
         versao_base: i64,

@@ -259,6 +259,7 @@ fn recorrente_do_alvo(c: &Connection, alteracao: &Alteracao) -> Resultado<Option
         Alteracao::Editar { recorrente, .. }
         | Alteracao::Pausar { recorrente, .. }
         | Alteracao::Retomar { recorrente, .. }
+        | Alteracao::DesfazerPausa { recorrente, .. }
         | Alteracao::Cancelar { recorrente, .. }
         | Alteracao::Excluir { recorrente, .. }
         | Alteracao::Restaurar { recorrente, .. }
@@ -314,6 +315,7 @@ fn inicio_da_simulacao(alteracao: &Alteracao, hoje: Data) -> Competencia {
         } => *c,
         Alteracao::Pausar { desde, .. }
         | Alteracao::Retomar { desde, .. }
+        | Alteracao::DesfazerPausa { desde, .. }
         | Alteracao::Cancelar { desde, .. } => *desde,
         Alteracao::Excecao { ocorrencia, .. } | Alteracao::InformarPagamento { ocorrencia, .. } => {
             ocorrencia.competencia
@@ -475,13 +477,17 @@ fn proposta_por(
 // O trait
 // ---------------------------------------------------------------------------------------
 
-impl Planejamento for PlanejamentoSqlite {
-    fn controle(
+impl PlanejamentoSqlite {
+    /// O controle de um período. Com `com_suprimidas` (e filtro `Todos`), as ocorrências
+    /// suprimidas por pausa ou cancelamento ficam em `linhas` junto das outras (a Tela do Hub as
+    /// separa em memória, numa projeção só); o resumo e as atrasadas seguem sem elas.
+    pub(crate) fn controle_completo(
         &self,
         periodo: &Periodo,
         filtro: Filtro,
         busca: Option<&str>,
         hoje: Data,
+        com_suprimidas: bool,
     ) -> Resultado<Controle> {
         let dados = carregar_dados(self.banco.conexao())?;
         let (inicio, fim) = (periodo.inicio(), periodo.fim());
@@ -546,7 +552,7 @@ impl Planejamento for PlanejamentoSqlite {
 
         let busca = busca.map(normalizar).filter(|b| !b.trim().is_empty());
         let procura = |o: &Ocorrencia| {
-            passa_no_filtro(o, filtro, hoje)
+            (com_suprimidas && filtro == Filtro::Todos || passa_no_filtro(o, filtro, hoje))
                 && busca
                     .as_deref()
                     .is_none_or(|b| normalizar(&o.nome).contains(b.trim()))
@@ -563,6 +569,18 @@ impl Planejamento for PlanejamentoSqlite {
             atrasadas_de_antes: atrasadas,
             resumo,
         })
+    }
+}
+
+impl Planejamento for PlanejamentoSqlite {
+    fn controle(
+        &self,
+        periodo: &Periodo,
+        filtro: Filtro,
+        busca: Option<&str>,
+        hoje: Data,
+    ) -> Resultado<Controle> {
+        self.controle_completo(periodo, filtro, busca, hoje, false)
     }
 
     fn recorrentes(&self, incluir_excluidos: bool) -> Resultado<Vec<Recorrente>> {

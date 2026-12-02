@@ -117,6 +117,7 @@ mod testes {
             ciclo: sbf_livro::Ciclo::da_data(d("2026-12-01"), sbf_livro::DiaDeCorte::PADRAO),
             linhas,
             outras: vec![],
+            pausadas: vec![],
             entradas: crate::plano::EntradasDoHub::default(),
         }
     }
