@@ -485,6 +485,16 @@ impl FerramentasDaOrdem for Espiao<'_> {
         self.escritas.push("informar_pagamento");
         self.dentro.informar_pagamento(a, b, c, d, e, f)
     }
+    fn desfazer_pagamento(
+        &mut self,
+        a: &str,
+        b: &str,
+        c: &str,
+        d: Data,
+    ) -> Result<sbf_rita::ordens::Aplicacao, String> {
+        self.escritas.push("desfazer_pagamento");
+        self.dentro.desfazer_pagamento(a, b, c, d)
+    }
     fn vincular_documento(
         &mut self,
         a: &str,
@@ -1444,4 +1454,147 @@ fn o_mesmo_pix_em_duas_ordens_nao_soma() {
     let pagos = pagamentos_de(&p, &oc);
     assert_eq!(pagos.len(), 1, "o mesmo Pix, um pagamento só");
     assert_eq!(pagos[0].valor, Centavos(10_000));
+}
+
+// ------------------------------------------------------------------ desfazer pagamento (D15)
+
+fn pagamento_manual(p: &mut PlanejamentoSqlite, oc: &str, valor: i64) -> String {
+    p.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: IdOcorrencia::de_texto(oc).expect("id"),
+            valor: Centavos(valor),
+            data: DIA,
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pagamento");
+    pagamentos_de(p, oc)
+        .last()
+        .expect("um pagamento")
+        .id
+        .clone()
+}
+
+#[test]
+fn desfazer_pagamento_aplica_so_o_que_a_propria_ordem_informou() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let prov = falso(vec![
+        chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+        chamadas(&[("desfazer_pagamento", json!({"ocorrencia": oc}))]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &ordem("paguei a DigitalOcean, ops, desfaz"), &prov);
+    let r = r.expect("resposta");
+    assert_eq!(r.aplicadas.len(), 2, "informou e desfez: {:?}", r.aplicadas);
+    assert!(
+        pagamentos_de(&p, &oc).is_empty(),
+        "o pagamento deixou de valer"
+    );
+    let h = p.historico(None, 10).expect("hist");
+    assert_eq!(h[0].autor, Autor::Rita, "o desfazer é da Rita");
+    // O Desfazer do usuário volta o pagamento.
+    p.desfazer(&r.aplicadas[1].alteracao_id, Autor::Usuario)
+        .expect("desfazer");
+    assert_eq!(pagamentos_de(&p, &oc).len(), 1, "o pagamento voltou");
+}
+
+#[test]
+fn desfazer_pagamento_de_outro_autor_pergunta_com_os_pagamentos_como_opcoes() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let a = pagamento_manual(&mut p, &oc, 5_000);
+    let b = pagamento_manual(&mut p, &oc, 3_000);
+    let prov = falso(vec![
+        chamadas(&[(
+            "desfazer_pagamento",
+            json!({"ocorrencia": oc, "pagamento": a}),
+        )]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &ordem("desfaz o pagamento da DigitalOcean"), &prov);
+    let r = r.expect("resposta");
+    assert!(r.aplicadas.is_empty(), "nada foi desfeito");
+    assert_eq!(pagamentos_de(&p, &oc).len(), 2, "nada saiu");
+    assert_eq!(r.perguntas.len(), 1);
+    let ids: Vec<&str> = r.perguntas[0]
+        .opcoes
+        .iter()
+        .map(|o| o.id.as_str())
+        .collect();
+    assert!(
+        ids.contains(&a.as_str()) && ids.contains(&b.as_str()),
+        "{ids:?}"
+    );
+}
+
+#[test]
+fn desfazer_pagamento_que_o_usuario_escolheu_aplica() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let a = pagamento_manual(&mut p, &oc, 5_000);
+    let b = pagamento_manual(&mut p, &oc, 3_000);
+    let mut o = ordem("escolho: R$ 50,00");
+    o.id = "ordem-2".to_owned();
+    o.responde_a = Some(("ordem-1-p1".to_owned(), a.clone()));
+    let prov = falso(vec![
+        chamadas(&[(
+            "desfazer_pagamento",
+            json!({"ocorrencia": oc, "pagamento": a}),
+        )]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    assert_eq!(r.expect("resposta").aplicadas.len(), 1);
+    // A lista só traz os que valem: sobrou o outro.
+    let pagos = pagamentos_de(&p, &oc);
+    assert_eq!(pagos.len(), 1);
+    assert_eq!(pagos[0].id, b, "só o escolhido saiu");
+}
+
+#[test]
+fn desfazer_pagamento_de_ocorrencia_conciliada_nao_desfaz_e_abre_para_resolver() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let a = pagamento_manual(&mut p, &oc, 15_000);
+    p.aplicar(
+        Alteracao::Conciliar {
+            conciliacao: sbf_planejamento::Conciliacao {
+                ocorrencia: IdOcorrencia::de_texto(&oc).expect("id"),
+                movimento: "mov_fict".into(),
+                valor: Centavos(15_000),
+                data: DIA,
+                confirmada: true,
+            },
+        },
+        Autor::Usuario,
+    )
+    .expect("conciliar");
+    let mut o = ordem("escolho: R$ 150,00");
+    o.responde_a = Some(("ordem-0-p1".to_owned(), a.clone()));
+    let prov = falso(vec![
+        chamadas(&[(
+            "desfazer_pagamento",
+            json!({"ocorrencia": oc, "pagamento": a}),
+        )]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    let r = r.expect("resposta");
+    assert!(r.aplicadas.is_empty());
+    assert_eq!(
+        pagamentos_de(&p, &oc).len(),
+        1,
+        "o banco diz que pagou: nada saiu"
+    );
+    let itens = p.para_resolver().expect("para resolver");
+    assert_eq!(itens.len(), 1);
+    assert_eq!(itens[0].motivo, "o banco diz que pagou");
 }

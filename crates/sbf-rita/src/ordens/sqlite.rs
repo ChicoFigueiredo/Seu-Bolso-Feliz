@@ -331,6 +331,54 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         })
     }
 
+    fn desfazer_pagamento(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        pagamento: &str,
+        hoje: Data,
+    ) -> Result<Aplicacao, String> {
+        let id = Self::id_de(ocorrencia)?;
+        let atual = self.achar(ocorrencia, hoje)?;
+        let alvo = atual
+            .pagamentos
+            .iter()
+            .find(|p| p.id == pagamento)
+            .ok_or("não achei esse pagamento entre os que valem na ocorrência")?;
+        if atual.estado == EstadoDaOcorrencia::Conciliada {
+            // O banco diz que pagou: nada se desfaz. Abre o item de Para resolver, como o "Não
+            // paguei" do Hub (a recusa é o resultado esperado; só o item importa).
+            let _ = self.plano.desfazer_pagamento_do_hub(
+                &format!("rita:{ordem_id}:desfazer:{pagamento}"),
+                &id,
+                &atual.revisao,
+                pagamento,
+                Autor::Rita,
+                hoje,
+            );
+            return Err("essa ocorrência já está conciliada: o banco diz que pagou. Nada foi desfeito; abri um item em Para resolver para o usuário decidir.".to_owned());
+        }
+        let texto = format!(
+            "Desfiz o pagamento informado de {} em {} ({}).",
+            reais(alvo.valor),
+            dia(alvo.data),
+            atual.nome
+        );
+        let recibo = self
+            .plano
+            .aplicar(
+                Alteracao::DesfazerPagamento {
+                    pagamento: pagamento.to_owned(),
+                },
+                Autor::Rita,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Aplicacao {
+            alteracao_id: Some(recibo.alteracao_id).filter(|i| !i.is_empty()),
+            descricao: texto,
+        })
+    }
+
     fn vincular_documento(
         &mut self,
         _ordem_id: &str,

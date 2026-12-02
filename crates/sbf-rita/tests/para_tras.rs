@@ -635,9 +635,13 @@ fn sem_gravador_de_padroes_o_rascunho_e_recusado_e_nada_vaza() {
 }
 
 #[test]
-fn a_lista_fechada_tem_as_duas_ferramentas_novas_e_nenhuma_que_ative() {
-    assert_eq!(FERRAMENTAS_DA_ORDEM.len(), 13);
-    for n in ["procurar_para_tras", "propor_conciliacoes"] {
+fn a_lista_fechada_tem_as_ferramentas_novas_e_nenhuma_que_ative() {
+    assert_eq!(FERRAMENTAS_DA_ORDEM.len(), 14);
+    for n in [
+        "procurar_para_tras",
+        "propor_conciliacoes",
+        "desfazer_pagamento",
+    ] {
         assert!(FERRAMENTAS_DA_ORDEM.contains(&n));
     }
     for proibida in [

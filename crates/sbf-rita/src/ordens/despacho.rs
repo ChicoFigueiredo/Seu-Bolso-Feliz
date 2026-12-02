@@ -9,7 +9,9 @@
 
 use std::collections::BTreeMap;
 
-use sbf_planejamento::{Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, ProvaDoHub};
+use sbf_planejamento::{
+    Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
+};
 use sbf_regras::definicao::normalizar;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -87,12 +89,15 @@ fn ocorrencia_json(o: &OcorrenciaDoHub) -> Value {
     })
 }
 
-fn ocorrencia_completa_json(o: &OcorrenciaDoHub) -> Value {
+fn ocorrencia_completa_json(o: &OcorrenciaDoHub, ordem_id: &str) -> Value {
+    let ordem_id = ordem_id.to_owned();
     let mut v = ocorrencia_json(o);
     v["pagamentos"] = json!(
         o.pagamentos
             .iter()
             .map(|p| json!({
+                "id": p.id,
+                "da_propria_ordem": p.ordem.as_deref() == Some(ordem_id.as_str()),
                 "valor_centavos": p.valor.0,
                 "data": p.data.to_string(),
                 "origem": p.origem.texto(),
@@ -218,6 +223,7 @@ impl<'a> Despacho<'a> {
             "candidatos_de_conciliacao" => self.candidatos(args),
             "procurar_para_tras" => self.procurar_para_tras(args),
             "informar_pagamento" => self.informar_pagamento(args),
+            "desfazer_pagamento" => self.desfazer_pagamento(args),
             "vincular_documento" => self.vincular_documento(args),
             "propor_conciliacao" => self.propor_conciliacao(args),
             "propor_conciliacoes" => self.propor_conciliacoes(args),
@@ -250,7 +256,7 @@ impl<'a> Despacho<'a> {
     fn ver_ocorrencia(&mut self, args: &Value) -> Result<Saida, String> {
         let id = texto_do(args, "ocorrencia")?;
         match self.ferramentas.ocorrencia(&id, self.hoje)? {
-            Some(o) => Ok(ok(&ocorrencia_completa_json(&o))),
+            Some(o) => Ok(ok(&ocorrencia_completa_json(&o, &self.ordem.id))),
             None => Err("não achei essa ocorrência no ciclo nem entre as atrasadas".to_owned()),
         }
     }
@@ -469,6 +475,105 @@ impl<'a> Despacho<'a> {
             "descricao": a.descricao,
             "aviso": "fica a conferir até o banco provar; o usuário pode desfazer",
         })))
+    }
+
+    /// Desfaz UM pagamento informado. Sozinha só o que esta ordem informou, ou o que o usuário
+    /// escolheu respondendo a uma pergunta; de outro autor, pergunta qual (as opções são os
+    /// pagamentos da ocorrência).
+    fn desfazer_pagamento(&mut self, args: &Value) -> Result<Saida, String> {
+        let id = texto_do(args, "ocorrencia")?;
+        if let Err(s) = self.conferir_ambiguidade(&id) {
+            return Ok(s);
+        }
+        let atual = self
+            .ferramentas
+            .ocorrencia(&id, self.hoje)?
+            .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
+        if atual.pagamentos.is_empty() {
+            return Err("essa ocorrência não tem pagamento informado para desfazer".to_owned());
+        }
+        let da_ordem: Vec<&PagamentoDoHub> = atual
+            .pagamentos
+            .iter()
+            .filter(|p| p.ordem.as_deref() == Some(self.ordem.id.as_str()))
+            .collect();
+        let pedido = args
+            .get("pagamento")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let alvo: Option<&PagamentoDoHub> = match pedido {
+            Some(p) => Some(
+                atual
+                    .pagamentos
+                    .iter()
+                    .find(|x| x.id == p)
+                    .ok_or("não achei esse pagamento entre os que valem na ocorrência (já foi desfeito, ou o `id` está errado: veja `ver_ocorrencia`)")?,
+            ),
+            None if da_ordem.len() == 1 => Some(da_ordem[0]),
+            None => None,
+        };
+        let escolhido = alvo.is_some_and(|p| self.escolha() == Some(p.id.as_str()));
+        let permitido =
+            alvo.is_some_and(|p| p.ordem.as_deref() == Some(self.ordem.id.as_str()) || escolhido);
+        let (Some(alvo), true) = (alvo, permitido) else {
+            return Ok(self.perguntar_qual_pagamento(&atual));
+        };
+        let a = self
+            .ferramentas
+            .desfazer_pagamento(&self.ordem.id, &id, &alvo.id, self.hoje)?;
+        if let Some(alteracao_id) = &a.alteracao_id
+            && !self
+                .aplicadas
+                .iter()
+                .any(|x| &x.alteracao_id == alteracao_id)
+        {
+            self.aplicadas.push(Aplicada {
+                alteracao_id: alteracao_id.clone(),
+                descricao: a.descricao.clone(),
+            });
+        }
+        Ok(ok(&json!({
+            "aplicado": a.alteracao_id.is_some(),
+            "descricao": a.descricao,
+            "aviso": "o usuário pode desfazer o desfazer",
+        })))
+    }
+
+    /// A pergunta "qual pagamento?": uma opção por pagamento da ocorrência (id = o do
+    /// pagamento) e uma para deixar como está. Encerra a ordem.
+    fn perguntar_qual_pagamento(&mut self, o: &OcorrenciaDoHub) -> Saida {
+        let mut opcoes: Vec<Opcao> = o
+            .pagamentos
+            .iter()
+            .take(5)
+            .map(|p| Opcao {
+                id: p.id.clone(),
+                rotulo: format!(
+                    "{} em {} ({})",
+                    reais(p.valor),
+                    dia(p.data),
+                    p.origem.texto()
+                ),
+            })
+            .collect();
+        opcoes.push(Opcao {
+            id: "nenhum".to_owned(),
+            rotulo: "Deixar como está".to_owned(),
+        });
+        let numero = self.perguntas.len() + 1;
+        self.perguntas.push(Pergunta {
+            id: format!("{}-p{numero}", self.ordem.id),
+            texto: format!(
+                "Qual pagamento de {} você quer desfazer? Só desfaço sozinha o que eu mesma informei nesta ordem.",
+                o.nome
+            ),
+            opcoes,
+        });
+        ok(&json!({
+            "pergunta": "enviada",
+            "aviso": "o pagamento não é desta ordem nem foi escolhido pelo usuário: nada foi desfeito; a ordem termina aqui e o usuário escolhe pelo celular",
+        }))
     }
 
     fn vincular_documento(&mut self, args: &Value) -> Result<Saida, String> {

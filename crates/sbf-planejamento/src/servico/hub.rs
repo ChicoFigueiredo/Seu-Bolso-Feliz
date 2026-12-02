@@ -79,6 +79,8 @@ pub struct PagamentoDoHub {
     pub valor: Centavos,
     pub data: Data,
     pub origem: OrigemDoPagamento,
+    /// A ordem à Rita que informou este pagamento (a Rita só desfaz o que a própria ordem fez).
+    pub ordem: Option<String>,
     /// O Hub pode oferecer "Não paguei" para este pagamento. Conciliada não esconde o botão:
     /// a recusa abre o item de Para resolver e a Tela explica.
     pub desfazivel: bool,
@@ -457,6 +459,7 @@ impl PlanejamentoSqlite {
                                 valor: p.valor,
                                 data: p.data,
                                 origem: p.origem,
+                                ordem: p.ordem.clone(),
                                 desfazivel: true,
                             })
                             .collect();
