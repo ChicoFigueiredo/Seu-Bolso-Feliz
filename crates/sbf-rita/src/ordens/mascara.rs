@@ -14,8 +14,9 @@ fn re(padrao: &str) -> Regex {
     Regex::new(padrao).expect("expressão fixa")
 }
 
-/// ID do Pix: `E` (ou `D`, devolução) mais 32 caracteres, como `E18236120202612011234abcdef012345`.
-static ID_DO_PIX: LazyLock<Regex> = LazyLock::new(|| re(r"\b[ED][0-9A-Za-z]{32}\b"));
+/// ID do Pix: `E` (ou `D`, devolução) mais ISPB (8), data e hora (12) e 11 caracteres, 32 no
+/// total (`E18236120202612011234abcdef01`); aceita um a mais, que alguns bancos imprimem.
+static ID_DO_PIX: LazyLock<Regex> = LazyLock::new(|| re(r"\b[ED][0-9A-Za-z]{31,32}\b"));
 static CNPJ: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{2}\.?\d{3}\.?\d{3}/?\d{4}-?\d{2}\b"));
 static CPF_FORMATADO: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{3}\.\d{3}\.\d{3}-\d{2}\b"));
 static CPF_SEM_FORMATO: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{11}\b"));

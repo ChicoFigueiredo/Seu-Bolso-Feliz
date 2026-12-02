@@ -471,9 +471,10 @@ impl FerramentasDaOrdem for Espiao<'_> {
         c: Centavos,
         d: Data,
         e: Data,
+        f: Option<&str>,
     ) -> Result<sbf_rita::ordens::Aplicacao, String> {
         self.escritas.push("informar_pagamento");
-        self.dentro.informar_pagamento(a, b, c, d, e)
+        self.dentro.informar_pagamento(a, b, c, d, e, f)
     }
     fn vincular_documento(
         &mut self,

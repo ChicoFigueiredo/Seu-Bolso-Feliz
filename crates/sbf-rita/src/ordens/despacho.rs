@@ -373,7 +373,17 @@ impl<'a> Despacho<'a> {
             .ferramentas
             .ocorrencia(&id, self.hoje)?
             .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
-        let valor = match centavos_do(args, "valor_centavos")? {
+        // O valor: o da chamada; senão o que o padrão tirou do comprovante da ordem (não a
+        // leitura da imagem pela Rita); senão o que falta pagar.
+        let do_documento = self
+            .ordem
+            .documento
+            .as_ref()
+            .and_then(|d| d.campos.get("valor_centavos"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| (1..=100_000_000_000).contains(v))
+            .map(Centavos);
+        let valor = match centavos_do(args, "valor_centavos")?.or(do_documento) {
             Some(v) => v,
             None if atual.falta.0 > 0 => atual.falta,
             None => {
@@ -387,9 +397,20 @@ impl<'a> Despacho<'a> {
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());
         }
-        let a =
-            self.ferramentas
-                .informar_pagamento(&self.ordem.id, &id, valor, quando, self.hoje)?;
+        let id_do_pix = self
+            .ordem
+            .documento
+            .as_ref()
+            .and_then(|d| d.campos.get("id_transacao"))
+            .map(String::as_str);
+        let a = self.ferramentas.informar_pagamento(
+            &self.ordem.id,
+            &id,
+            valor,
+            quando,
+            self.hoje,
+            id_do_pix,
+        )?;
         if let Some(alteracao_id) = &a.alteracao_id
             && !self
                 .aplicadas

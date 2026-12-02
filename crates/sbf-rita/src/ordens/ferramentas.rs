@@ -207,7 +207,9 @@ pub trait FerramentasDaOrdem {
     ) -> Result<Vec<CandidatoDeMovimento>, String>;
 
     /// APLICA: soma um pagamento informado (autor `rita`, origem `ordem`). A chave é
-    /// ordem + ocorrência: repetir a mesma ordem não soma de novo.
+    /// ordem + ocorrência: repetir a mesma ordem não soma de novo. Quando a ordem trouxe um
+    /// comprovante com ID do Pix (`id_do_pix`), a chave é esse ID + ocorrência: o mesmo Pix,
+    /// mandado de novo por outra ordem ou em outro arquivo, devolve o pagamento que já existe.
     ///
     /// # Errors
     /// Ocorrência inexistente ou conciliada, valor inválido, data futura.
@@ -218,6 +220,7 @@ pub trait FerramentasDaOrdem {
         valor: Centavos,
         data: Data,
         hoje: Data,
+        id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String>;
 
     /// APLICA: vincula o documento à ocorrência (autor `rita`, com Desfazer). Se outro

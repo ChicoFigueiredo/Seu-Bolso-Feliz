@@ -304,6 +304,32 @@ fn o_cpf_do_comprovante_escolhe_entre_dois_debitos_iguais() {
 }
 
 #[test]
+fn dois_pix_do_mesmo_cpf_com_valor_e_data_iguais_exigem_escolha() {
+    // F4-CA-06: sem ID do Pix, nem o CPF separa dois Pix iguais; nada é ligado sozinho.
+    let c = instalada();
+    c.debito(
+        "pluggy:txn_a",
+        "2026-11-12",
+        18_750,
+        Some("Fulana de Tal"),
+        Some(DOC),
+    );
+    c.debito(
+        "pluggy:txn_b",
+        "2026-11-13",
+        18_750,
+        Some("Fulana de Tal"),
+        Some(DOC),
+    );
+    let texto = comprovante(Some("***.000.000-**"), false, None, "AUT0001");
+
+    let r = c.rodar(&c.com_regras(), &c.solto("c.txt", &texto));
+
+    assert!(da_regra(&r).is_none(), "{:?}", r.sugestoes);
+    assert!(r.avisos.iter().any(|a| a.contains("único débito")));
+}
+
+#[test]
 fn o_cpf_que_diverge_descarta_o_debito() {
     let c = instalada();
     c.debito(

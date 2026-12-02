@@ -249,6 +249,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         valor: Centavos,
         data: Data,
         hoje: Data,
+        id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String> {
         if valor.0 <= 0 {
             return Err("o valor deve ser maior que zero".to_owned());
@@ -263,9 +264,14 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                 "essa ocorrência já está conciliada: o banco já provou o pagamento".to_owned(),
             );
         }
-        // A chave da ordem: a mesma ordem na mesma ocorrência não soma de novo, nem por outro
-        // provedor, nem depois de o usuário desfazer o pagamento.
-        let prova = format!("ordem:{ordem_id}:{ocorrencia}");
+        // A chave da prova: a mesma ordem na mesma ocorrência não soma de novo, nem por outro
+        // provedor, nem depois de o usuário desfazer o pagamento. Com o ID do Pix do
+        // comprovante, a chave é o próprio Pix: outra ordem com o mesmo Pix (ou o mesmo
+        // comprovante em outro arquivo) devolve o pagamento que já existe (D5).
+        let prova = match id_do_pix.and_then(sbf_reconhecimento::pix::id_valido) {
+            Some(pix) => format!("pix:{pix}:{ocorrencia}"),
+            None => format!("ordem:{ordem_id}:{ocorrencia}"),
+        };
         let recibo = self
             .plano
             .aplicar(
@@ -273,7 +279,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                     ocorrencia: id.clone(),
                     valor,
                     data,
-                    prova: Some(prova),
+                    prova: Some(prova.clone()),
                     ordem: Some(ordem_id.to_owned()),
                     origem: OrigemDoPagamento::Ordem,
                 },
@@ -299,7 +305,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             .pagamentos_informados(&id)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .any(|p| p.ordem.as_deref() == Some(ordem_id));
+            .any(|p| p.prova.as_deref() == Some(prova.as_str()));
         let anterior = vivo
             .then(|| {
                 self.plano
@@ -310,7 +316,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                         e.autor == Autor::Rita
                             && matches!(
                                 serde_json::from_str::<Alteracao>(&e.alteracao),
-                                Ok(Alteracao::InformarPagamento { ordem: Some(o), .. }) if o == ordem_id
+                                Ok(Alteracao::InformarPagamento { prova: Some(p), .. }) if p == prova
                             )
                     })
                     .map(|e| e.id)
@@ -318,10 +324,9 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             .flatten();
         Ok(Aplicacao {
             descricao: if vivo {
-                format!("{texto} (já estava registrado por esta ordem)")
+                format!("{texto} (já estava registrado)")
             } else {
-                "O pagamento desta ordem já foi informado e desfeito: nada foi regravado."
-                    .to_owned()
+                "Esse pagamento já foi informado e desfeito: nada foi regravado.".to_owned()
             },
             alteracao_id: anterior,
         })
