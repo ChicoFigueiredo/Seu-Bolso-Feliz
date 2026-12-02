@@ -174,7 +174,7 @@ fn banco_na_versao_9(caminho: &Path) -> String {
         true,
     );
     c.execute_batch(
-        "DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver; DROP TABLE ordem_do_hub;
+        "DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver; DROP TABLE ordem_do_hub; DROP TABLE proposta_do_hub;
          PRAGMA user_version = 9;",
     )
     .expect("voltar à versão 9");
@@ -198,7 +198,7 @@ fn migracao_converte_cada_pago_informado_em_pagamento_sem_mudar_total() {
     let id = banco_na_versao_9(&caminho);
 
     let s = servico_em(&caminho);
-    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 11);
+    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 12);
 
     let nov = ocorrencia(&s, &id, comp(2026, 11));
     assert_eq!(nov.pago_informado, Some(Centavos(30_000)));

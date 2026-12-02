@@ -14,6 +14,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 mod extrato;
 pub(crate) mod hub;
 pub(crate) mod ordens_do_hub;
+pub(crate) mod propostas_do_hub;
 mod salario;
 
 use crate::banco::{
