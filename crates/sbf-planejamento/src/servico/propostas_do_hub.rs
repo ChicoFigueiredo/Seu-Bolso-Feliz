@@ -70,6 +70,57 @@ fn aplicada(mensagem: &str) -> ResultadoDoHub {
     }
 }
 
+/// Aprova uma proposta dentro de uma transação já aberta (e já sem o id da ação aplicado).
+/// `None` = aplicada; `Some(motivo)` = recusada, sem gravar nada dela.
+fn aprovar_uma(
+    tx: &mut rusqlite::Transaction<'_>,
+    calculadora: &crate::modelo::Calculadora,
+    proposta_id: &str,
+    hoje: Data,
+    agora_unix: i64,
+    agora: &str,
+) -> Resultado<Option<MotivoDaRecusa>> {
+    let Some(proposta) = proposta_por(tx, "id", proposta_id, agora_unix)? else {
+        return Ok(Some(MotivoDaRecusa::PropostaNaoEncontrada));
+    };
+    if proposta.estado != EstadoDaProposta::Pendente {
+        return Ok(Some(MotivoDaRecusa::PropostaJaDecidida));
+    }
+    let guardada: Option<(String, String)> = tx
+        .query_row(
+            "SELECT ocorrencia, revisao FROM proposta_do_hub WHERE proposta_id = ?1",
+            params![proposta_id],
+            |l| Ok((l.get(0)?, l.get(1)?)),
+        )
+        .optional()?;
+    if let Some((ocorrencia, revisao)) = guardada {
+        let mudou = IdOcorrencia::de_texto(&ocorrencia)
+            .and_then(|id| ocorrencia_atual(tx, calculadora, &id, hoje).transpose())
+            .transpose()?
+            .is_none_or(|o| revisao_da_ocorrencia(&o) != revisao);
+        if mudou {
+            return Ok(Some(MotivoDaRecusa::PropostaDesatualizada));
+        }
+    }
+    // A alteração roda num ponto de salvamento: se falhar, nada dela fica.
+    let savepoint = tx.savepoint()?;
+    match aplicar_na(&savepoint, &proposta.alteracao, &Autor::Hub, agora) {
+        Ok(_) => {
+            savepoint.commit()?;
+        }
+        Err(ErroDoPlanejamento::Banco(m)) => return Err(ErroDoPlanejamento::Banco(m)),
+        Err(_) => {
+            drop(savepoint);
+            return Ok(Some(MotivoDaRecusa::NaoAplicavel));
+        }
+    }
+    tx.execute(
+        "UPDATE propostas SET estado = 'confirmada', motivo = NULL WHERE id = ?1",
+        params![proposta_id],
+    )?;
+    Ok(None)
+}
+
 impl PlanejamentoSqlite {
     /// Prende a proposta `proposta_id` à revisão atual da ocorrência sobre a qual ela age (a
     /// primeira vez vale; repetir devolve o que já estava). `None` quando a proposta não age
@@ -175,49 +226,94 @@ impl PlanejamentoSqlite {
         if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
             return Ok(ResultadoDoHub::JaAplicada { mensagem });
         }
-        let Some(proposta) = proposta_por(&tx, "id", proposta_id, agora_unix)? else {
-            return Ok(recusada(MotivoDaRecusa::PropostaNaoEncontrada));
-        };
-        if proposta.estado != EstadoDaProposta::Pendente {
-            return Ok(recusada(MotivoDaRecusa::PropostaJaDecidida));
+        if let Some(motivo) =
+            aprovar_uma(&mut tx, calculadora, proposta_id, hoje, agora_unix, &agora)?
+        {
+            return Ok(recusada(motivo));
         }
-        let guardada: Option<(String, String)> = tx
-            .query_row(
-                "SELECT ocorrencia, revisao FROM proposta_do_hub WHERE proposta_id = ?1",
-                params![proposta_id],
-                |l| Ok((l.get(0)?, l.get(1)?)),
-            )
-            .optional()?;
-        if let Some((ocorrencia, revisao)) = guardada {
-            let mudou = IdOcorrencia::de_texto(&ocorrencia)
-                .and_then(|id| ocorrencia_atual(&tx, calculadora, &id, hoje).transpose())
-                .transpose()?
-                .is_none_or(|o| revisao_da_ocorrencia(&o) != revisao);
-            if mudou {
-                return Ok(recusada(MotivoDaRecusa::PropostaDesatualizada));
-            }
-        }
-        // A alteração roda num ponto de salvamento: se falhar, nada dela fica.
-        let savepoint = tx.savepoint()?;
-        match aplicar_na(&savepoint, &proposta.alteracao, &Autor::Hub, &agora) {
-            Ok(_) => {
-                savepoint.commit()?;
-            }
-            Err(ErroDoPlanejamento::Banco(m)) => return Err(ErroDoPlanejamento::Banco(m)),
-            Err(_) => {
-                drop(savepoint);
-                tx.commit()?;
-                return Ok(recusada(MotivoDaRecusa::NaoAplicavel));
-            }
-        }
-        tx.execute(
-            "UPDATE propostas SET estado = 'confirmada', motivo = NULL WHERE id = ?1",
-            params![proposta_id],
-        )?;
         let mensagem = "Proposta aprovada e aplicada.";
         guardar_acao(&tx, acao_id, "aprovar_proposta", mensagem, None, &agora)?;
         tx.commit()?;
         Ok(aplicada(mensagem))
+    }
+
+    /// Aprova várias propostas de uma vez (as conciliações exatas do "para trás", num toque só),
+    /// na mesma operação idempotente: o `acao_id` e todas as alterações gravam na mesma
+    /// transação, e repetir o id não aplica de novo.
+    ///
+    /// Cada proposta é aprovada como em [`Self::aprovar_proposta_do_hub`]: a que não existe, já foi
+    /// decidida, cuja ocorrência mudou desde que nasceu ou que o plano não consegue aplicar fica
+    /// de fora (segue pendente, a Tela a marca "precisa revisar") e a mensagem diz quantas. Se
+    /// nenhuma pôde ser aprovada, recusa sem gravar nem guardar o id (o motivo é o da primeira).
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn aprovar_propostas_do_hub(
+        &mut self,
+        acao_id: &str,
+        propostas: &[String],
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora_unix = self.agora();
+        let agora = rfc3339(agora_unix);
+        let calculadora = &self.calculadora;
+        let mut tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        let mut aprovadas = 0_usize;
+        let mut desatualizadas = 0_usize;
+        let mut outras = 0_usize;
+        let mut primeiro_motivo = None;
+        for id in propostas {
+            match aprovar_uma(&mut tx, calculadora, id, hoje, agora_unix, &agora)? {
+                None => aprovadas += 1,
+                Some(motivo) => {
+                    if motivo == MotivoDaRecusa::PropostaDesatualizada {
+                        desatualizadas += 1;
+                    } else {
+                        outras += 1;
+                    }
+                    primeiro_motivo.get_or_insert(motivo);
+                }
+            }
+        }
+        if aprovadas == 0 {
+            // Nada foi gravado: a transação some ao sair e o id da ação não fica guardado.
+            return Ok(recusada(
+                primeiro_motivo.unwrap_or(MotivoDaRecusa::PropostaNaoEncontrada),
+            ));
+        }
+        let mut mensagem = format!(
+            "{aprovadas} {} e aplicada{}.",
+            if aprovadas == 1 {
+                "aprovada"
+            } else {
+                "aprovadas"
+            },
+            if aprovadas == 1 { "" } else { "s" }
+        );
+        if desatualizadas > 0 {
+            mensagem.push_str(&format!(
+                " {desatualizadas} {} nova revisão (a ocorrência mudou).",
+                if desatualizadas == 1 {
+                    "precisa de"
+                } else {
+                    "precisam de"
+                }
+            ));
+        }
+        if outras > 0 {
+            mensagem.push_str(&format!(
+                " {outras} ficou de fora (já decidida ou não aplicável)."
+            ));
+        }
+        guardar_acao(&tx, acao_id, "aprovar_propostas", &mensagem, None, &agora)?;
+        tx.commit()?;
+        Ok(aplicada(&mensagem))
     }
 
     /// Descarta a proposta (como `recusar_proposta`), uma vez só por `acao_id`.
