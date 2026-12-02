@@ -11,11 +11,26 @@ use sha2::{Digest, Sha256};
 use sbf_livro::Data;
 
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
-use crate::plano::{EstadoDaLinha, LinhaDoHub, PagamentoDoHub, ProvaDoHub, VisaoDoCiclo};
+use crate::plano::{
+    EstadoDaLinha, LinhaDoHub, PagamentoDoHub, PainelDaRita, ProvaDoHub, SituacaoDaOrdem,
+    VisaoDoCiclo,
+};
 use crate::privacidade::mascarar_texto;
 
 /// O `screenId` da Tela inicial.
 pub const TELA_INICIAL: &str = "falta-pagar";
+/// O `screenId` da Tela de propostas da Rita.
+pub const TELA_PROPOSTAS: &str = "propostas";
+/// O `placeholder` do campo de ordem.
+pub const PLACEHOLDER_DA_ORDEM: &str = "Diga o que pagou ou pergunte";
+/// Quantas propostas abertas a Tela mostra por vez (o resto aparece depois de decidir).
+pub const MAXIMO_DE_PROPOSTAS: usize = 12;
+/// Quantas alterações da Rita a Tela lista para desfazer.
+pub const MAXIMO_DE_APLICADAS: usize = 10;
+/// Quantas perguntas abertas a Tela mostra.
+pub const MAXIMO_DE_PERGUNTAS: usize = 5;
+/// Quantas ordens recentes a Tela mostra.
+pub const MAXIMO_DE_ORDENS: usize = 5;
 /// O `id` do componente do rodapé: fora da chave de conteúdo (a hora de leitura anda sozinha).
 pub const ID_DO_RODAPE: &str = "rodape";
 /// Quantos itens cabem numa lista (limite do SDK).
@@ -281,9 +296,78 @@ fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
     m
 }
 
-/// A Tela inicial, `falta-pagar`.
+fn plural(n: usize, singular: &str, plural: &str) -> String {
+    format!("{n} {}", if n == 1 { singular } else { plural })
+}
+
+/// O campo de ordem (`search` com ditado): a ordem vai à fila da Rita e a resposta é na hora.
+fn campo_de_ordem(ocorrencia: Option<&str>) -> Value {
+    let mut c = json!({
+        "type": "search", "id": "ordem", "actionId": "ordem",
+        "placeholder": PLACEHOLDER_DA_ORDEM, "dictation": true, "durable": true,
+    });
+    if let Some(o) = ocorrencia {
+        c["params"] = json!({"ocorrencia": o});
+    }
+    c
+}
+
+/// O item que abre a Tela de propostas: só quando a Rita deixou algo (propostas, perguntas ou o
+/// que dizer sobre as ordens recentes).
+fn secao_da_rita(painel: &PainelDaRita) -> Option<Value> {
+    if painel.vazio() {
+        return None;
+    }
+    let (propostas, perguntas) = painel.pendencias();
+    let (titulo, subtitulo, status) = if propostas + perguntas > 0 {
+        (
+            format!(
+                "{} e {} da Rita",
+                plural(propostas, "proposta", "propostas"),
+                plural(perguntas, "pergunta", "perguntas")
+            ),
+            "Toque para aprovar, descartar ou responder".to_owned(),
+            "attention",
+        )
+    } else {
+        let falhou = painel
+            .ordens
+            .iter()
+            .any(|o| o.situacao == SituacaoDaOrdem::Falhou);
+        (
+            "Respostas da Rita".to_owned(),
+            if falhou {
+                "Alguma ordem não foi atendida: toque para ver".to_owned()
+            } else {
+                "Toque para ver o que a Rita fez".to_owned()
+            },
+            if falhou { "critical" } else { "neutral" },
+        )
+    };
+    Some(json!({
+        "type": "section", "id": "rita", "title": "Rita",
+        "children": [{"type": "list", "id": "l-rita", "items": [{
+            "id": "propostas", "title": titulo, "subtitle": subtitulo, "status": status,
+            "screenId": TELA_PROPOSTAS,
+        }]}],
+    }))
+}
+
+/// A Tela inicial, `falta-pagar`, sem nada da Rita para mostrar (só o campo de ordem).
 #[must_use]
 pub fn tela_falta_pagar(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Value {
+    tela_falta_pagar_com(v, &PainelDaRita::default(), hoje, c)
+}
+
+/// A Tela inicial, `falta-pagar`, com o campo de ordem e, se a Rita deixou algo, o item que abre
+/// a Tela de propostas.
+#[must_use]
+pub fn tela_falta_pagar_com(
+    v: &VisaoDoCiclo,
+    painel: &PainelDaRita,
+    hoje: Data,
+    c: Carimbo,
+) -> Value {
     let t = totais(v, hoje);
     let tudo = classificadas(v, hoje);
     let band = if t.em_atraso > 0 {
@@ -318,7 +402,9 @@ pub fn tela_falta_pagar(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Value {
         }),
         metrica,
         json!({"type": "text", "id": "apoio", "style": "caption", "text": apoio}),
+        campo_de_ordem(None),
     ];
+    componentes.extend(secao_da_rita(painel));
     let mut truncou = 0usize;
     for secao in [
         Secao::Anteriores,
@@ -425,9 +511,16 @@ fn curto(id: &str) -> String {
     }
 }
 
-/// A Tela de detalhe de uma ocorrência, `ocorrencia-<id>`.
+/// A Tela de detalhe de uma ocorrência, `ocorrencia-<id>`, sem nada da Rita para mostrar.
 #[must_use]
 pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
+    tela_ocorrencia_com(l, &PainelDaRita::default(), hoje, c)
+}
+
+/// A Tela de detalhe de uma ocorrência, `ocorrencia-<id>`, com o campo de ordem (a Rita recebe a
+/// ocorrência) e o item que abre a Tela de propostas, se há algo.
+#[must_use]
+pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c: Carimbo) -> Value {
     let secao = secao_de(l, hoje);
     let band = match secao {
         Secao::Atraso | Secao::Anteriores => "critical",
@@ -497,6 +590,8 @@ pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
     if l.estado != EstadoDaLinha::Conciliada {
         componentes.push(formulario_paguei(l, hoje));
     }
+    componentes.push(campo_de_ordem(Some(&l.id)));
+    componentes.extend(secao_da_rita(painel));
 
     if l.estado == EstadoDaLinha::Conciliada {
         componentes.push(json!({
@@ -538,7 +633,8 @@ pub fn tela_encerrada(tela_id: &str, c: Carimbo) -> Value {
 }
 
 /// A Tela inicial e as de detalhe do que a visão mostra, na ordem de publicação (detalhes antes,
-/// inicial por último: quem toca num item nunca cai numa Tela que ainda não existe).
+/// inicial por último: quem toca num item nunca cai numa Tela que ainda não existe). Sem nada da
+/// Rita e sem a Tela de propostas: o `telas_do_hub` faz o conjunto completo.
 #[must_use]
 pub fn telas_do_ciclo(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Vec<(String, Value)> {
     let mut out: Vec<(String, Value)> = Vec::new();
@@ -547,6 +643,213 @@ pub fn telas_do_ciclo(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Vec<(String, 
     }
     out.push((TELA_INICIAL.to_owned(), tela_falta_pagar(v, hoje, c)));
     out
+}
+
+/// Todas as Telas do SBF: os detalhes, a Tela de propostas e a inicial por último (quem toca num
+/// item nunca cai numa Tela que ainda não existe).
+#[must_use]
+pub fn telas_do_hub(
+    v: &VisaoDoCiclo,
+    painel: &PainelDaRita,
+    hoje: Data,
+    c: Carimbo,
+) -> Vec<(String, Value)> {
+    let mut out: Vec<(String, Value)> = Vec::new();
+    for (_, l) in classificadas(v, hoje).into_iter().take(MAXIMO_DE_DETALHES) {
+        out.push((
+            id_da_tela_da_ocorrencia(&l.id),
+            tela_ocorrencia_com(l, painel, hoje, c),
+        ));
+    }
+    out.push((TELA_PROPOSTAS.to_owned(), tela_propostas(painel, c)));
+    out.push((
+        TELA_INICIAL.to_owned(),
+        tela_falta_pagar_com(v, painel, hoje, c),
+    ));
+    out
+}
+
+/// Um texto da Rita ou do plano: sempre mascarado e cortado.
+fn texto_seguro(t: &str, max: usize) -> String {
+    cortar(&mascarar_texto(t), max)
+}
+
+fn texto_do_componente(id: &str, texto: &str, estilo: Option<&str>) -> Value {
+    let mut c = json!({"type": "text", "id": id, "text": texto});
+    if let Some(e) = estilo {
+        c["style"] = json!(e);
+    }
+    c
+}
+
+fn secao_das_ordens(painel: &PainelDaRita) -> Option<Value> {
+    if painel.ordens.is_empty() {
+        return None;
+    }
+    let itens: Vec<Value> = painel
+        .ordens
+        .iter()
+        .take(MAXIMO_DE_ORDENS)
+        .enumerate()
+        .map(|(i, o)| {
+            let (status, quadro) = match o.situacao {
+                SituacaoDaOrdem::Aguardando => ("neutral", "Aguardando a Rita"),
+                SituacaoDaOrdem::Respondida => ("ok", "Respondida"),
+                SituacaoDaOrdem::Falhou => ("critical", "Não atendida"),
+            };
+            let sub = if o.mensagem.is_empty() {
+                quadro.to_owned()
+            } else {
+                format!("{quadro}: {}", o.mensagem)
+            };
+            json!({
+                "id": format!("ordem-{i}"),
+                "title": texto_seguro(&o.texto, 120),
+                "subtitle": texto_seguro(&sub, 200),
+                "status": status,
+            })
+        })
+        .collect();
+    Some(json!({
+        "type": "section", "id": "ordens", "title": "Suas ordens",
+        "children": [{"type": "list", "id": "l-ordens", "items": itens}],
+    }))
+}
+
+fn secao_das_perguntas(painel: &PainelDaRita) -> Option<Value> {
+    if painel.perguntas.is_empty() {
+        return None;
+    }
+    let mut filhos: Vec<Value> = Vec::new();
+    for (i, q) in painel
+        .perguntas
+        .iter()
+        .take(MAXIMO_DE_PERGUNTAS)
+        .enumerate()
+    {
+        let chave = hash16(&q.id);
+        filhos.push(texto_do_componente(
+            &format!("q{i}-{chave}"),
+            &texto_seguro(&format!("{} (sobre a ordem: {})", q.texto, q.ordem), 400),
+            None,
+        ));
+        for o in q.opcoes.iter().take(8) {
+            filhos.push(json!({
+                "type": "action",
+                "id": format!("e-{}", hash16(&format!("{}|{}", q.id, o.id))),
+                "actionId": "escolher",
+                "label": texto_seguro(&o.rotulo, 40),
+                "style": "secondary",
+                "durable": true,
+                "params": {"pergunta": q.id, "opcao": o.id},
+            }));
+        }
+    }
+    Some(
+        json!({"type": "section", "id": "perguntas", "title": "Perguntas da Rita", "children": filhos}),
+    )
+}
+
+fn secao_das_propostas(painel: &PainelDaRita) -> Option<Value> {
+    if painel.propostas.is_empty() {
+        return None;
+    }
+    let mut filhos: Vec<Value> = Vec::new();
+    for p in painel.propostas.iter().take(MAXIMO_DE_PROPOSTAS) {
+        let chave = hash16(&p.id);
+        let mut texto = texto_seguro(&p.descricao, 300);
+        if !p.sugeridos.is_empty() {
+            texto.push_str(&format!(
+                " · sugerido pela Rita: {}",
+                texto_seguro(&p.sugeridos.join(", "), 60)
+            ));
+        }
+        if p.precisa_revisar {
+            texto.push_str(" · precisa revisar: a ocorrência mudou, peça de novo à Rita");
+        }
+        if let Some(o) = &p.ordem {
+            texto.push_str(&format!(" · ordem: {}", texto_seguro(o, 80)));
+        }
+        filhos.push(texto_do_componente(
+            &format!("pt-{chave}"),
+            &cortar(&texto, 1000),
+            None,
+        ));
+        if !p.precisa_revisar {
+            filhos.push(json!({
+                "type": "action", "id": format!("ap-{chave}"), "actionId": "aprovar",
+                "label": "Aprovar", "style": "primary", "durable": true,
+                "params": {"proposta": p.id},
+            }));
+        }
+        filhos.push(json!({
+            "type": "action", "id": format!("ds-{chave}"), "actionId": "descartar",
+            "label": "Descartar", "style": "secondary", "durable": true,
+            "params": {"proposta": p.id},
+        }));
+    }
+    if painel.propostas.len() > MAXIMO_DE_PROPOSTAS {
+        filhos.push(texto_do_componente(
+            "mais-propostas",
+            &format!(
+                "mais {} depois de decidir estas",
+                painel.propostas.len() - MAXIMO_DE_PROPOSTAS
+            ),
+            Some("caption"),
+        ));
+    }
+    Some(json!({"type": "section", "id": "propostas", "title": "Propostas", "children": filhos}))
+}
+
+fn secao_das_aplicadas(painel: &PainelDaRita) -> Option<Value> {
+    if painel.aplicadas.is_empty() {
+        return None;
+    }
+    let mut filhos: Vec<Value> = Vec::new();
+    for a in painel.aplicadas.iter().take(MAXIMO_DE_APLICADAS) {
+        let chave = hash16(&a.alteracao);
+        filhos.push(texto_do_componente(
+            &format!("at-{chave}"),
+            &texto_seguro(&a.descricao, 300),
+            None,
+        ));
+        filhos.push(json!({
+            "type": "action", "id": format!("dr-{chave}"), "actionId": "desfazer-rita",
+            "label": "Desfazer", "style": "danger", "durable": true,
+            "confirm": texto_seguro(&format!("Desfazer: {}?", a.descricao), 200),
+            "params": {"alteracao": a.alteracao},
+        }));
+    }
+    Some(json!({
+        "type": "section", "id": "aplicadas", "title": "Aplicadas pela Rita", "children": filhos,
+    }))
+}
+
+/// A Tela de propostas, `propostas`: as ordens recentes (o que a Rita entendeu ou por que não
+/// atendeu), as perguntas, as propostas (até 12 abertas) e as últimas 10 alterações da Rita.
+/// Todo texto que vem da Rita ou do plano passa pela máscara.
+#[must_use]
+pub fn tela_propostas(painel: &PainelDaRita, c: Carimbo) -> Value {
+    let mut componentes: Vec<Value> = Vec::new();
+    let secoes = [
+        secao_das_ordens(painel),
+        secao_das_perguntas(painel),
+        secao_das_propostas(painel),
+        secao_das_aplicadas(painel),
+    ];
+    let vazia = secoes.iter().all(Option::is_none);
+    componentes.extend(secoes.into_iter().flatten());
+    if vazia {
+        componentes.push(texto_do_componente("vazio", "Nada pendente da Rita.", None));
+    }
+    componentes.push(json!({
+        "type": "text", "id": ID_DO_RODAPE, "style": "caption",
+        "text": format!("lida às {}", hora_minuto(c.agora_ms)),
+    }));
+    let mut tela = cabecalho("Propostas da Rita", c);
+    tela.insert("screenId".into(), json!(TELA_PROPOSTAS));
+    tela.insert("components".into(), Value::Array(componentes));
+    Value::Object(tela)
 }
 
 /// A chave do conteúdo de uma Tela: o hash do JSON sem `version`, `generatedAt` e o rodapé. Duas
@@ -643,8 +946,14 @@ mod testes {
             "R$ 120,00 em atraso · R$ 80,00 vencem hoje · R$ 0,00 informados, a conferir"
         );
         assert_eq!(texto_de(&tela, ID_DO_RODAPE).unwrap(), "lida às 12:30");
-        // Sem a ordem (search) nesta fatia.
-        assert!(!tela.to_string().contains("\"search\""));
+        // O campo de ordem, com ditado e durável (F2).
+        let ordem = &tela["components"][3];
+        assert_eq!(ordem["type"], "search");
+        assert_eq!(ordem["actionId"], "ordem");
+        assert_eq!(ordem["placeholder"], "Diga o que pagou ou pergunte");
+        assert_eq!(ordem["dictation"], true);
+        assert_eq!(ordem["durable"], true);
+        assert!(ordem.get("params").is_none());
     }
 
     #[test]
@@ -1122,5 +1431,266 @@ mod testes {
             id_de_componente("oc1234567890123"),
             id_de_componente("oc1234567890123")
         );
+    }
+
+    // ------------------------------------------------------------ a Rita (F2)
+
+    use crate::plano::{
+        AplicadaDoHub, OpcaoDoHub, OrdemRecenteDoHub, PerguntaDoHub, PropostaDoHub,
+    };
+
+    fn proposta(id: &str, desc: &str) -> PropostaDoHub {
+        PropostaDoHub {
+            id: id.to_owned(),
+            descricao: desc.to_owned(),
+            sugeridos: vec![],
+            precisa_revisar: false,
+            ordem: None,
+        }
+    }
+
+    fn painel_cheio() -> PainelDaRita {
+        PainelDaRita {
+            perguntas: vec![PerguntaDoHub {
+                id: "busca:o1-p1".to_owned(),
+                texto: "Qual das duas DigitalOcean?".to_owned(),
+                ordem: "paguei a digitalocean".to_owned(),
+                opcoes: vec![
+                    OpcaoDoHub {
+                        id: "oc1:2026-12".to_owned(),
+                        rotulo: "05/12 · R$ 120,00".to_owned(),
+                    },
+                    OpcaoDoHub {
+                        id: "oc2:2026-12".to_owned(),
+                        rotulo: "10/12 · R$ 80,00".to_owned(),
+                    },
+                ],
+            }],
+            propostas: vec![
+                PropostaDoHub {
+                    sugeridos: vec!["centro".to_owned()],
+                    ordem: Some("paguei a digitalocean".to_owned()),
+                    ..proposta("prop_a", "Mudar o centro de DigitalOcean para LG")
+                },
+                PropostaDoHub {
+                    precisa_revisar: true,
+                    ..proposta("prop_b", "Conciliar com o movimento de 05/12")
+                },
+            ],
+            aplicadas: vec![AplicadaDoHub {
+                alteracao: "alt_1".to_owned(),
+                descricao: "Pagamento informado em DigitalOcean: R$ 120,00".to_owned(),
+            }],
+            ordens: vec![OrdemRecenteDoHub {
+                texto: "paguei a digitalocean".to_owned(),
+                situacao: SituacaoDaOrdem::Respondida,
+                mensagem: "Apliquei o pagamento; falta aprovar o centro".to_owned(),
+            }],
+        }
+    }
+
+    fn acoes_de<'a>(tela: &'a Value, acao: &str) -> Vec<&'a Value> {
+        componentes_de(tela, "action")
+            .into_iter()
+            .filter(|a| a["actionId"] == acao)
+            .collect()
+    }
+
+    #[test]
+    fn o_detalhe_traz_o_campo_de_ordem_com_a_ocorrencia() {
+        let l = linha_de_teste("oc1", "Diarista", d("2026-12-04"), 60_000);
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        let buscas = componentes_de(&tela, "search");
+        assert_eq!(buscas.len(), 1);
+        assert_eq!(buscas[0]["actionId"], "ordem");
+        assert_eq!(buscas[0]["dictation"], true);
+        assert_eq!(buscas[0]["durable"], true);
+        assert_eq!(buscas[0]["params"], json!({"ocorrencia": "oc1"}));
+    }
+
+    #[test]
+    fn o_item_da_rita_so_aparece_quando_ha_algo_e_abre_a_tela_de_propostas() {
+        let hoje = d("2026-12-01");
+        let v = visao(
+            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
+            vec![],
+        );
+        let sem = tela_falta_pagar_com(&v, &PainelDaRita::default(), hoje, C);
+        assert!(!sem.to_string().contains("\"screenId\":\"propostas\""));
+        let com = tela_falta_pagar_com(&v, &painel_cheio(), hoje, C);
+        let secao_rita = secao(&com, "rita").unwrap();
+        let item = &secao_rita["children"][0]["items"][0];
+        assert_eq!(item["screenId"], "propostas");
+        assert_eq!(item["title"], "2 propostas e 1 pergunta da Rita");
+        let mut um = painel_cheio();
+        um.propostas.truncate(1);
+        um.perguntas.clear();
+        let com_um = tela_falta_pagar_com(&v, &um, hoje, C);
+        assert_eq!(
+            secao(&com_um, "rita").unwrap()["children"][0]["items"][0]["title"],
+            "1 proposta e 0 perguntas da Rita"
+        );
+        // Também no detalhe.
+        let detalhe = tela_ocorrencia_com(&v.linhas[0], &painel_cheio(), hoje, C);
+        assert!(detalhe.to_string().contains("\"screenId\":\"propostas\""));
+        // Só ordem respondida, nada pendente: o item leva às respostas.
+        let so_ordens = PainelDaRita {
+            ordens: painel_cheio().ordens,
+            ..PainelDaRita::default()
+        };
+        let t = tela_falta_pagar_com(&v, &so_ordens, hoje, C);
+        assert_eq!(
+            secao(&t, "rita").unwrap()["children"][0]["items"][0]["title"],
+            "Respostas da Rita"
+        );
+    }
+
+    #[test]
+    fn a_tela_de_propostas_tem_perguntas_propostas_e_aplicadas_com_acoes_duraveis() {
+        let tela = tela_propostas(&painel_cheio(), C);
+        assert_eq!(tela["screenId"], "propostas");
+        let ids: Vec<&str> = tela["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "section")
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(ids, ["ordens", "perguntas", "propostas", "aplicadas"]);
+
+        let escolher = acoes_de(&tela, "escolher");
+        assert_eq!(escolher.len(), 2);
+        assert_eq!(
+            escolher[0]["params"],
+            json!({"pergunta": "busca:o1-p1", "opcao": "oc1:2026-12"})
+        );
+        assert_eq!(escolher[0]["label"], "05/12 · R$ 120,00");
+        let aprovar = acoes_de(&tela, "aprovar");
+        let descartar = acoes_de(&tela, "descartar");
+        assert_eq!(
+            aprovar.len(),
+            1,
+            "a que precisa revisar não oferece Aprovar"
+        );
+        assert_eq!(aprovar[0]["params"], json!({"proposta": "prop_a"}));
+        assert_eq!(descartar.len(), 2);
+        let desfazer = acoes_de(&tela, "desfazer-rita");
+        assert_eq!(desfazer.len(), 1);
+        assert_eq!(desfazer[0]["params"], json!({"alteracao": "alt_1"}));
+        assert!(
+            desfazer[0]["confirm"]
+                .as_str()
+                .unwrap()
+                .starts_with("Desfazer: ")
+        );
+        for a in escolher
+            .iter()
+            .chain(&aprovar)
+            .chain(&descartar)
+            .chain(&desfazer)
+        {
+            assert_eq!(a["durable"], true);
+        }
+        let texto = tela.to_string();
+        assert!(texto.contains("sugerido pela Rita: centro"), "{texto}");
+        assert!(texto.contains("precisa revisar"), "{texto}");
+    }
+
+    #[test]
+    fn a_tela_de_propostas_mostra_ate_12_abertas_e_10_aplicadas() {
+        let painel = PainelDaRita {
+            propostas: (0..15)
+                .map(|i| proposta(&format!("p{i}"), "Conciliar"))
+                .collect(),
+            aplicadas: (0..14)
+                .map(|i| AplicadaDoHub {
+                    alteracao: format!("a{i}"),
+                    descricao: "Pagamento".to_owned(),
+                })
+                .collect(),
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        assert_eq!(acoes_de(&tela, "aprovar").len(), 12);
+        assert_eq!(acoes_de(&tela, "desfazer-rita").len(), 10);
+        assert!(tela.to_string().contains("mais 3 depois de decidir estas"));
+    }
+
+    #[test]
+    fn ordem_que_falhou_aparece_com_o_motivo_e_sem_nada_a_tela_diz_que_esta_vazio() {
+        let painel = PainelDaRita {
+            ordens: vec![OrdemRecenteDoHub {
+                texto: "paguei a luz".to_owned(),
+                situacao: SituacaoDaOrdem::Falhou,
+                mensagem:
+                    "a Rita não está configurada (sbf rita ordens chave anthropic|openrouter)"
+                        .to_owned(),
+            }],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        let item = &secao(&tela, "ordens").unwrap()["children"][0]["items"][0];
+        assert_eq!(item["status"], "critical");
+        assert!(
+            item["subtitle"]
+                .as_str()
+                .unwrap()
+                .contains("não está configurada")
+        );
+        let vazia = tela_propostas(&PainelDaRita::default(), C);
+        assert_eq!(texto_de(&vazia, "vazio").unwrap(), "Nada pendente da Rita.");
+    }
+
+    #[test]
+    fn tudo_o_que_vem_da_rita_sai_mascarado() {
+        let sujo = "Fulano PIX 12345678901 fulano@exemplo.com E12345678202612011230abcdEFGH123";
+        let painel = PainelDaRita {
+            perguntas: vec![PerguntaDoHub {
+                id: "q1".to_owned(),
+                texto: sujo.to_owned(),
+                ordem: sujo.to_owned(),
+                opcoes: vec![OpcaoDoHub {
+                    id: "o1".to_owned(),
+                    rotulo: sujo.to_owned(),
+                }],
+            }],
+            propostas: vec![PropostaDoHub {
+                sugeridos: vec![sujo.to_owned()],
+                ordem: Some(sujo.to_owned()),
+                ..proposta("p1", sujo)
+            }],
+            aplicadas: vec![AplicadaDoHub {
+                alteracao: "a1".to_owned(),
+                descricao: sujo.to_owned(),
+            }],
+            ordens: vec![OrdemRecenteDoHub {
+                texto: sujo.to_owned(),
+                situacao: SituacaoDaOrdem::Respondida,
+                mensagem: sujo.to_owned(),
+            }],
+        };
+        let v = visao(
+            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
+            vec![],
+        );
+        for (_, tela) in telas_do_hub(&v, &painel, d("2026-12-01"), C) {
+            let mut texto = String::new();
+            textos_livres(&tela, &mut texto);
+            for p in [r"\d{9,}", r"@", r"\b[ED][A-Za-z0-9]{31}\b"] {
+                let re = regex::Regex::new(p).unwrap();
+                assert!(!re.is_match(&texto), "{p} casou em {texto}");
+            }
+        }
+    }
+
+    #[test]
+    fn telas_do_hub_publicam_detalhes_propostas_e_a_inicial_por_ultimo() {
+        let v = visao(
+            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
+            vec![],
+        );
+        let telas = telas_do_hub(&v, &PainelDaRita::default(), d("2026-12-01"), C);
+        let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids, ["ocorrencia-p1", "propostas", "falta-pagar"]);
     }
 }

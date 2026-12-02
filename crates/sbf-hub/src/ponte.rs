@@ -14,14 +14,14 @@ use serde_json::json;
 
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
-use crate::despacho::{Resposta, despachar};
+use crate::despacho::{ACAO_ESCOLHER, ACAO_ORDEM, Resposta, despachar};
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
 use crate::plano::{PlanoDoHub, VisaoDoCiclo};
 use crate::recebimento::Recebimento;
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
-use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_ciclo};
+use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_hub};
 
 /// O relógio da ponte (instante Unix em milissegundos). Injetado nos testes.
 pub trait Relogio: Send + Sync {
@@ -137,12 +137,51 @@ pub struct EnvioRegistrado {
     pub mime: &'static str,
 }
 
+/// O que o atendimento de uma ordem da Rita deu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Atendimento {
+    /// Não há ordem nova na fila.
+    SemOrdem,
+    /// A Rita atendeu uma ordem (respondida).
+    Atendida,
+    /// Uma ordem foi dada como não atendida (sem provedor, sem rede...) e a fila anda.
+    NaoAtendida,
+    /// Não deu para ler ou gravar a fila agora: tenta de novo depois.
+    Indisponivel,
+}
+
+/// Quem atende as ordens da Rita (spec 18, F2): **uma por vez**, na thread própria da ponte, com
+/// quanto tempo o modelo precisar. Nunca roda na thread das ações: o toque no celular responde na
+/// hora. A implementação vive fora deste crate (conhece o planejamento, a Rita e o Chaveiro).
+pub trait ProcessadorDeOrdens: Send {
+    /// Atende a próxima ordem nova, se houver, e devolve o que aconteceu.
+    fn atender_proxima(&mut self) -> Atendimento;
+}
+
+/// Os avisos entre a thread das ações e a das ordens.
+#[derive(Debug, Default)]
+struct SinaisDasOrdens {
+    /// Uma ordem entrou na fila agora (a thread das ações avisa).
+    chegou: AtomicBool,
+    /// A thread das ordens está atendendo ou acabou de ser avisada: a das ações espera pouco
+    /// entre uma busca e outra, para republicar as Telas logo que a Rita terminar.
+    ocupada: AtomicBool,
+}
+
+/// A espera do long-poll enquanto há ordem em andamento.
+const ESPERA_COM_ORDEM_MS: u64 = 2_000;
+/// De quanto em quanto tempo a thread das ordens olha a fila.
+const OLHAR_A_FILA_MS: u64 = 300;
+/// Quanto a thread das ordens espera depois de não conseguir ler a fila.
+const ESPERA_SEM_FILA_MS: u64 = 5_000;
+
 /// A ponte: o estado observável e a fila de eventos do log. Clonar dá outra mão no mesmo estado.
 #[derive(Debug, Clone, Default)]
 pub struct Ponte {
     estado: Arc<Mutex<EstadoDaPonte>>,
     eventos: Arc<Mutex<Vec<&'static str>>>,
     envios: Arc<Mutex<Vec<EnvioRegistrado>>>,
+    ordens: Arc<SinaisDasOrdens>,
 }
 
 fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -157,6 +196,16 @@ enum Rumo {
     Recuar,
     /// Para para sempre (credencial).
     Sair,
+}
+
+/// Dorme `ms` em fatias de 50 ms, parando se `acabou` virar `true`.
+fn dormir_ate(ms: u64, acabou: &dyn Fn() -> bool) {
+    let mut falta = ms;
+    while falta > 0 && !acabou() {
+        let fatia = falta.min(50);
+        std::thread::sleep(Duration::from_millis(fatia));
+        falta -= fatia;
+    }
 }
 
 struct Laco<'a> {
@@ -175,6 +224,8 @@ struct Laco<'a> {
     acoes_aplicadas: u64,
     ultima_tela_em: Option<i64>,
     falhas: u32,
+    /// Quanto esta volta do long-poll espera.
+    espera_do_poll: u64,
 }
 
 impl Ponte {
@@ -222,6 +273,44 @@ impl Ponte {
         }
     }
 
+    /// A thread das ordens: pega a fila, uma de cada vez, até a ponte parar.
+    fn atender_ordens(
+        &self,
+        processador: &mut dyn ProcessadorDeOrdens,
+        parar: &AtomicBool,
+        encerrar: &AtomicBool,
+    ) {
+        let sinais = &self.ordens;
+        let acabou = || parar.load(Ordering::Relaxed) || encerrar.load(Ordering::Relaxed);
+        while !acabou() {
+            if sinais.chegou.swap(false, Ordering::SeqCst) {
+                sinais.ocupada.store(true, Ordering::SeqCst);
+            }
+            match processador.atender_proxima() {
+                Atendimento::Atendida => {
+                    sinais.ocupada.store(true, Ordering::SeqCst);
+                    self.evento("ordem_atendida");
+                }
+                Atendimento::NaoAtendida => {
+                    sinais.ocupada.store(true, Ordering::SeqCst);
+                    self.evento("ordem_nao_atendida");
+                }
+                Atendimento::SemOrdem => {
+                    // Só encerra o "ocupada" se ninguém avisou de ordem nova enquanto olhava.
+                    if !sinais.chegou.load(Ordering::SeqCst) {
+                        sinais.ocupada.store(false, Ordering::SeqCst);
+                    }
+                    dormir_ate(OLHAR_A_FILA_MS, &acabou);
+                }
+                Atendimento::Indisponivel => {
+                    self.evento("fila_de_ordens_indisponivel");
+                    sinais.ocupada.store(false, Ordering::SeqCst);
+                    dormir_ate(ESPERA_SEM_FILA_MS, &acabou);
+                }
+            }
+        }
+    }
+
     pub(crate) fn evento(&self, rotulo: &'static str) {
         let mut e = travar(&self.eventos);
         if e.len() < 200 {
@@ -255,6 +344,23 @@ impl Ponte {
         credenciais: Credenciais,
         plano: Box<dyn PlanoDoHub>,
         recebedor: Option<Box<dyn RecebedorDeEnvios>>,
+        relogio: &dyn Relogio,
+        parar: &AtomicBool,
+    ) {
+        self.rodar_completa(config, credenciais, plano, recebedor, None, relogio, parar);
+    }
+
+    /// Como [`Ponte::rodar_com_envios`], e com um `processador` a Rita atende as ordens do campo
+    /// de busca e dos envios com nota, uma por vez, numa terceira thread; ao fim de cada ordem as
+    /// Telas são republicadas. Sem processador, as ordens ficam na fila.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rodar_completa(
+        &self,
+        config: Config,
+        credenciais: Credenciais,
+        plano: Box<dyn PlanoDoHub>,
+        recebedor: Option<Box<dyn RecebedorDeEnvios>>,
+        processador: Option<Box<dyn ProcessadorDeOrdens>>,
         relogio: &dyn Relogio,
         parar: &AtomicBool,
     ) {
@@ -292,6 +398,7 @@ impl Ponte {
             acoes_aplicadas: 0,
             ultima_tela_em: None,
             falhas: 0,
+            espera_do_poll: config.espera_ms,
         };
         let encerrar = AtomicBool::new(false);
         std::thread::scope(|escopo| {
@@ -309,6 +416,15 @@ impl Ponte {
                 std::thread::Builder::new()
                     .name("sbf-hub-envios".to_owned())
                     .spawn_scoped(escopo, move || recebimento.rodar())
+                    .ok();
+            }
+            if let Some(mut processador) = processador {
+                let (ponte, encerrar) = (self, &encerrar);
+                std::thread::Builder::new()
+                    .name("sbf-hub-ordens".to_owned())
+                    .spawn_scoped(escopo, move || {
+                        ponte.atender_ordens(processador.as_mut(), parar, encerrar);
+                    })
                     .ok();
             }
             laco.rodar();
@@ -332,6 +448,16 @@ impl Laco<'_> {
         }
     }
 
+    /// O long-poll espera pouco enquanto a Rita atende uma ordem, para as Telas saírem logo.
+    fn espera_agora(&self) -> u64 {
+        let sinais = &self.ponte.ordens;
+        if sinais.ocupada.load(Ordering::SeqCst) || sinais.chegou.load(Ordering::SeqCst) {
+            self.cfg.espera_ms.min(ESPERA_COM_ORDEM_MS)
+        } else {
+            self.cfg.espera_ms
+        }
+    }
+
     fn proxima_versao(&mut self) -> i64 {
         self.versao = (self.versao + 1).max(self.relogio.agora_ms());
         self.versao
@@ -350,6 +476,9 @@ impl Laco<'_> {
 
     fn rodar(&mut self) {
         while !self.parado() {
+            // Decide a espera ANTES de olhar o plano: se a Rita acabou de terminar, o que a
+            // manutenção lê já é o resultado dela.
+            self.espera_do_poll = self.espera_agora();
             match self.manutencao() {
                 Ok(()) => {}
                 Err(e) => match self.tratar(&e, false) {
@@ -443,8 +572,13 @@ impl Laco<'_> {
     fn publicar_telas(&mut self, visao: &VisaoDoCiclo) -> Result<(), ErroDoGateway> {
         let agora = self.relogio.agora_ms();
         let hoje = dia_de(agora);
-        let telas = telas_do_ciclo(
+        let Ok(painel) = self.plano.painel_da_rita(hoje) else {
+            self.ponte.evento("plano_indisponivel");
+            return Ok(());
+        };
+        let telas = telas_do_hub(
             visao,
+            &painel,
             hoje,
             Carimbo {
                 versao: 1,
@@ -555,10 +689,14 @@ impl Laco<'_> {
 
     /// Long-poll de uma ação; aplica, republica as Telas e responde.
     fn buscar_acao(&mut self) -> Result<(), ErroDoGateway> {
-        let Some(acao) = self.cliente.proxima_acao(self.cfg.espera_ms)? else {
+        let Some(acao) = self.cliente.proxima_acao(self.espera_do_poll)? else {
             return Ok(());
         };
-        let resposta = despachar(self.plano.as_mut(), &acao);
+        let resposta = despachar(self.plano.as_mut(), &acao, self.relogio.agora_ms());
+        if resposta.ok && matches!(acao.acao.as_str(), ACAO_ORDEM | ACAO_ESCOLHER) {
+            // A ordem já está na fila: a thread da Rita a pega e esta espera pouco por Telas.
+            self.ponte.ordens.chegou.store(true, Ordering::SeqCst);
+        }
         if resposta.ok {
             self.acoes_aplicadas += 1;
             self.ponte.evento("acao_aplicada");

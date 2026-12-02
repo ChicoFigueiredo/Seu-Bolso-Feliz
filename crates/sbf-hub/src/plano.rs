@@ -145,6 +145,160 @@ pub enum MotivoDaRecusa {
     PagamentoNaoEncontrado,
     /// A ocorrência não existe mais.
     OcorrenciaNaoEncontrada,
+    /// A proposta nasceu de uma ordem e a ocorrência já é outra: precisa de nova revisão.
+    PropostaDesatualizada,
+    /// A proposta não existe.
+    PropostaNaoEncontrada,
+    /// A proposta já foi aprovada, descartada ou venceu.
+    PropostaJaDecidida,
+    /// Não há alteração da Rita com esse id (ou já foi desfeita).
+    AlteracaoNaoEncontrada,
+    /// O plano não conseguiu aplicar.
+    NaoAplicavel,
+    /// Este plano não sabe fazer isso.
+    NaoSuportada,
+}
+
+/// "Ordem" do campo de busca: o texto que o usuário escreveu ou ditou, para a Rita atender depois.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeOrdem {
+    /// O id da ação do Gateway (a ordem entra na fila com `busca:<id>`).
+    pub acao_id: String,
+    /// O texto (até 200 caracteres no campo).
+    pub texto: String,
+    /// O dia, em São Paulo, em que o usuário enviou (o `createdAt` da ação): o "hoje" da ordem.
+    pub dia_do_envio: Data,
+    /// A ocorrência da Tela de onde o usuário partiu, se partiu de uma.
+    pub ocorrencia: Option<String>,
+}
+
+/// A escolha de um botão de pergunta da Rita: vira uma nova ordem que responde à pergunta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeEscolher {
+    /// O id da ação do Gateway.
+    pub acao_id: String,
+    /// O id da pergunta da Rita.
+    pub pergunta: String,
+    /// O id da opção escolhida.
+    pub opcao: String,
+    /// O dia do envio (o `createdAt` da ação).
+    pub dia_do_envio: Data,
+}
+
+/// Aprovar ou descartar uma proposta da Rita.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeProposta {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// O id da proposta.
+    pub proposta: String,
+}
+
+/// Desfazer uma alteração que a Rita aplicou.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeDesfazerDaRita {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// O id da alteração no histórico.
+    pub alteracao: String,
+}
+
+/// Uma opção de pergunta da Rita.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpcaoDoHub {
+    /// O id da opção (volta no `escolher`).
+    pub id: String,
+    /// O rótulo do botão.
+    pub rotulo: String,
+}
+
+/// Uma pergunta da Rita ainda sem resposta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerguntaDoHub {
+    /// O id da pergunta.
+    pub id: String,
+    /// O texto da pergunta.
+    pub texto: String,
+    /// A ordem de onde veio (o texto que o usuário mandou).
+    pub ordem: String,
+    /// Um botão por opção.
+    pub opcoes: Vec<OpcaoDoHub>,
+}
+
+/// Uma proposta da Rita à espera de aprovação.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PropostaDoHub {
+    /// O id (curto) da proposta.
+    pub id: String,
+    /// O que ela faz, em português, com ocorrência, valor, data e centro.
+    pub descricao: String,
+    /// Os campos que a Rita sugeriu por conta própria (`centro`, `grupo`).
+    pub sugeridos: Vec<String>,
+    /// A ocorrência mudou desde que a proposta nasceu: não se aprova, precisa de nova revisão.
+    pub precisa_revisar: bool,
+    /// A ordem de onde veio.
+    pub ordem: Option<String>,
+}
+
+/// Uma alteração que a Rita aplicou e que ainda dá para desfazer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AplicadaDoHub {
+    /// O id da alteração no histórico (volta no `desfazer-rita`).
+    pub alteracao: String,
+    /// O que foi feito, em português.
+    pub descricao: String,
+}
+
+/// Como está uma ordem recente.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SituacaoDaOrdem {
+    /// Na fila ou em andamento.
+    Aguardando,
+    /// A Rita respondeu.
+    Respondida,
+    /// Não foi possível atender (sem provedor, sem rede...).
+    Falhou,
+}
+
+/// Uma ordem recente, para a Tela mostrar o que a Rita entendeu ou por que não atendeu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrdemRecenteDoHub {
+    /// O texto que o usuário mandou.
+    pub texto: String,
+    /// A situação.
+    pub situacao: SituacaoDaOrdem,
+    /// O que a Rita respondeu, ou o motivo curto de não ter atendido.
+    pub mensagem: String,
+}
+
+/// O que a Tela de propostas mostra.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PainelDaRita {
+    /// As perguntas abertas.
+    pub perguntas: Vec<PerguntaDoHub>,
+    /// As propostas pendentes de origem Rita (todas; a Tela mostra até 12).
+    pub propostas: Vec<PropostaDoHub>,
+    /// As últimas alterações que a Rita aplicou (até 10).
+    pub aplicadas: Vec<AplicadaDoHub>,
+    /// As últimas ordens, da mais nova para a mais velha.
+    pub ordens: Vec<OrdemRecenteDoHub>,
+}
+
+impl PainelDaRita {
+    /// Propostas pendentes e perguntas abertas, para o item da Tela inicial.
+    #[must_use]
+    pub fn pendencias(&self) -> (usize, usize) {
+        (self.propostas.len(), self.perguntas.len())
+    }
+
+    /// Não há nada para mostrar.
+    #[must_use]
+    pub fn vazio(&self) -> bool {
+        self.perguntas.is_empty()
+            && self.propostas.is_empty()
+            && self.aplicadas.is_empty()
+            && self.ordens.is_empty()
+    }
 }
 
 /// O que o plano respondeu a uma ação.
@@ -200,4 +354,71 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn desfazer_pagamento(&mut self, a: AcaoDeDesfazer) -> Result<ResultadoDaAcao, ErroDoPlano>;
+
+    /// O que a Tela de propostas mostra (F2). O padrão é vazio: um plano sem a Rita.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para ler.
+    fn painel_da_rita(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+        let _ = hoje;
+        Ok(PainelDaRita::default())
+    }
+
+    /// Põe a ordem do campo de busca na fila da Rita e responde na hora; nunca espera o modelo.
+    /// Idempotente por [`AcaoDeOrdem::acao_id`].
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para gravar.
+    fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+
+    /// Põe na fila a resposta do usuário a uma pergunta da Rita.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para gravar.
+    fn escolher(&mut self, a: AcaoDeEscolher) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+
+    /// Aprova a proposta (a mesma operação do MCP `aplicar_proposta`, autor `hub`), uma vez só por
+    /// id de ação; recusa se a ocorrência mudou desde que a proposta nasceu.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+
+    /// Descarta a proposta (como `recusar_proposta`), uma vez só por id de ação.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn descartar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+
+    /// Desfaz uma alteração que a Rita aplicou (autor `hub` no Desfazer), uma vez só por id de
+    /// ação.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn desfazer_da_rita(
+        &mut self,
+        a: AcaoDeDesfazerDaRita,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+}
+
+fn nao_suportada() -> ResultadoDaAcao {
+    ResultadoDaAcao::Recusada {
+        motivo: MotivoDaRecusa::NaoSuportada,
+        mensagem: String::new(),
+    }
 }

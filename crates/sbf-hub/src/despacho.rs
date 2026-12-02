@@ -8,9 +8,10 @@ use serde_json::{Map, Value};
 use sbf_livro::Data;
 
 use crate::cliente::AcaoRecebida;
-use crate::formato::{brl, cortar};
+use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeInformar, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao,
+    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeOrdem,
+    AcaoDeProposta, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao,
 };
 use crate::privacidade::mascarar_texto;
 
@@ -20,6 +21,20 @@ pub const ACAO_PAGUEI: &str = "paguei";
 pub const ACAO_DESFAZER: &str = "desfazer";
 /// O `actionId` do "Não paguei" de uma ocorrência conciliada.
 pub const ACAO_NAO_PAGUEI: &str = "nao-paguei";
+
+/// O `actionId` do campo de ordem (`search`).
+pub const ACAO_ORDEM: &str = "ordem";
+/// O `actionId` do botão de uma pergunta da Rita.
+pub const ACAO_ESCOLHER: &str = "escolher";
+/// O `actionId` de Aprovar uma proposta da Rita.
+pub const ACAO_APROVAR: &str = "aprovar";
+/// O `actionId` de Descartar uma proposta da Rita.
+pub const ACAO_DESCARTAR: &str = "descartar";
+/// O `actionId` de Desfazer o que a Rita aplicou.
+pub const ACAO_DESFAZER_RITA: &str = "desfazer-rita";
+
+/// O que se responde na hora a uma ordem: o computador só a pôs na fila, a Rita atende depois.
+pub const MENSAGEM_DA_ORDEM: &str = "Recebida. A resposta da Rita aparece em Propostas.";
 
 /// O corpo do `POST .../result`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -50,6 +65,10 @@ fn texto(p: &Map<String, Value>, k: &str) -> Option<String> {
     p.get(k).and_then(Value::as_str).map(str::to_owned)
 }
 
+fn texto_de(p: &Map<String, Value>, k: &str) -> Option<String> {
+    texto(p, k)
+}
+
 /// Inteiro em centavos: o app manda número; aceita `15000` e `15000.0`, nunca fração.
 fn inteiro(p: &Map<String, Value>, k: &str) -> Option<i64> {
     let v = p.get(k)?;
@@ -74,6 +93,16 @@ fn frase_do_motivo(m: MotivoDaRecusa) -> &'static str {
         MotivoDaRecusa::DataFutura => "A data não pode ser depois de hoje",
         MotivoDaRecusa::PagamentoNaoEncontrado => "Este pagamento não existe mais",
         MotivoDaRecusa::OcorrenciaNaoEncontrada => "A ocorrência não existe mais",
+        MotivoDaRecusa::PropostaDesatualizada => {
+            "A ocorrência mudou; a proposta precisa de nova revisão"
+        }
+        MotivoDaRecusa::PropostaNaoEncontrada => "Esta proposta não existe mais",
+        MotivoDaRecusa::PropostaJaDecidida => "Isto já foi decidido",
+        MotivoDaRecusa::AlteracaoNaoEncontrada => {
+            "Esta alteração não existe mais ou já foi desfeita"
+        }
+        MotivoDaRecusa::NaoAplicavel => "O computador não conseguiu aplicar; confira na janela",
+        MotivoDaRecusa::NaoSuportada => "O computador ainda não sabe fazer isso",
     }
 }
 
@@ -94,10 +123,86 @@ fn traduzir(r: ResultadoDaAcao, padrao_ok: &str) -> Resposta {
     }
 }
 
-/// Aplica uma ação do celular no plano e diz o que responder ao Gateway.
-pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida) -> Resposta {
+/// A ordem, quando o plano a pôs na fila: a frase é sempre a mesma (nunca espera o modelo).
+fn ordem_recebida(r: ResultadoDaAcao) -> Resposta {
+    match r {
+        ResultadoDaAcao::Aplicada { .. } | ResultadoDaAcao::JaAplicada { .. } => {
+            Resposta::sim(MENSAGEM_DA_ORDEM)
+        }
+        recusada @ ResultadoDaAcao::Recusada { .. } => traduzir(recusada, MENSAGEM_DA_ORDEM),
+    }
+}
+
+/// Aplica uma ação do celular no plano e diz o que responder ao Gateway. `agora_ms` só entra
+/// quando a ação não traz o `createdAt` (o dia da ordem é o do envio, não o do processamento).
+pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) -> Resposta {
     let p = &a.params;
     match a.acao.as_str() {
+        ACAO_ORDEM => {
+            let escrito = texto(p, "query")
+                .map(|t| t.trim().to_owned())
+                .unwrap_or_default();
+            if escrito.is_empty() {
+                return Resposta::nao("Escreva ou dite o que a Rita deve fazer");
+            }
+            let acao = AcaoDeOrdem {
+                acao_id: a.id.clone(),
+                texto: escrito,
+                dia_do_envio: dia_de(a.criada_em_ms.unwrap_or(agora_ms)),
+                ocorrencia: texto_de(p, "ocorrencia").filter(|o| !o.is_empty()),
+            };
+            match plano.enfileirar_ordem(acao) {
+                Ok(r) => ordem_recebida(r),
+                Err(_) => indisponivel(),
+            }
+        }
+        ACAO_ESCOLHER => {
+            let (Some(pergunta), Some(opcao)) = (texto_de(p, "pergunta"), texto_de(p, "opcao"))
+            else {
+                return pedido_invalido();
+            };
+            let acao = AcaoDeEscolher {
+                acao_id: a.id.clone(),
+                pergunta,
+                opcao,
+                dia_do_envio: dia_de(a.criada_em_ms.unwrap_or(agora_ms)),
+            };
+            match plano.escolher(acao) {
+                Ok(r) => ordem_recebida(r),
+                Err(_) => indisponivel(),
+            }
+        }
+        ACAO_APROVAR | ACAO_DESCARTAR => {
+            let Some(proposta) = texto_de(p, "proposta") else {
+                return pedido_invalido();
+            };
+            let acao = AcaoDeProposta {
+                acao_id: a.id.clone(),
+                proposta,
+            };
+            let (resultado, padrao) = if a.acao == ACAO_APROVAR {
+                (plano.aprovar_proposta(acao), "Proposta aprovada e aplicada")
+            } else {
+                (plano.descartar_proposta(acao), "Proposta descartada")
+            };
+            match resultado {
+                Ok(r) => traduzir(r, padrao),
+                Err(_) => indisponivel(),
+            }
+        }
+        ACAO_DESFAZER_RITA => {
+            let Some(alteracao) = texto_de(p, "alteracao") else {
+                return pedido_invalido();
+            };
+            let acao = AcaoDeDesfazerDaRita {
+                acao_id: a.id.clone(),
+                alteracao,
+            };
+            match plano.desfazer_da_rita(acao) {
+                Ok(r) => traduzir(r, "Alteração desfeita"),
+                Err(_) => indisponivel(),
+            }
+        }
         ACAO_PAGUEI => {
             let (Some(ocorrencia), Some(revisao), Some(valor), Some(data)) = (
                 texto(p, "ocorrencia"),
@@ -152,7 +257,11 @@ fn indisponivel() -> Resposta {
 mod testes {
     use super::*;
     use crate::falso::{PlanoFalso, linha_de_teste};
+    use crate::plano::{AplicadaDoHub, OpcaoDoHub, PainelDaRita, PerguntaDoHub, PropostaDoHub};
     use serde_json::json;
+
+    /// 2026-12-01 12:30 em São Paulo.
+    const AGORA: i64 = 1_796_139_000_000;
 
     fn d(t: &str) -> Data {
         Data::de_iso(t).expect("data")
@@ -175,6 +284,7 @@ mod testes {
             acao: nome.to_owned(),
             params: params.as_object().cloned().unwrap_or_default(),
             duravel: true,
+            criada_em_ms: None,
         }
     }
 
@@ -191,7 +301,11 @@ mod testes {
     fn paguei_informa_o_pagamento_e_diz_o_valor() {
         let p = plano();
         let mut usado: Box<dyn PlanoDoHub> = Box::new(p.clone());
-        let r = despachar(usado.as_mut(), &paguei(&p, "a1", 15_000, "2026-12-01"));
+        let r = despachar(
+            usado.as_mut(),
+            &paguei(&p, "a1", 15_000, "2026-12-01"),
+            AGORA,
+        );
         assert_eq!(
             r,
             Resposta {
@@ -211,8 +325,8 @@ mod testes {
         let p = plano();
         let mut usado = p.clone();
         let a = paguei(&p, "a1", 15_000, "2026-12-01");
-        let primeira = despachar(&mut usado, &a);
-        let segunda = despachar(&mut usado, &a);
+        let primeira = despachar(&mut usado, &a, AGORA);
+        let segunda = despachar(&mut usado, &a, AGORA);
         assert_eq!(primeira, segunda);
         assert_eq!(p.efeitos(), 1);
         assert_eq!(p.linha("oc1").unwrap().pagamentos.len(), 1);
@@ -224,7 +338,7 @@ mod testes {
         let mut usado = p.clone();
         let mut a = paguei(&p, "a1", 15_000, "2026-12-01");
         a.params.insert("revisao".into(), json!("velha"));
-        let r = despachar(&mut usado, &a);
+        let r = despachar(&mut usado, &a, AGORA);
         assert_eq!(
             r,
             Resposta {
@@ -239,9 +353,9 @@ mod testes {
     fn valor_invalido_e_data_futura_sao_recusados() {
         let p = plano();
         let mut usado = p.clone();
-        let zero = despachar(&mut usado, &paguei(&p, "a1", 0, "2026-12-01"));
+        let zero = despachar(&mut usado, &paguei(&p, "a1", 0, "2026-12-01"), AGORA);
         assert_eq!(zero.mensagem, "Informe um valor maior que zero");
-        let futura = despachar(&mut usado, &paguei(&p, "a2", 100, "2026-12-02"));
+        let futura = despachar(&mut usado, &paguei(&p, "a2", 100, "2026-12-02"), AGORA);
         assert_eq!(futura.mensagem, "A data não pode ser depois de hoje");
         assert!(!zero.ok && !futura.ok);
     }
@@ -250,7 +364,7 @@ mod testes {
     fn valor_maior_que_o_previsto_e_aceito() {
         let p = plano();
         let mut usado = p.clone();
-        let r = despachar(&mut usado, &paguei(&p, "a1", 70_000, "2026-12-01"));
+        let r = despachar(&mut usado, &paguei(&p, "a1", 70_000, "2026-12-01"), AGORA);
         assert!(r.ok);
         assert_eq!(p.linha("oc1").unwrap().falta, 0);
     }
@@ -259,14 +373,14 @@ mod testes {
     fn desfazer_tira_um_pagamento_e_nao_paguei_de_conciliada_e_recusado() {
         let p = plano();
         let mut usado = p.clone();
-        despachar(&mut usado, &paguei(&p, "a1", 15_000, "2026-12-01"));
+        despachar(&mut usado, &paguei(&p, "a1", 15_000, "2026-12-01"), AGORA);
         let l = p.linha("oc1").unwrap();
         let desfazer = acao(
             "a2",
             "desfazer",
             &json!({"ocorrencia": "oc1", "revisao": l.revisao, "pagamento": l.pagamentos[0].id}),
         );
-        let r = despachar(&mut usado, &desfazer);
+        let r = despachar(&mut usado, &desfazer, AGORA);
         assert_eq!(
             r,
             Resposta {
@@ -283,7 +397,7 @@ mod testes {
             "nao-paguei",
             &json!({"ocorrencia": "oc1", "revisao": rev}),
         );
-        let r = despachar(&mut usado, &nao);
+        let r = despachar(&mut usado, &nao, AGORA);
         assert_eq!(
             r,
             Resposta {
@@ -302,21 +416,21 @@ mod testes {
             "paguei",
             &json!({"ocorrencia": "oc1", "revisao": "x", "valor": 100}),
         );
-        assert!(!despachar(&mut usado, &sem_data).ok);
+        assert!(!despachar(&mut usado, &sem_data, AGORA).ok);
         let sem_pagamento = acao(
             "a2",
             "desfazer",
             &json!({"ocorrencia": "oc1", "revisao": "x"}),
         );
-        assert!(!despachar(&mut usado, &sem_pagamento).ok);
+        assert!(!despachar(&mut usado, &sem_pagamento, AGORA).ok);
         let fracao = acao(
             "a3",
             "paguei",
             &json!({"ocorrencia": "oc1", "revisao": "x", "valor": 10.5, "data": "2026-12-01"}),
         );
-        assert!(!despachar(&mut usado, &fracao).ok);
+        assert!(!despachar(&mut usado, &fracao, AGORA).ok);
         let estranha = acao("a4", "apagar-tudo", &json!({}));
-        let r = despachar(&mut usado, &estranha);
+        let r = despachar(&mut usado, &estranha, AGORA);
         assert!(!r.ok);
         assert_eq!(p.efeitos(), 0);
     }
@@ -326,7 +440,7 @@ mod testes {
         let p = plano();
         p.definir_indisponivel(true);
         let mut usado = p.clone();
-        let r = despachar(&mut usado, &paguei(&p, "a1", 100, "2026-12-01"));
+        let r = despachar(&mut usado, &paguei(&p, "a1", 100, "2026-12-01"), AGORA);
         assert!(!r.ok);
         assert!(r.mensagem.contains("tente de novo"));
     }
@@ -335,5 +449,235 @@ mod testes {
     fn mensagem_do_plano_sai_mascarada() {
         let r = Resposta::nao("Recusado para Fulano PIX 12345678901) fulano@exemplo.com");
         assert_eq!(r.mensagem, "Recusado para Fulano PIX •••) •••");
+    }
+
+    fn painel() -> PainelDaRita {
+        PainelDaRita {
+            perguntas: vec![PerguntaDoHub {
+                id: "busca:o1-p1".into(),
+                texto: "Qual DigitalOcean?".into(),
+                ordem: "paguei a digitalocean".into(),
+                opcoes: vec![
+                    OpcaoDoHub {
+                        id: "oc1".into(),
+                        rotulo: "05/12 · R$ 120,00".into(),
+                    },
+                    OpcaoDoHub {
+                        id: "oc2".into(),
+                        rotulo: "10/12 · R$ 80,00".into(),
+                    },
+                ],
+            }],
+            propostas: vec![
+                PropostaDoHub {
+                    id: "prop_a".into(),
+                    descricao: "Mudar o centro para LG".into(),
+                    sugeridos: vec!["centro".into()],
+                    precisa_revisar: false,
+                    ordem: Some("paguei a digitalocean".into()),
+                },
+                PropostaDoHub {
+                    id: "prop_b".into(),
+                    descricao: "Conciliar".into(),
+                    sugeridos: vec![],
+                    precisa_revisar: true,
+                    ordem: None,
+                },
+            ],
+            aplicadas: vec![AplicadaDoHub {
+                alteracao: "alt1".into(),
+                descricao: "Pagamento informado".into(),
+            }],
+            ordens: vec![],
+        }
+    }
+
+    fn com_painel() -> (PlanoFalso, PlanoFalso) {
+        let p = plano();
+        p.definir_painel(painel());
+        let usado = p.clone();
+        (p, usado)
+    }
+
+    #[test]
+    fn a_ordem_enfileira_e_responde_na_hora_com_o_dia_do_envio_em_sao_paulo() {
+        let p = plano();
+        let mut usado = p.clone();
+        let mut a = acao(
+            "act-1",
+            "ordem",
+            &json!({"query": "  Paguei a diarista Josi ", "ocorrencia": "oc1"}),
+        );
+        // 2026-12-02T01:30:00Z = 01/12 22:30 em São Paulo: o dia do envio ainda é 01/12.
+        a.criada_em_ms = Some(1_796_175_000_000);
+        let r = despachar(&mut usado, &a, AGORA + 3 * 86_400_000);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: true,
+                mensagem: "Recebida. A resposta da Rita aparece em Propostas.".to_owned()
+            }
+        );
+        let ordens = p.ordens();
+        assert_eq!(ordens.len(), 1);
+        assert_eq!(ordens[0].acao_id, "act-1");
+        assert_eq!(ordens[0].texto, "Paguei a diarista Josi");
+        assert_eq!(ordens[0].dia_do_envio, d("2026-12-01"));
+        assert_eq!(ordens[0].ocorrencia.as_deref(), Some("oc1"));
+        // A mesma ação outra vez: a mesma resposta, uma ordem só.
+        assert_eq!(despachar(&mut usado, &a, AGORA), r);
+        assert_eq!(p.ordens().len(), 1);
+    }
+
+    #[test]
+    fn sem_created_at_o_dia_e_o_do_relogio_e_ordem_vazia_ou_plano_fora_recusam() {
+        let p = plano();
+        let mut usado = p.clone();
+        let r = despachar(
+            &mut usado,
+            &acao("a1", "ordem", &json!({"query": "paguei"})),
+            AGORA,
+        );
+        assert!(r.ok);
+        assert_eq!(p.ordens()[0].dia_do_envio, d("2026-12-01"));
+        assert_eq!(p.ordens()[0].ocorrencia, None);
+        let vazia = despachar(
+            &mut usado,
+            &acao("a2", "ordem", &json!({"query": "   "})),
+            AGORA,
+        );
+        assert!(!vazia.ok);
+        let sem = despachar(&mut usado, &acao("a3", "ordem", &json!({})), AGORA);
+        assert!(!sem.ok);
+        p.definir_indisponivel(true);
+        let fora = despachar(
+            &mut usado,
+            &acao("a4", "ordem", &json!({"query": "x"})),
+            AGORA,
+        );
+        assert!(!fora.ok);
+        assert_eq!(p.ordens().len(), 1);
+    }
+
+    #[test]
+    fn escolher_enfileira_uma_resposta_e_a_segunda_escolha_da_mesma_pergunta_e_recusada() {
+        let (p, mut usado) = com_painel();
+        let a = acao(
+            "e1",
+            "escolher",
+            &json!({"pergunta": "busca:o1-p1", "opcao": "oc1"}),
+        );
+        let r = despachar(&mut usado, &a, AGORA);
+        assert!(r.ok, "{r:?}");
+        assert_eq!(r.mensagem, MENSAGEM_DA_ORDEM);
+        assert_eq!(p.escolhas().len(), 1);
+        assert_eq!(
+            despachar(&mut usado, &a, AGORA),
+            r,
+            "mesmo id: mesma resposta"
+        );
+        let outra = acao(
+            "e2",
+            "escolher",
+            &json!({"pergunta": "busca:o1-p1", "opcao": "oc2"}),
+        );
+        assert!(!despachar(&mut usado, &outra, AGORA).ok, "só aquele");
+        assert_eq!(p.escolhas().len(), 1);
+        let incompleta = acao("e3", "escolher", &json!({"pergunta": "x"}));
+        assert!(!despachar(&mut usado, &incompleta, AGORA).ok);
+    }
+
+    #[test]
+    fn aprovar_aplica_uma_vez_e_descartar_encerra() {
+        let (p, mut usado) = com_painel();
+        let a = acao("p1", "aprovar", &json!({"proposta": "prop_a"}));
+        let r = despachar(&mut usado, &a, AGORA);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: true,
+                mensagem: "Proposta aprovada e aplicada".to_owned()
+            }
+        );
+        let de_novo = despachar(&mut usado, &a, AGORA);
+        assert_eq!(de_novo, r);
+        assert_eq!(p.efeitos_da_rita(), 1, "um efeito só");
+        assert!(p.painel().propostas.iter().all(|x| x.id != "prop_a"));
+
+        let d1 = acao("p2", "descartar", &json!({"proposta": "prop_b"}));
+        let r = despachar(&mut usado, &d1, AGORA);
+        assert_eq!(r.mensagem, "Proposta descartada");
+        assert!(r.ok);
+        assert_eq!(p.efeitos_da_rita(), 2);
+        let inexistente = acao("p3", "aprovar", &json!({"proposta": "prop_z"}));
+        let r = despachar(&mut usado, &inexistente, AGORA);
+        assert!(!r.ok);
+        assert_eq!(r.mensagem, "Esta proposta não existe mais");
+    }
+
+    #[test]
+    fn proposta_com_a_ocorrencia_mudada_nao_aplica_e_diz_que_precisa_revisar() {
+        let (p, mut usado) = com_painel();
+        let a = acao("p1", "aprovar", &json!({"proposta": "prop_b"}));
+        let r = despachar(&mut usado, &a, AGORA);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: false,
+                mensagem: "A ocorrência mudou; a proposta precisa de nova revisão".to_owned()
+            }
+        );
+        assert_eq!(p.efeitos_da_rita(), 0);
+        assert!(p.painel().propostas.iter().any(|x| x.id == "prop_b"));
+    }
+
+    #[test]
+    fn desfazer_da_rita_tira_a_alteracao_uma_vez() {
+        let (p, mut usado) = com_painel();
+        let a = acao("d1", "desfazer-rita", &json!({"alteracao": "alt1"}));
+        let r = despachar(&mut usado, &a, AGORA);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: true,
+                mensagem: "Alteração desfeita".to_owned()
+            }
+        );
+        assert_eq!(despachar(&mut usado, &a, AGORA), r);
+        assert_eq!(p.efeitos_da_rita(), 1);
+        let outra = acao("d2", "desfazer-rita", &json!({"alteracao": "alt1"}));
+        assert!(!despachar(&mut usado, &outra, AGORA).ok);
+        let sem = acao("d3", "desfazer-rita", &json!({}));
+        assert!(!despachar(&mut usado, &sem, AGORA).ok);
+    }
+
+    #[test]
+    fn as_acoes_da_rita_num_plano_sem_a_rita_dizem_que_nao_sabem() {
+        struct SemRita(PlanoFalso);
+        impl PlanoDoHub for SemRita {
+            fn visao(&self, h: Data) -> Result<crate::plano::VisaoDoCiclo, crate::ErroDoPlano> {
+                self.0.visao(h)
+            }
+            fn informar_pagamento(
+                &mut self,
+                a: AcaoDeInformar,
+            ) -> Result<ResultadoDaAcao, crate::ErroDoPlano> {
+                self.0.informar_pagamento(a)
+            }
+            fn desfazer_pagamento(
+                &mut self,
+                a: AcaoDeDesfazer,
+            ) -> Result<ResultadoDaAcao, crate::ErroDoPlano> {
+                self.0.desfazer_pagamento(a)
+            }
+        }
+        let mut usado = SemRita(plano());
+        let r = despachar(
+            &mut usado,
+            &acao("a1", "ordem", &json!({"query": "x"})),
+            AGORA,
+        );
+        assert!(!r.ok);
+        assert_eq!(r.mensagem, "O computador ainda não sabe fazer isso");
     }
 }
