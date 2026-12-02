@@ -9,7 +9,11 @@ fn distancia(a: &[char], b: &[char]) -> usize {
         let mut atual = vec![i + 1];
         for (j, cb) in b.iter().enumerate() {
             let custo = usize::from(ca != cb);
-            atual.push((anterior[j] + custo).min(anterior[j + 1] + 1).min(atual[j] + 1));
+            atual.push(
+                (anterior[j] + custo)
+                    .min(anterior[j + 1] + 1)
+                    .min(atual[j] + 1),
+            );
         }
         anterior = atual;
     }
@@ -46,7 +50,9 @@ pub(crate) fn similaridade(a: &str, b: &str) -> u8 {
     if sa == sb {
         return 95;
     }
-    if format!(" {na} ").contains(&format!(" {nb} ")) || format!(" {nb} ").contains(&format!(" {na} ")) {
+    if format!(" {na} ").contains(&format!(" {nb} "))
+        || format!(" {nb} ").contains(&format!(" {na} "))
+    {
         return 90;
     }
     let (ca, cb): (Vec<char>, Vec<char>) = (sa.chars().collect(), sb.chars().collect());
@@ -54,7 +60,11 @@ pub(crate) fn similaridade(a: &str, b: &str) -> u8 {
         return 80;
     }
     let (ta, tb): (Vec<&str>, Vec<&str>) = (na.split(' ').collect(), nb.split(' ').collect());
-    let (menor, maior) = if ta.len() <= tb.len() { (&ta, &tb) } else { (&tb, &ta) };
+    let (menor, maior) = if ta.len() <= tb.len() {
+        (&ta, &tb)
+    } else {
+        (&tb, &ta)
+    };
     let acertos = menor
         .iter()
         .filter(|t| maior.iter().any(|u| parecidos(t, u)))

@@ -27,9 +27,8 @@ static EMAIL: LazyLock<Regex> =
 static TELEFONE: LazyLock<Regex> =
     LazyLock::new(|| re(r"(?:\+55\s?)?\(?\b\d{2}\)?\s?9?\d{4}-\d{4}\b"));
 /// Agência e conta depois da palavra que as nomeia ("agência 1234", "conta 12345-6").
-static AGENCIA: LazyLock<Regex> = LazyLock::new(|| {
-    re(r"(?i)\b(ag[eê]ncia|ag\.?)\s*(?:n[ºo°.]\s*)?[:\-]?\s*\d[\d.\-]{2,}\d")
-});
+static AGENCIA: LazyLock<Regex> =
+    LazyLock::new(|| re(r"(?i)\b(ag[eê]ncia|ag\.?)\s*(?:n[ºo°.]\s*)?[:\-]?\s*\d[\d.\-]{2,}\d"));
 static CONTA: LazyLock<Regex> = LazyLock::new(|| {
     re(
         r"(?i)\b(conta(?:\s+corrente|\s+poupan[cç]a)?|c/c|cc)\b\s*(?:n[ºo°.]\s*)?[:\-]?\s*\d[\d.\-]{2,}\d",
@@ -121,7 +120,10 @@ mod testes {
 
     #[test]
     fn cpf_formatado_e_sem_formato() {
-        assert_eq!(mascarar("Pix para 123.456.789-09 hoje"), "Pix para [CPF] hoje");
+        assert_eq!(
+            mascarar("Pix para 123.456.789-09 hoje"),
+            "Pix para [CPF] hoje"
+        );
         assert_eq!(mascarar("cpf 12345678909."), "cpf [CPF].");
     }
 
@@ -154,7 +156,10 @@ mod testes {
             mascarar("agência 1234 conta 56789-0"),
             "agência [AGENCIA] conta [CONTA]"
         );
-        assert_eq!(mascarar("Ag.: 0001 C/C 123456-7"), "Ag. [AGENCIA] C/C [CONTA]");
+        assert_eq!(
+            mascarar("Ag.: 0001 C/C 123456-7"),
+            "Ag. [AGENCIA] C/C [CONTA]"
+        );
         assert_eq!(mascarar("1234/56789-0"), "[CONTA]");
     }
 

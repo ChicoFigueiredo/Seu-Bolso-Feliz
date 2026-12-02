@@ -367,7 +367,10 @@ mod testes {
     #[test]
     fn as_definicoes_sao_a_lista_fechada_mais_perguntar() {
         let nomes: Vec<String> = definicoes().into_iter().map(|d| d.nome).collect();
-        let mut esperado: Vec<String> = FERRAMENTAS_DA_ORDEM.iter().map(|s| (*s).to_owned()).collect();
+        let mut esperado: Vec<String> = FERRAMENTAS_DA_ORDEM
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
         esperado.push(PERGUNTAR.to_owned());
         assert_eq!(nomes, esperado);
     }
@@ -387,7 +390,15 @@ mod testes {
             );
             assert!(aplica || propoe || le, "{n} não está na tabela da D15");
         }
-        for proibida in ["conciliar", "criar_compromisso", "ativar_regra", "aplicar_alteracao", "aprovar_proposta", "aplicar_proposta", "desfazer"] {
+        for proibida in [
+            "conciliar",
+            "criar_compromisso",
+            "ativar_regra",
+            "aplicar_alteracao",
+            "aprovar_proposta",
+            "aplicar_proposta",
+            "desfazer",
+        ] {
             assert!(!FERRAMENTAS_DA_ORDEM.contains(&proibida));
         }
     }

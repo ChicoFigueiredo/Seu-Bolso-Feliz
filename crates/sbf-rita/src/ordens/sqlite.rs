@@ -89,9 +89,7 @@ impl<'a> FerramentasSqlite<'a> {
     }
 
     fn visao(&self, hoje: Data) -> Result<VisaoDoPlano, String> {
-        self.plano
-            .visao_para_o_hub(hoje)
-            .map_err(|e| e.to_string())
+        self.plano.visao_para_o_hub(hoje).map_err(|e| e.to_string())
     }
 
     fn achar(&self, id: &str, hoje: Data) -> Result<OcorrenciaDoHub, String> {
@@ -482,7 +480,10 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             ),
             EscopoDoCentro::DaquiParaAFrente => (
                 Escopo::DaquiEmDiante(id.competencia),
-                format!("desta ocorrência em diante (a partir de {})", id.competencia),
+                format!(
+                    "desta ocorrência em diante (a partir de {})",
+                    id.competencia
+                ),
             ),
         };
         let alt = Alteracao::Editar {

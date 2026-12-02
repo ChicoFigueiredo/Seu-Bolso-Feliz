@@ -129,7 +129,9 @@ fn centavos_do(args: &Value, chave: &str) -> Result<Option<Centavos>, String> {
         None | Some(Value::Null) => Ok(None),
         Some(v) => match v.as_i64() {
             Some(n) if (1..=100_000_000_000).contains(&n) => Ok(Some(Centavos(n))),
-            _ => Err(format!("`{chave}` deve ser um inteiro de centavos maior que zero")),
+            _ => Err(format!(
+                "`{chave}` deve ser um inteiro de centavos maior que zero"
+            )),
         },
     }
 }
@@ -242,9 +244,16 @@ impl<'a> Despacho<'a> {
             "valores": "em centavos",
         });
         if achados.is_empty() {
-            v["aviso"] = json!("nenhum compromisso parecido: se a ordem é um pagamento, pode ser um compromisso avulso (`propor_compromisso_avulso`)");
-        } else if abertas_do_melhor >= 2 && self.escolha().is_none() && self.ordem.ocorrencia.is_none() {
-            v["ambiguidade"] = json!("há mais de uma ocorrência aberta para esse nome: não aplique nem proponha; chame `perguntar` com uma opção por candidato (id = id da ocorrência; rótulo = vencimento e valor)");
+            v["aviso"] = json!(
+                "nenhum compromisso parecido: se a ordem é um pagamento, pode ser um compromisso avulso (`propor_compromisso_avulso`)"
+            );
+        } else if abertas_do_melhor >= 2
+            && self.escolha().is_none()
+            && self.ordem.ocorrencia.is_none()
+        {
+            v["ambiguidade"] = json!(
+                "há mais de uma ocorrência aberta para esse nome: não aplique nem proponha; chame `perguntar` com uma opção por candidato (id = id da ocorrência; rótulo = vencimento e valor)"
+            );
         }
         Ok(ok(&v))
     }
@@ -365,11 +374,14 @@ impl<'a> Despacho<'a> {
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());
         }
-        let a = self
-            .ferramentas
-            .informar_pagamento(&self.ordem.id, &id, valor, quando, self.hoje)?;
+        let a =
+            self.ferramentas
+                .informar_pagamento(&self.ordem.id, &id, valor, quando, self.hoje)?;
         if let Some(alteracao_id) = &a.alteracao_id
-            && !self.aplicadas.iter().any(|x| &x.alteracao_id == alteracao_id)
+            && !self
+                .aplicadas
+                .iter()
+                .any(|x| &x.alteracao_id == alteracao_id)
         {
             self.aplicadas.push(Aplicada {
                 alteracao_id: alteracao_id.clone(),
@@ -398,11 +410,14 @@ impl<'a> Despacho<'a> {
             .cloned()
             .unwrap_or_else(|| "Comprovante enviado pelo celular".to_owned());
         let quando = doc.campos.get("data").and_then(|d| Data::de_iso(d));
-        let a = self
-            .ferramentas
-            .vincular_documento(&self.ordem.id, &id, &doc.sha256, &nome, quando)?;
+        let a =
+            self.ferramentas
+                .vincular_documento(&self.ordem.id, &id, &doc.sha256, &nome, quando)?;
         if let Some(alteracao_id) = &a.alteracao_id
-            && !self.aplicadas.iter().any(|x| &x.alteracao_id == alteracao_id)
+            && !self
+                .aplicadas
+                .iter()
+                .any(|x| &x.alteracao_id == alteracao_id)
         {
             self.aplicadas.push(Aplicada {
                 alteracao_id: alteracao_id.clone(),
@@ -508,7 +523,9 @@ impl<'a> Despacho<'a> {
         let escopo = match args.get("escopo").and_then(Value::as_str) {
             None | Some("so_a_ocorrencia") => EscopoDoCentro::SoAOcorrencia,
             Some("daqui_para_a_frente") => EscopoDoCentro::DaquiParaAFrente,
-            Some(_) => return Err("`escopo` deve ser so_a_ocorrencia ou daqui_para_a_frente".to_owned()),
+            Some(_) => {
+                return Err("`escopo` deve ser so_a_ocorrencia ou daqui_para_a_frente".to_owned());
+            }
         };
         if let Err(s) = self.conferir_ambiguidade(&id) {
             return Ok(s);
@@ -536,9 +553,9 @@ impl<'a> Despacho<'a> {
                 recusada: false,
             });
         };
-        let p = self
-            .ferramentas
-            .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico, escopo)?;
+        let p =
+            self.ferramentas
+                .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico, escopo)?;
         let sugeridos = self.sugeridos(&[("centro", Some(&canonico))]);
         Ok(self.registrar_proposta(p.proposta_id, p.descricao, sugeridos))
     }

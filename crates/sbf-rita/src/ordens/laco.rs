@@ -311,7 +311,9 @@ pub fn processar(
         falha.as_ref(),
         &mascarar(ultimo_texto.trim()),
     );
-    let ultimo = provedores.elos().get(uso.elo.min(provedores.elos().len().saturating_sub(1)));
+    let ultimo = provedores
+        .elos()
+        .get(uso.elo.min(provedores.elos().len().saturating_sub(1)));
     Ok(RespostaDaOrdem {
         mensagem,
         aplicadas,
@@ -344,8 +346,14 @@ fn montar_mensagem(
 ) -> String {
     let mut partes: Vec<String> = Vec::new();
     if !aplicadas.is_empty() {
-        let itens: Vec<String> = aplicadas.iter().map(|a| format!("- {}", a.descricao)).collect();
-        partes.push(format!("Apliquei (dá para desfazer):\n{}", itens.join("\n")));
+        let itens: Vec<String> = aplicadas
+            .iter()
+            .map(|a| format!("- {}", a.descricao))
+            .collect();
+        partes.push(format!(
+            "Apliquei (dá para desfazer):\n{}",
+            itens.join("\n")
+        ));
     }
     if !propostas.is_empty() {
         let itens: Vec<String> = propostas
@@ -354,7 +362,11 @@ fn montar_mensagem(
                 if p.sugeridos.is_empty() {
                     format!("- {}", p.descricao)
                 } else {
-                    format!("- {} (sugerido por mim: {})", p.descricao, p.sugeridos.join(", "))
+                    format!(
+                        "- {} (sugerido por mim: {})",
+                        p.descricao,
+                        p.sugeridos.join(", ")
+                    )
                 }
             })
             .collect();
