@@ -445,6 +445,156 @@ fn pausar_retomar_cancelar_excecao_e_exclusao_aplicam_com_autor_mcp_e_desfazem()
     assert!(h.iter().filter(|e| e.autor != Autor::Mcp).count() == 1);
 }
 
+// ------------------------------------------------------------------------ pagamentos informados
+
+fn pedido_de_pagamento(
+    c: &Cenario,
+    mes: &str,
+    valor: i64,
+    data: Option<&str>,
+) -> PedidoDeInformarPagamento {
+    PedidoDeInformarPagamento {
+        id_ocorrencia: format!("{}:{mes}", c.rec),
+        valor_centavos: valor,
+        data: data.map(str::to_owned),
+    }
+}
+
+fn pagos(c: &Cenario, mes: Competencia) -> Option<i64> {
+    c.servico()
+        .proximas(
+            &c.rec,
+            mes,
+            1,
+            Data {
+                ano: 2026,
+                mes: 11,
+                dia: 16,
+            },
+        )
+        .unwrap()
+        .first()
+        .and_then(|o| o.pago_informado.map(|v| v.0))
+}
+
+#[test]
+fn informar_pagamento_soma_desfazer_pagamento_tira_so_um_e_desfazer_volta() {
+    let c = cenario();
+    let p = c.plano();
+    let a = p
+        .informar_pagamento(&pedido_de_pagamento(
+            &c,
+            "2026-11",
+            40_000,
+            Some("2026-11-10"),
+        ))
+        .unwrap();
+    assert_eq!(a["aplicado"], true);
+    p.informar_pagamento(&pedido_de_pagamento(&c, "2026-11", 30_000, None))
+        .unwrap();
+    assert_eq!(pagos(&c, comp(2026, 11)), Some(70_000));
+    let h = c.historico();
+    assert_eq!(h[0].autor, Autor::Mcp);
+
+    // A resposta traz os pagamentos com id; desfazer_pagamento tira só o escolhido.
+    let lista = a["pagamentos_informados"].as_array().unwrap();
+    let primeiro = lista[0]["id"].as_str().unwrap().to_owned();
+    let r = p
+        .desfazer_pagamento(&PedidoDeDesfazerPagamento {
+            id_pagamento: primeiro,
+        })
+        .unwrap();
+    assert_eq!(r["pagamentos_informados"].as_array().unwrap().len(), 1);
+    assert_eq!(pagos(&c, comp(2026, 11)), Some(30_000));
+
+    // O `desfazer` do MCP devolve o pagamento que foi tirado.
+    p.desfazer(&PedidoDeDesfazer::default()).unwrap();
+    assert_eq!(pagos(&c, comp(2026, 11)), Some(70_000));
+}
+
+#[test]
+fn informar_pagamento_recusa_valor_invalido_data_futura_e_pagamento_inexistente() {
+    let c = cenario();
+    let p = c.plano();
+    assert!(
+        p.informar_pagamento(&pedido_de_pagamento(&c, "2026-11", 0, None))
+            .is_err()
+    );
+    assert!(
+        p.informar_pagamento(&pedido_de_pagamento(&c, "2026-11", -5, None))
+            .is_err()
+    );
+    assert!(
+        p.informar_pagamento(&pedido_de_pagamento(&c, "2026-11", 100, Some("2026-11-17")))
+            .is_err()
+    );
+    assert!(
+        p.desfazer_pagamento(&PedidoDeDesfazerPagamento {
+            id_pagamento: "nao-existe".into()
+        })
+        .is_err()
+    );
+    assert_eq!(pagos(&c, comp(2026, 11)), None);
+}
+
+#[test]
+fn a_ferramenta_excecao_com_pago_informado_vira_um_pagamento_informado() {
+    let c = cenario();
+    let p = c.plano();
+    p.aplicar(
+        "excecao",
+        &EntradaDeAlteracao::Excecao(PedidoDeExcecao {
+            id_ocorrencia: format!("{}:2026-11", c.rec),
+            acao: "pago_informado".into(),
+            nova_data: None,
+            motivo: None,
+            valor_centavos: Some(50_000),
+            data: Some("2026-11-12".into()),
+        }),
+    )
+    .unwrap();
+    p.aplicar(
+        "excecao",
+        &EntradaDeAlteracao::Excecao(PedidoDeExcecao {
+            id_ocorrencia: format!("{}:2026-11", c.rec),
+            acao: "pago_informado".into(),
+            nova_data: None,
+            motivo: None,
+            valor_centavos: Some(25_000),
+            data: None,
+        }),
+    )
+    .unwrap();
+    // Antes o segundo substituía o primeiro; agora soma.
+    assert_eq!(pagos(&c, comp(2026, 11)), Some(75_000));
+    // Nenhuma exceção pago_informado foi gravada.
+    assert!(
+        c.servico()
+            .excecoes_do_recorrente(&c.rec)
+            .unwrap()
+            .iter()
+            .all(|e| !matches!(e.excecao, sbf_planejamento::Excecao::PagoInformado { .. }))
+    );
+}
+
+#[test]
+fn obter_compromisso_lista_os_pagamentos_informados_com_id() {
+    let c = cenario();
+    let p = c.plano();
+    p.informar_pagamento(&pedido_de_pagamento(&c, "2026-11", 40_000, None))
+        .unwrap();
+    let v = p
+        .obter_compromisso(&PedidoDeCompromisso {
+            id_ocorrencia: format!("{}:2026-11", c.rec),
+            proximas: Some(2),
+        })
+        .unwrap();
+    let lista = &v["pagamentos_informados"][0];
+    assert_eq!(lista["ocorrencia"], format!("{}:2026-11", c.rec));
+    assert_eq!(lista["pagamentos"][0]["valor_centavos"], 40_000);
+    assert!(lista["pagamentos"][0]["id"].as_str().is_some());
+}
+
 // ------------------------------------------------------------------------ conciliar
 
 #[test]

@@ -26,6 +26,7 @@ sbf-rita = { path = "../sbf-rita" }
 sbf-pontos = { path = "../sbf-pontos" }
 sbf-ia = { path = "../sbf-ia" }
 sbf-worker = { path = "../sbf-worker" }
+sbf-hub = { path = "../sbf-hub" }
 sbf-mensageiros = { path = "../sbf-mensageiros" }
 sbf-telegram = { path = "../sbf-telegram" }
 sbf-gmail = { path = "../sbf-gmail" }

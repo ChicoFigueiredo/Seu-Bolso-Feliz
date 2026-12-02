@@ -64,6 +64,8 @@ pub struct EstadoDoWorker {
     pub gmail_contas_vencidas: u32,
     /// Falhas desde que subiu.
     pub falhas: u32,
+    /// A ponte com o Chico Hub (`None`: o worker não a conhece, como num estado antigo).
+    pub hub: Option<sbf_hub::EstadoDaPonte>,
 }
 
 /// Escreve `bytes` em `caminho` por arquivo temporário e renomeação.

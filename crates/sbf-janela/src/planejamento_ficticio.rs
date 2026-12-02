@@ -18,9 +18,9 @@ use sbf_planejamento::{
     DocumentoVinculado, EntradaDoHistorico, ErroDoPlanejamento, EstadoDaOcorrencia,
     EstadoDaProposta, Excecao, ExcecaoGravada, Exclusao, Filtro, Fonte, Frequencia, Grupo,
     HORIZONTE_MESES, IdOcorrencia, MovimentoCandidato, MovimentoDoExtrato, Natureza, Ocorrencia,
-    OrigemImportada, ParDeConta, Pausa, Periodo, Planejamento, Prazo, Proposta, Recibo, Recorrente,
-    Resultado, Resumo, Rubrica, Saldo, Sentido, Simulacao, TipoDeDocumento, TipoDeRubrica,
-    TotaisDoMes, Versao,
+    OrigemDoPagamento, OrigemImportada, PagamentoInformado, ParDeConta, Pausa, Periodo,
+    Planejamento, Prazo, Proposta, Recibo, Recorrente, Resultado, Resumo, Rubrica, Saldo, Sentido,
+    Simulacao, TipoDeDocumento, TipoDeRubrica, TotaisDoMes, Versao,
 };
 
 /// Depois deste ponto, a data de "hoje" da demonstração. A janela passa `hoje` em toda
@@ -33,6 +33,8 @@ pub struct PlanejamentoFicticio {
     grupos: Vec<Grupo>,
     excecoes: Vec<ExcecaoGravada>,
     conciliacoes: Vec<Conciliacao>,
+    /// Os pagamentos informados (D6): o pago informado é a soma dos vivos.
+    pagamentos: Vec<PagamentoInformado>,
     /// Os pares (ocorrência, movimento) cuja conciliação foi desfeita alguma vez: uma regra
     /// não os refaz sozinha.
     desfeitas: Vec<(IdOcorrencia, String)>,
@@ -108,6 +110,7 @@ impl PlanejamentoFicticio {
             grupos,
             excecoes: Vec::new(),
             conciliacoes: Vec::new(),
+            pagamentos: Vec::new(),
             desfeitas: Vec::new(),
             automaticas: Vec::new(),
             propostas: Vec::new(),
@@ -728,16 +731,17 @@ impl PlanejamentoFicticio {
                         confirmada: !sugestao,
                     });
                 } else {
-                    self.excecoes.push(ExcecaoGravada {
-                        id: format!("exc_semente_{n}"),
+                    self.pagamentos.push(PagamentoInformado {
+                        id: format!("pag_semente_{n}"),
                         ocorrencia: oc.id.clone(),
-                        excecao: Excecao::PagoInformado {
-                            valor,
-                            data: Some(oc.vencimento),
-                        },
-                        quando: self.agora(),
+                        valor,
+                        data: oc.vencimento,
+                        prova: None,
+                        ordem: None,
+                        origem: OrigemDoPagamento::Manual,
                         autor: Autor::Usuario,
-                        desfeita: false,
+                        criado_em: self.agora(),
+                        desfeito: false,
                     });
                 }
             }
@@ -885,7 +889,15 @@ impl PlanejamentoFicticio {
         {
             previsto = Some(seguido);
         }
-        let mut pago_informado = None;
+        let pago_informado = {
+            let vivos: Vec<Centavos> = self
+                .pagamentos
+                .iter()
+                .filter(|p| !p.desfeito && p.ocorrencia == id)
+                .map(|p| p.valor)
+                .collect();
+            (!vivos.is_empty()).then(|| vivos.iter().copied().sum::<Centavos>())
+        };
         let mut adiada = false;
         let mut dispensada = false;
         for e in self.excecoes_de(&id) {
@@ -898,7 +910,8 @@ impl PlanejamentoFicticio {
                 }
                 Excecao::Dispensar { .. } => dispensada = true,
                 Excecao::ValorSoDesteMes { valor } => previsto = Some(*valor),
-                Excecao::PagoInformado { valor, .. } => pago_informado = Some(*valor),
+                // Legado: o pago informado agora vem dos pagamentos.
+                Excecao::PagoInformado { .. } => {}
                 // O conjunto fictício não tem modelos: não há cálculo a ajustar.
                 Excecao::QuantidadeSoDesteMes { .. } => {}
             }
@@ -929,10 +942,15 @@ impl PlanejamentoFicticio {
                 EstadoDaOcorrencia::SuprimidaPorPausa
             }
         } else {
-            let pago = conciliado.or(pago_informado);
+            // O que conta como pago é o maior entre o informado e o conciliado (D7).
+            let pago = match (pago_informado, conciliado) {
+                (Some(i), Some(c)) => Some(i.max(c)),
+                (i, c) => i.or(c),
+            };
+            let banco_cobre = conciliado.is_some_and(|c| previsto.is_none_or(|prev| c >= prev));
             match (pago, previsto) {
                 (Some(p), Some(prev)) if p < prev => EstadoDaOcorrencia::Parcial,
-                (Some(_), _) if conciliado.is_some() => EstadoDaOcorrencia::Conciliada,
+                (Some(_), _) if banco_cobre => EstadoDaOcorrencia::Conciliada,
                 (Some(_), _) => EstadoDaOcorrencia::PagoInformado,
                 (None, _) if adiada && vencimento >= hoje => EstadoDaOcorrencia::Adiada,
                 (None, _) if vencimento < hoje => EstadoDaOcorrencia::EmAtraso,
@@ -1051,12 +1069,9 @@ impl PlanejamentoFicticio {
         ok && busca_ok
     }
 
+    /// A mesma regra do motor (D7): `max(0, previsto − max(informado, conciliado))`.
     fn falta_de(o: &Ocorrencia) -> Centavos {
-        match (o.previsto, o.estado) {
-            (_, EstadoDaOcorrencia::Dispensada) => Centavos::ZERO,
-            (Some(p), _) => (p - o.conciliado.or(o.pago_informado).unwrap_or_default()).ou_zero(),
-            (None, _) => Centavos::ZERO,
-        }
+        o.falta().unwrap_or_default()
     }
 
     fn resumo(&self, linhas: &[Ocorrencia], atrasadas: &[Ocorrencia], hoje: Data) -> Resumo {
@@ -1079,7 +1094,7 @@ impl PlanejamentoFicticio {
             } else if o.certeza == Certeza::Estimado {
                 estimados += 1;
             }
-            if o.previsto.is_none() || (o.pago_informado.is_some() && o.conciliado.is_none()) {
+            if o.previsto.is_none() || o.a_conferir().0 > 0 {
                 r.a_conferir += 1;
             }
             match o.natureza {
@@ -1542,6 +1557,15 @@ impl Planejamento for PlanejamentoFicticio {
             .cloned()
             .collect())
     }
+
+    fn pagamentos_informados(&self, o: &IdOcorrencia) -> Resultado<Vec<PagamentoInformado>> {
+        Ok(self
+            .pagamentos
+            .iter()
+            .filter(|p| !p.desfeito && p.ocorrencia == *o)
+            .cloned()
+            .collect())
+    }
 }
 
 fn alvo_da(a: &Alteracao) -> Option<String> {
@@ -1555,10 +1579,13 @@ fn alvo_da(a: &Alteracao) -> Option<String> {
         | Alteracao::Arquivar { recorrente, .. }
         | Alteracao::Renomear { recorrente, .. }
         | Alteracao::Mover { recorrente, .. } => Some(recorrente.clone()),
-        Alteracao::Excecao { ocorrencia, .. } => Some(ocorrencia.recorrente.clone()),
+        Alteracao::Excecao { ocorrencia, .. } | Alteracao::InformarPagamento { ocorrencia, .. } => {
+            Some(ocorrencia.recorrente.clone())
+        }
         Alteracao::Conciliar { conciliacao } => Some(conciliacao.ocorrencia.recorrente.clone()),
         Alteracao::Desconciliar { ocorrencia, .. } => Some(ocorrencia.recorrente.clone()),
         Alteracao::CriarRecorrente { .. }
+        | Alteracao::DesfazerPagamento { .. }
         | Alteracao::DesfazerExcecao { .. }
         | Alteracao::CriarGrupo { .. }
         | Alteracao::DefinirComposicao { .. }
@@ -1584,7 +1611,9 @@ fn comp_da(a: &Alteracao) -> Option<Competencia> {
         Alteracao::Pausar { desde, .. }
         | Alteracao::Retomar { desde, .. }
         | Alteracao::Cancelar { desde, .. } => Some(*desde),
-        Alteracao::Excecao { ocorrencia, .. } => Some(ocorrencia.competencia),
+        Alteracao::Excecao { ocorrencia, .. } | Alteracao::InformarPagamento { ocorrencia, .. } => {
+            Some(ocorrencia.competencia)
+        }
         Alteracao::Conciliar { conciliacao } => Some(conciliacao.ocorrencia.competencia),
         _ => None,
     }
@@ -1821,6 +1850,11 @@ impl PlanejamentoFicticio {
                         "o conjunto fictício não tem modelos de compromisso".into(),
                     ));
                 }
+                if matches!(excecao, Excecao::PagoInformado { .. }) {
+                    return Err(ErroDoPlanejamento::Invalida(
+                        "o pago informado agora soma pagamentos: use InformarPagamento".into(),
+                    ));
+                }
                 self.substituir_excecao(ocorrencia.clone(), excecao.clone(), autor.clone());
                 self.recorrentes[i].versao_do_registro += 1;
                 let texto = match excecao {
@@ -1834,6 +1868,91 @@ impl PlanejamentoFicticio {
                     autor,
                     &rec,
                     format!("{texto} {}.", ocorrencia.competencia),
+                    &alt,
+                ))
+            }
+            Alteracao::InformarPagamento {
+                ocorrencia,
+                valor,
+                data,
+                prova,
+                ordem,
+                origem,
+            } => {
+                if valor.0 <= 0 {
+                    return Err(ErroDoPlanejamento::Invalida(
+                        "o valor do pagamento tem de ser maior que zero".into(),
+                    ));
+                }
+                let rec = ocorrencia.recorrente.clone();
+                let i = self
+                    .recorrentes
+                    .iter()
+                    .position(|r| r.id == rec)
+                    .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(rec.clone()))?;
+                if Self::gera(&self.recorrentes[i], ocorrencia.competencia)
+                    .is_none_or(|(parcela, _)| parcela != ocorrencia.parcela)
+                {
+                    return Err(ErroDoPlanejamento::Invalida(
+                        "essa ocorrência não existe".into(),
+                    ));
+                }
+                // A mesma prova na mesma ocorrência não conta duas vezes.
+                if let Some(p) = prova.as_ref().filter(|p| !p.trim().is_empty())
+                    && self
+                        .pagamentos
+                        .iter()
+                        .any(|x| x.ocorrencia == ocorrencia && x.prova.as_ref() == Some(p))
+                {
+                    return Ok(Recibo {
+                        alteracao_id: String::new(),
+                        alvo: ocorrencia.to_string(),
+                        versao_nova: self.recorrentes[i].versao_do_registro,
+                        quando,
+                    });
+                }
+                let id = self.proximo_id("pag");
+                self.pagamentos.push(PagamentoInformado {
+                    id,
+                    ocorrencia: ocorrencia.clone(),
+                    valor,
+                    data,
+                    prova,
+                    ordem,
+                    origem,
+                    autor: autor.clone(),
+                    criado_em: quando,
+                    desfeito: false,
+                });
+                self.recorrentes[i].versao_do_registro += 1;
+                Ok(self.registrar(
+                    autor,
+                    &rec,
+                    format!("Informou um pagamento de {}.", ocorrencia.competencia),
+                    &alt,
+                ))
+            }
+            Alteracao::DesfazerPagamento { pagamento } => {
+                let p = self
+                    .pagamentos
+                    .iter_mut()
+                    .find(|p| p.id == pagamento)
+                    .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(pagamento.clone()))?;
+                if p.desfeito {
+                    return Err(ErroDoPlanejamento::Invalida(
+                        "esse pagamento já foi desfeito".into(),
+                    ));
+                }
+                p.desfeito = true;
+                let competencia = p.ocorrencia.competencia;
+                let rec = p.ocorrencia.recorrente.clone();
+                if let Some(i) = self.recorrentes.iter().position(|r| r.id == rec) {
+                    self.recorrentes[i].versao_do_registro += 1;
+                }
+                Ok(self.registrar(
+                    autor,
+                    &rec,
+                    format!("Desfez um pagamento informado de {competencia}."),
                     &alt,
                 ))
             }
@@ -2197,6 +2316,68 @@ mod testes {
             !c.linhas
                 .iter()
                 .any(|o| o.id.recorrente == "rec_financiamento")
+        );
+    }
+
+    #[test]
+    fn pagamentos_informados_somam_e_desfazer_tira_so_um_no_ficticio() {
+        let mut s = servico();
+        let h = Competencia::de_data(hoje()).seguinte();
+        let o = s
+            .proximas("rec_internet", h, 1, hoje())
+            .expect("proximas")
+            .remove(0);
+        let previsto = o.previsto.expect("previsto").0;
+        let pagar = |s: &mut PlanejamentoFicticio, valor: i64| {
+            s.aplicar(
+                Alteracao::InformarPagamento {
+                    ocorrencia: o.id.clone(),
+                    valor: Centavos(valor),
+                    data: hoje(),
+                    prova: None,
+                    ordem: None,
+                    origem: OrigemDoPagamento::Manual,
+                },
+                Autor::Usuario,
+            )
+            .expect("informar")
+        };
+        pagar(&mut s, 1000);
+        pagar(&mut s, 2000);
+        let atual = s
+            .proximas("rec_internet", h, 1, hoje())
+            .expect("p")
+            .remove(0);
+        assert_eq!(atual.pago_informado, Some(Centavos(3000)));
+        assert_eq!(atual.falta(), Some(Centavos(previsto - 3000)));
+        assert_eq!(atual.estado, EstadoDaOcorrencia::Parcial);
+        let lista = s.pagamentos_informados(&o.id).expect("lista");
+        assert_eq!(lista.len(), 2);
+        s.aplicar(
+            Alteracao::DesfazerPagamento {
+                pagamento: lista[0].id.clone(),
+            },
+            Autor::Usuario,
+        )
+        .expect("desfazer");
+        let depois = s
+            .proximas("rec_internet", h, 1, hoje())
+            .expect("p")
+            .remove(0);
+        assert_eq!(depois.pago_informado, Some(Centavos(2000)));
+        // A exceção legada não se grava mais.
+        assert!(
+            s.aplicar(
+                Alteracao::Excecao {
+                    ocorrencia: o.id.clone(),
+                    excecao: Excecao::PagoInformado {
+                        valor: Centavos(1),
+                        data: None
+                    },
+                },
+                Autor::Usuario,
+            )
+            .is_err()
         );
     }
 

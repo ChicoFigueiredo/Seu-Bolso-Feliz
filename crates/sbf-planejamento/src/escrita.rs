@@ -49,6 +49,10 @@ pub(crate) enum Inversa {
         recorrente: String,
         anterior: Option<Cancelamento>,
     },
+    /// Volta a valer um pagamento informado que foi desfeito (o inverso de desfazer).
+    ReativarPagamento {
+        pagamento: String,
+    },
     /// Desfaz a criação de um modelo (marca `desfeito`).
     ModeloCriado {
         modelo: String,
@@ -162,6 +166,25 @@ pub(crate) fn aplicar_na(
         Alteracao::DefinirApelidoDaConta { codigo, apelido } => {
             definir_apelido_da_conta(c, codigo, apelido.as_deref(), autor, agora)?
         }
+        Alteracao::InformarPagamento {
+            ocorrencia,
+            valor,
+            data,
+            prova,
+            ordem,
+            origem,
+        } => informar_pagamento(
+            c,
+            ocorrencia,
+            *valor,
+            *data,
+            prova.as_deref(),
+            ordem.as_deref(),
+            *origem,
+            autor,
+            agora,
+        )?,
+        Alteracao::DesfazerPagamento { pagamento } => desfazer_pagamento(c, pagamento)?,
         Alteracao::DefinirAssinatura {
             recorrente,
             assinatura,
@@ -378,6 +401,10 @@ pub(crate) fn desfazer_na(
                 grava_historico: true,
                 inversa: None,
             };
+            fechar(c, feito, &json(&inversa)?, autor, agora)?
+        }
+        Inversa::ReativarPagamento { pagamento } => {
+            let feito = reativar_pagamento(c, pagamento)?;
             fechar(c, feito, &json(&inversa)?, autor, agora)?
         }
         Inversa::ModeloCriado { modelo } => {
@@ -743,7 +770,7 @@ fn id_da_ocorrencia(
     recorrente: &str,
     competencia: Competencia,
 ) -> Resultado<IdOcorrencia> {
-    let (rec, excecoes, conciliacoes) = carregar_um(c, recorrente)?
+    let (rec, excecoes, conciliacoes, _) = carregar_um(c, recorrente)?
         .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(format!("recorrente {recorrente}")))?;
     // O `hoje` só decide o estado; o id não depende dele.
     let qualquer_dia = Data {
@@ -940,6 +967,11 @@ fn excecao_avulsa(
     agora: &str,
 ) -> Resultado<Feito> {
     let rec = recorrente_da_ocorrencia(c, ocorrencia)?;
+    if matches!(excecao, Excecao::PagoInformado { .. }) {
+        return invalida(
+            "o pago informado agora soma pagamentos: use InformarPagamento (informar_pagamento)",
+        );
+    }
     if let Excecao::Dispensar { motivo } = excecao {
         nao_vazio(motivo, "o motivo")?;
     }
@@ -957,7 +989,7 @@ fn excecao_avulsa(
         Excecao::ValorSoDesteMes { .. } => {
             format!("Mudou o valor só de {}.", ocorrencia.competencia)
         }
-        Excecao::PagoInformado { .. } => format!("Informou pago em {ocorrencia}."),
+        Excecao::PagoInformado { .. } => format!("Pago informado legado em {ocorrencia}."),
         Excecao::QuantidadeSoDesteMes { .. } => {
             format!("Ajustou a quantidade só de {}.", ocorrencia.competencia)
         }
@@ -969,6 +1001,136 @@ fn excecao_avulsa(
         versao_nova: rec.versao_do_registro,
         grava_historico: true,
         inversa: inversa_de(Alteracao::DesfazerExcecao { id: exc }),
+    })
+}
+
+/// Soma um pagamento informado à ocorrência (D6). A mesma prova na mesma ocorrência (viva ou
+/// já desfeita) não grava de novo: reimportar a planilha ou reenviar o comprovante não soma
+/// duas vezes, e o que o usuário desfez não volta sozinho.
+#[allow(clippy::too_many_arguments)]
+fn informar_pagamento(
+    c: &Connection,
+    ocorrencia: &IdOcorrencia,
+    valor: crate::Centavos,
+    data: Data,
+    prova: Option<&str>,
+    ordem: Option<&str>,
+    origem: crate::OrigemDoPagamento,
+    autor: &Autor,
+    agora: &str,
+) -> Resultado<Feito> {
+    let rec = recorrente_da_ocorrencia(c, ocorrencia)?;
+    if valor.0 <= 0 {
+        return invalida("o valor do pagamento tem de ser maior que zero");
+    }
+    if id_da_ocorrencia(c, &ocorrencia.recorrente, ocorrencia.competencia)? != *ocorrencia {
+        return invalida("essa ocorrência não existe");
+    }
+    let texto = ocorrencia.to_string();
+    let resumo = format!("Informou um pagamento em {ocorrencia}.");
+    let prova = prova.filter(|p| !p.trim().is_empty());
+    if let Some(prova) = prova
+        && banco::existe(
+            c,
+            "SELECT 1 FROM pagamento_informado WHERE ocorrencia = ?1 AND prova = ?2",
+            params![texto, prova],
+        )?
+    {
+        // A mesma prova: nada muda e nada vai ao histórico.
+        return Ok(Feito {
+            alvo: texto,
+            recorrente: Some(rec.id),
+            resumo,
+            versao_nova: rec.versao_do_registro,
+            grava_historico: false,
+            inversa: None,
+        });
+    }
+    let id = novo_id(c, "pag")?;
+    c.execute(
+        "INSERT INTO pagamento_informado
+             (id, ocorrencia, valor, data, prova, ordem, origem, autor, criado_em, desfeito)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0)",
+        params![
+            id,
+            texto,
+            valor.0,
+            data.to_string(),
+            prova,
+            ordem,
+            origem.texto(),
+            json(autor)?,
+            agora
+        ],
+    )?;
+    Ok(Feito {
+        alvo: texto,
+        recorrente: Some(rec.id),
+        resumo,
+        versao_nova: rec.versao_do_registro,
+        grava_historico: true,
+        inversa: inversa_de(Alteracao::DesfazerPagamento { pagamento: id }),
+    })
+}
+
+/// A linha do pagamento: (ocorrência, recorrente, desfeito).
+fn linha_do_pagamento(c: &Connection, id: &str) -> Resultado<(String, String, bool)> {
+    let linha: Option<(String, bool)> = c
+        .query_row(
+            "SELECT ocorrencia, desfeito FROM pagamento_informado WHERE id = ?1",
+            params![id],
+            |l| Ok((l.get(0)?, l.get(1)?)),
+        )
+        .optional()?;
+    let Some((ocorrencia, desfeito)) = linha else {
+        return Err(ErroDoPlanejamento::NaoEncontrado(format!("pagamento {id}")));
+    };
+    let recorrente = IdOcorrencia::de_texto(&ocorrencia)
+        .ok_or_else(|| ErroDoPlanejamento::Banco("ocorrência inválida no banco".into()))?
+        .recorrente;
+    Ok((ocorrencia, recorrente, desfeito))
+}
+
+/// Tira só este pagamento (exclusão lógica). Não toca nos outros da ocorrência.
+fn desfazer_pagamento(c: &Connection, id: &str) -> Resultado<Feito> {
+    let (ocorrencia, recorrente, desfeito) = linha_do_pagamento(c, id)?;
+    if desfeito {
+        return invalida("esse pagamento já foi desfeito");
+    }
+    c.execute(
+        "UPDATE pagamento_informado SET desfeito = 1 WHERE id = ?1",
+        params![id],
+    )?;
+    let rec = carregar(c, &recorrente)?;
+    Ok(Feito {
+        alvo: ocorrencia.clone(),
+        recorrente: Some(recorrente),
+        resumo: format!("Desfez um pagamento informado de {ocorrencia}."),
+        versao_nova: rec.versao_do_registro,
+        grava_historico: true,
+        inversa: Some(Inversa::ReativarPagamento {
+            pagamento: id.to_owned(),
+        }),
+    })
+}
+
+fn reativar_pagamento(c: &Connection, id: &str) -> Resultado<Feito> {
+    let (ocorrencia, recorrente, desfeito) = linha_do_pagamento(c, id)?;
+    if !desfeito {
+        return invalida("esse pagamento já está valendo");
+    }
+    c.execute(
+        "UPDATE pagamento_informado SET desfeito = 0 WHERE id = ?1",
+        params![id],
+    )?;
+    let rec = carregar(c, &recorrente)?;
+    Ok(Feito {
+        alvo: ocorrencia.clone(),
+        recorrente: Some(recorrente),
+        resumo: format!("Voltou um pagamento informado de {ocorrencia}."),
+        versao_nova: rec.versao_do_registro,
+        grava_historico: true,
+        inversa: None,
     })
 }
 

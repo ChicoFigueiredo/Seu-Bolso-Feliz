@@ -191,6 +191,8 @@ struct DadosDoDetalhe {
     candidatos: Vec<MovimentoCandidato>,
     /// As conciliações gravadas desta ocorrência, com o movimento do extrato.
     conciliacoes: Vec<sbf_planejamento::ConciliacaoComMovimento>,
+    /// Os pagamentos informados vivos desta ocorrência (o pago informado é a soma deles).
+    pagamentos: Vec<sbf_planejamento::PagamentoInformado>,
 }
 
 /// O diálogo "Adicionar compromisso": o formulário e a prévia da última criação válida.
@@ -281,6 +283,8 @@ pub struct EstadoDoControle {
     cache: Option<CacheDoControle>,
     detalhe: Option<DetalheEmCache>,
     propostas: Option<(u64, Vec<VmDaProposta>)>,
+    /// Quantos itens de Para resolver do planejamento estão abertos (geração em que foi lido).
+    para_resolver: Option<(u64, usize)>,
     arquivados: Option<(u64, Vec<Recorrente>)>,
     selecao: Option<(IdOcorrencia, u64, Option<Recorrente>)>,
 }
@@ -331,6 +335,7 @@ impl EstadoDoControle {
             cache: None,
             detalhe: None,
             propostas: None,
+            para_resolver: None,
             arquivados: None,
             selecao: None,
         }
@@ -536,6 +541,15 @@ impl EstadoDoControle {
         {
             self.propostas = Some((self.geracao, carregar_propostas(plan, hoje)));
         }
+        // O que o usuário informou e o banco desmente ("o banco diz que pagou").
+        if self
+            .para_resolver
+            .as_ref()
+            .is_none_or(|(g, _)| *g != self.geracao)
+        {
+            let n = plan.para_resolver().map_or(0, |v| v.len());
+            self.para_resolver = Some((self.geracao, n));
+        }
     }
 
     /// Lê o detalhe da linha escolhida (uma vez por escolha, por geração e por janela de
@@ -560,6 +574,10 @@ impl EstadoDoControle {
                 dados: carregar_detalhe(plan, &id, desde, self.proximas_meses, hoje),
             });
         }
+    }
+
+    fn n_para_resolver(&self) -> usize {
+        self.para_resolver.map_or(0, |(_, n)| n)
     }
 
     fn n_propostas(&self) -> usize {
@@ -624,10 +642,12 @@ fn carregar_detalhe(
     let conciliacoes = plan
         .conciliacoes_da_ocorrencia(ocorrencia)
         .unwrap_or_default();
+    let pagamentos = plan.pagamentos_informados(ocorrencia).unwrap_or_default();
     Ok(DadosDoDetalhe {
         sugestao,
         candidatos,
         conciliacoes,
+        pagamentos,
         recorrente,
         proximas,
         historico,
@@ -945,8 +965,9 @@ pub fn abrir_dialogo(
             motivo: String::new(),
         },
         AcaoDoControle::InformarPago => Formulario::InformarPago {
-            valor: o
-                .previsto
+            // O que falta pagar (D7): o próximo pagamento soma ao que já foi informado.
+            valor: controle::falta(&o)
+                .or(o.previsto)
                 .map(|v| crate::caixa_ui::centavos_em_texto(v.0))
                 .unwrap_or_default(),
             data: texto_data(hoje),
@@ -1258,6 +1279,15 @@ fn cabecalho(ui: &mut Ui, estado: &mut EstadoDoControle, pedidos: &mut Vec<Pedid
             .clicked()
         {
             estado.lateral = toggle(estado.lateral, AbaLateral::Arquivados);
+        }
+        let n_resolver = estado.n_para_resolver();
+        if n_resolver > 0 {
+            ui.separator();
+            let p = tema::paleta(ui.ctx());
+            ui.label(RichText::new(format!("Para resolver ({n_resolver})")).color(p.aviso))
+                .on_hover_text(
+                    "Você disse que não pagou, mas o banco diz que pagou. Nada foi desfeito.",
+                );
         }
         ui.separator();
         ui.checkbox(&mut estado.resumo_aberto, "Cartões do resumo");
@@ -1923,6 +1953,8 @@ fn autor_texto(a: &Autor) -> &'static str {
         Autor::Ia { .. } => "IA",
         Autor::Mcp => "Claude (MCP)",
         Autor::Regra { .. } => "regra automática",
+        Autor::Hub => "Chico Hub",
+        Autor::Rita => "Rita",
     }
 }
 
@@ -2309,6 +2341,7 @@ fn detalhe_ui(ui: &mut Ui, estado: &mut EstadoDoControle, hoje: Data, pedidos: &
                 }
                 aba_resumo(ui, &sel, dados.recorrente.as_ref());
                 ui.add_space(8.0);
+                secao_dos_pagamentos(ui, &p, &dados.pagamentos, pedidos);
                 secao_do_detalhe(ui, &p, "Próximas ocorrências");
                 mais = aba_proximas(ui, &dados.proximas, d.meses, hoje);
             }
@@ -2736,6 +2769,46 @@ fn prazo_texto(p: &Prazo) -> String {
     }
 }
 
+/// Os pagamentos informados da ocorrência, um a um, com "Desfazer este": o pago informado é a
+/// soma, e desfazer tira só aquele.
+fn secao_dos_pagamentos(
+    ui: &mut Ui,
+    p: &Paleta,
+    pagamentos: &[sbf_planejamento::PagamentoInformado],
+    pedidos: &mut Vec<Pedido>,
+) {
+    if pagamentos.is_empty() {
+        return;
+    }
+    secao_do_detalhe(ui, p, "Pagamentos informados");
+    for pg in pagamentos {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(format!(
+                "{} · {}",
+                controle::data_texto(pg.data),
+                reais(pg.valor)
+            ));
+            ui.label(
+                RichText::new(pg.origem.texto())
+                    .size(11.0)
+                    .color(p.tinta_suave),
+            );
+            if ui
+                .small_button("Desfazer este")
+                .on_hover_text("Tira só este pagamento; os outros ficam e o Rastro guarda")
+                .clicked()
+            {
+                pedidos.push(Pedido::Controle(PedidoDoControle::AplicarVarias(vec![
+                    Alteracao::DesfazerPagamento {
+                        pagamento: pg.id.clone(),
+                    },
+                ])));
+            }
+        });
+    }
+    ui.add_space(8.0);
+}
+
 fn aba_resumo(ui: &mut Ui, o: &Ocorrencia, r: Option<&Recorrente>) {
     egui::Grid::new("controle-resumo")
         .num_columns(2)
@@ -2754,6 +2827,13 @@ fn aba_resumo(ui: &mut Ui, o: &Ocorrencia, r: Option<&Recorrente>) {
                 "Pago informado",
                 o.pago_informado.map_or("—".to_owned(), reais),
             );
+            if o.a_conferir().0 > 0 {
+                campo(
+                    ui,
+                    "A conferir",
+                    format!("{} informados, esperando o banco", reais(o.a_conferir())),
+                );
+            }
             campo(ui, "Conciliado", o.conciliado.map_or("—".to_owned(), reais));
             campo(
                 ui,
@@ -2901,7 +2981,7 @@ fn aba_excecoes(ui: &mut Ui, v: &[sbf_planejamento::ExcecaoGravada]) {
             Excecao::Adiar { .. } => "Adiada",
             Excecao::Dispensar { .. } => "Dispensada",
             Excecao::ValorSoDesteMes { .. } => "Valor só deste mês",
-            Excecao::PagoInformado { .. } => "Pago informado",
+            Excecao::PagoInformado { .. } => "Pago informado (legado)",
             Excecao::QuantidadeSoDesteMes { .. } => "Quantidade só deste mês",
         };
         componentes::cartao(ui, |ui| {
@@ -3544,7 +3624,7 @@ fn formulario_ui(ui: &mut Ui, d: &mut DialogoDoControle) {
                 .num_columns(2)
                 .spacing([10.0, 6.0])
                 .show(ui, |ui| {
-                    ui.label("Valor pago (R$)");
+                    ui.label("Valor deste pagamento (R$)");
                     ui.add(egui::TextEdit::singleline(valor));
                     ui.end_row();
                     ui.label("Data");
@@ -3553,7 +3633,7 @@ fn formulario_ui(ui: &mut Ui, d: &mut DialogoDoControle) {
                 });
             texto_pequeno(
                 ui,
-                "É o que você informa. A conciliação com o banco é outro passo.",
+                "Soma ao que você já informou nesta ocorrência. A conciliação com o banco é outro passo.",
             );
         }
         Formulario::Excluir { motivo, confirmou } => {

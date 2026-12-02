@@ -11,7 +11,7 @@
 //!   mais na planilha desde AAAA.MM", autor `Importacao`);
 //! - mês no meio em que não aparece vira `Excecao::Dispensar` ("não houve");
 //! - o valor muda por versão (`Alteracao::Editar` daqui em diante) e o pago de cada mês
-//!   vira `Excecao::PagoInformado`;
+//!   vira UM pagamento informado de origem `planilha`, com a prova (arquivo, aba, linha);
 //! - grupo ausente (layout antigo) herda o do mesmo compromisso em meses posteriores; sem
 //!   nenhum, vai para [`GRUPO_ANTIGO`].
 //!
@@ -242,6 +242,8 @@ enum Acao {
     Pago {
         pago: PagoDoMes,
         prazo: Prazo,
+        /// (arquivo, aba, linha): reimportar não soma de novo.
+        prova: String,
     },
     Cancelar {
         desde: Competencia,
@@ -812,9 +814,13 @@ pub fn planejar(
         // O pago de cada mês.
         for a in &c.aparicoes {
             let Some(p) = &a.cand.pago else { continue };
-            if ativa(&excecoes_banco, p.competencia, |e| {
-                matches!(e, Excecao::PagoInformado { .. })
-            }) {
+            // O que o usuário já informou (ou esta mesma linha, de uma importação anterior)
+            // vale: a planilha não soma por cima.
+            if let Some(r) = rec_banco
+                && !plan
+                    .pagamentos_informados(&importacao::ocorrencia_do_pago(&r.id, &prazo, p))?
+                    .is_empty()
+            {
                 continue;
             }
             passo(
@@ -822,6 +828,11 @@ pub fn planejar(
                 Acao::Pago {
                     pago: p.clone(),
                     prazo,
+                    prova: importacao::prova_da_planilha(
+                        sha,
+                        &plano.base[entrada_de(a.obs)].aba,
+                        a.cand.linha,
+                    ),
                 },
             );
         }
@@ -962,7 +973,9 @@ impl Plano {
                                 motivo: motivo.clone(),
                             },
                         },
-                        Acao::Pago { pago, prazo } => importacao::excecao_de_pago(&id, prazo, pago),
+                        Acao::Pago { pago, prazo, prova } => {
+                            importacao::pagamento_da_planilha(&id, prazo, pago, prova.clone())
+                        }
                         Acao::Cancelar { desde, motivo } => Alteracao::Cancelar {
                             recorrente: id,
                             desde: *desde,
@@ -1224,6 +1237,59 @@ mod testes {
         assert_eq!(
             o[0].pago_informado,
             Some(sbf_planejamento::Centavos(10_000))
+        );
+        // Um pagamento só, de origem planilha, com a prova (arquivo, aba, linha).
+        let pagamentos = plan.pagamentos_informados(&o[0].id).expect("pagamentos");
+        assert_eq!(pagamentos.len(), 1);
+        assert_eq!(
+            pagamentos[0].origem,
+            sbf_planejamento::OrigemDoPagamento::Planilha
+        );
+        assert!(
+            pagamentos[0]
+                .prova
+                .as_deref()
+                .is_some_and(|p| p.starts_with("planilha:"))
+        );
+        // Rodar de novo não soma outra vez.
+        rodar(&arq, &mut plan, true);
+        assert_eq!(
+            plan.pagamentos_informados(&o[0].id)
+                .expect("pagamentos")
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn a_planilha_nao_soma_por_cima_do_que_o_usuario_informou() {
+        let (_p, arq) = arquivo(&quatro_meses());
+        let mut plan = banco();
+        rodar(&arq, &mut plan, true);
+        let a = por_nome(&plan, "Item A");
+        let o = plan
+            .proximas(&a.id, comp(2026, 1), 1, hoje())
+            .expect("proximas");
+        // O usuário informa mais um pagamento, e a planilha é lida de novo: nada soma.
+        plan.aplicar(
+            Alteracao::InformarPagamento {
+                ocorrencia: o[0].id.clone(),
+                valor: sbf_planejamento::Centavos(500),
+                data: comp(2026, 1).dia(20),
+                prova: None,
+                ordem: None,
+                origem: sbf_planejamento::OrigemDoPagamento::Manual,
+            },
+            Autor::Usuario,
+        )
+        .expect("informar");
+        let r = rodar(&arq, &mut plan, true);
+        assert_eq!(r.total().pagos, 0);
+        assert_eq!(
+            plan.pagamentos_informados(&o[0].id)
+                .expect("pagamentos")
+                .len(),
+            2
         );
     }
 

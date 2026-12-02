@@ -16,8 +16,8 @@ use sbf_ia::NivelDeConfianca;
 use sbf_planejamento::{
     Alteracao, Autor, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data, DiaDeCorte,
     ErroDoPlanejamento, Escopo, Excecao, Filtro, Fonte, Frequencia, HORIZONTE_MESES, IdOcorrencia,
-    MudancaDeVersao, Natureza, NovoRecorrente, ParametroDeModelo, Periodo, Planejamento, Prazo,
-    Sentido, TipoDeParametro, ValorDeParametro, ValorDoParametro, Versao,
+    MudancaDeVersao, Natureza, NovoRecorrente, OrigemDoPagamento, ParametroDeModelo, Periodo,
+    Planejamento, Prazo, Sentido, TipoDeParametro, ValorDeParametro, ValorDoParametro, Versao,
 };
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
@@ -46,7 +46,7 @@ pub const AVISO_DE_PROPOSTA: &str = "proposta pendente: confirme na janela do SB
 
 /// As ferramentas que **aplicam** (D15). Todas passam pelo backup da primeira escrita e
 /// gravam no histórico com autor `Mcp`.
-pub const FERRAMENTAS_DE_ESCRITA: [&str; 16] = [
+pub const FERRAMENTAS_DE_ESCRITA: [&str; 18] = [
     "aplicar_alteracao",
     "criar_compromisso",
     "pausar",
@@ -63,6 +63,8 @@ pub const FERRAMENTAS_DE_ESCRITA: [&str; 16] = [
     "aplicar_modelo",
     "definir_parametro",
     "ajustar_quantidade",
+    "informar_pagamento",
+    "desfazer_pagamento",
 ];
 
 /// O aviso que o Claude lê depois de aplicar.
@@ -269,7 +271,8 @@ pub struct PedidoDeConciliacao {
 pub struct PedidoDeExcecao {
     /// "rec:AAAA-MM" ou "rec:AAAA-MM:pN".
     pub id_ocorrencia: String,
-    /// adiar, dispensar, pago_informado ou valor_so_deste_mes.
+    /// adiar, dispensar, pago_informado (grava um pagamento informado, como informar_pagamento)
+    /// ou valor_so_deste_mes.
     pub acao: String,
     /// Para adiar: AAAA-MM-DD. Sem ela, adia sem data.
     pub nova_data: Option<String>,
@@ -465,6 +468,25 @@ pub struct PedidoDeAjustarQuantidade {
     pub id_ocorrencia: String,
     /// De 0 a 1000.
     pub quantidade: i64,
+}
+
+/// Soma um pagamento informado a uma ocorrência (spec 18, D6).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PedidoDeInformarPagamento {
+    /// "rec:AAAA-MM" ou "rec:AAAA-MM:pN".
+    pub id_ocorrencia: String,
+    /// Quanto foi pago, em centavos, maior que zero. Soma-se ao que já foi informado.
+    pub valor_centavos: i64,
+    /// AAAA-MM-DD do pagamento (não pode ser depois de hoje). Padrão: hoje.
+    pub data: Option<String>,
+}
+
+/// Tira só um pagamento informado (os outros da ocorrência ficam).
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+pub struct PedidoDeDesfazerPagamento {
+    /// O id do pagamento (veja `pagamentos_informados` em obter_compromisso ou a resposta de
+    /// informar_pagamento).
+    pub id_pagamento: String,
 }
 
 /// Qualquer alteração, para `simular_mudanca`.
@@ -861,7 +883,7 @@ fn montar_alteracao(pl: &dyn Planejamento, p: &PedidoDeAlteracao) -> Result<Alte
     })
 }
 
-fn montar(pl: &dyn Planejamento, e: &EntradaDeAlteracao) -> Result<Alteracao, String> {
+fn montar(pl: &dyn Planejamento, e: &EntradaDeAlteracao, hoje: Data) -> Result<Alteracao, String> {
     match e {
         EntradaDeAlteracao::Compromisso(p) => montar_novo(p),
         EntradaDeAlteracao::Alteracao(p) => montar_alteracao(pl, p),
@@ -933,14 +955,17 @@ fn montar(pl: &dyn Planejamento, e: &EntradaDeAlteracao) -> Result<Alteracao, St
                 "dispensar" => Excecao::Dispensar {
                     motivo: texto(p.motivo.as_deref().unwrap_or(""), "motivo", MAX_MOTIVO)?,
                 },
-                "pago_informado" => Excecao::PagoInformado {
-                    valor: centavos(
+                // O pago informado agora soma pagamentos: a ferramenta antiga segue valendo,
+                // mas grava um pagamento (ADR-012: uma implementação viva).
+                "pago_informado" => {
+                    return montar_pagamento(
+                        ocorrencia,
                         p.valor_centavos
                             .ok_or("pago_informado pede valor_centavos")?,
-                        "valor_centavos",
-                    )?,
-                    data: p.data.as_deref().map(|d| data(d, "data")).transpose()?,
-                },
+                        p.data.as_deref(),
+                        hoje,
+                    );
+                }
                 "valor_so_deste_mes" => Excecao::ValorSoDesteMes {
                     valor: centavos(
                         p.valor_centavos
@@ -961,6 +986,51 @@ fn montar(pl: &dyn Planejamento, e: &EntradaDeAlteracao) -> Result<Alteracao, St
             })
         }
     }
+}
+
+/// O pagamento informado que o MCP grava: manual, com a data pedida (ou hoje), nunca no futuro.
+fn montar_pagamento(
+    ocorrencia: IdOcorrencia,
+    valor_centavos: i64,
+    quando: Option<&str>,
+    hoje: Data,
+) -> Result<Alteracao, String> {
+    if valor_centavos <= 0 {
+        return Err("valor_centavos deve ser maior que zero".to_owned());
+    }
+    let valor = centavos(valor_centavos, "valor_centavos")?;
+    let data = match quando {
+        Some(d) => data(d, "data")?,
+        None => hoje,
+    };
+    if data > hoje {
+        return Err("data não pode ser depois de hoje".to_owned());
+    }
+    Ok(Alteracao::InformarPagamento {
+        ocorrencia,
+        valor,
+        data,
+        prova: None,
+        ordem: None,
+        origem: OrigemDoPagamento::Manual,
+    })
+}
+
+/// Os pagamentos informados vivos de uma ocorrência, para o Claude escolher qual desfazer.
+fn pagamentos_json(p: &dyn Planejamento, o: &IdOcorrencia) -> Result<Value, String> {
+    let lista = p.pagamentos_informados(o).map_err(pt)?;
+    Ok(json!(
+        lista
+            .iter()
+            .map(|x| json!({
+                "id": x.id,
+                "valor_centavos": x.valor.0,
+                "data": x.data.to_string(),
+                "origem": x.origem.texto(),
+                "autor": x.autor.rotulo(),
+            }))
+            .collect::<Vec<_>>()
+    ))
 }
 
 /// Um compromisso novo com o mesmo nome e grupo de um que já existe é quase sempre uma
@@ -1278,10 +1348,19 @@ impl Plano {
             let esta = ocorrencia
                 .as_ref()
                 .and_then(|o| proximas.iter().find(|x| &x.id == o));
+            // Os pagamentos informados (com id, para desfazer_pagamento) das ocorrências que têm.
+            let mut pagamentos = Vec::new();
+            for o in proximas.iter().filter(|o| o.pago_informado.is_some()) {
+                pagamentos.push(json!({
+                    "ocorrencia": o.id.to_string(),
+                    "pagamentos": pagamentos_json(p, &o.id)?,
+                }));
+            }
             Ok(json!({
                 "compromisso": ok_serde(&rec)?,
                 "ocorrencia": esta.map(ok_serde).transpose()?,
                 "proximas_ocorrencias": ok_serde(&proximas)?,
+                "pagamentos_informados": pagamentos,
                 "historico": historico,
                 "valores": "em centavos",
             }))
@@ -1294,7 +1373,7 @@ impl Plano {
     /// Argumento inválido ou falha do serviço.
     pub fn simular_mudanca(&self, a: &PedidoDeSimulacao) -> Resultado {
         self.executar("simular_mudanca", |p, hoje| {
-            let alt = montar(p, &a.alteracao)?;
+            let alt = montar(p, &a.alteracao, hoje)?;
             let s = p.simular(&alt, hoje).map_err(pt)?;
             Ok(json!({ "simulacao": simulacao_json(&s), "grava": false, "valores": "em centavos" }))
         })
@@ -1326,7 +1405,7 @@ impl Plano {
     pub fn propor(&self, ferramenta: &str, chave: &str, e: &EntradaDeAlteracao) -> Resultado {
         self.escrever(ferramenta, |p, hoje| {
             let chave = texto(chave, "chave", MAX_CHAVE)?;
-            let alt = montar(p, e)?;
+            let alt = montar(p, e, hoje)?;
             let sim = p.simular(&alt, hoje).map_err(pt)?;
             let proposta = p.propor(alt.clone(), ORIGEM, &chave).map_err(pt)?;
             let mut v = json!({
@@ -1391,7 +1470,7 @@ impl Plano {
             if let EntradaDeAlteracao::Compromisso(novo) = e {
                 recusar_duplicado(p, novo)?;
             }
-            let alt = montar(p, e)?;
+            let alt = montar(p, e, hoje)?;
             let (recibo, sim) = Self::aplicar_uma(p, hoje, alt)?;
             Ok(Self::resposta_de_aplicacao(&recibo, sim))
         })
@@ -1693,6 +1772,45 @@ impl Plano {
             };
             let (recibo, sim) = Self::aplicar_uma(p, hoje, alt)?;
             Ok(Self::resposta_de_aplicacao(&recibo, sim))
+        })
+    }
+
+    /// `informar_pagamento`: soma um pagamento informado à ocorrência (D6). Vários somam; para
+    /// tirar um, `desfazer_pagamento`.
+    ///
+    /// # Errors
+    /// Ocorrência que não existe, valor ≤ 0, data futura, backup que falhou.
+    pub fn informar_pagamento(&self, a: &PedidoDeInformarPagamento) -> Resultado {
+        self.escrever("informar_pagamento", |p, hoje| {
+            let ocorrencia = id_de_ocorrencia(&a.id_ocorrencia)?;
+            let alt = montar_pagamento(
+                ocorrencia.clone(),
+                a.valor_centavos,
+                a.data.as_deref(),
+                hoje,
+            )?;
+            let (recibo, sim) = Self::aplicar_uma(p, hoje, alt)?;
+            let mut v = Self::resposta_de_aplicacao(&recibo, sim);
+            v["pagamentos_informados"] = pagamentos_json(p, &ocorrencia)?;
+            Ok(v)
+        })
+    }
+
+    /// `desfazer_pagamento`: tira só um pagamento informado (exclusão lógica; os outros da
+    /// ocorrência ficam).
+    ///
+    /// # Errors
+    /// Pagamento que não existe ou já desfeito, backup que falhou.
+    pub fn desfazer_pagamento(&self, a: &PedidoDeDesfazerPagamento) -> Resultado {
+        self.escrever("desfazer_pagamento", |p, hoje| {
+            let id = texto(&a.id_pagamento, "id_pagamento", MAX_NOME)?;
+            let alt = Alteracao::DesfazerPagamento { pagamento: id };
+            let (recibo, sim) = Self::aplicar_uma(p, hoje, alt)?;
+            let mut v = Self::resposta_de_aplicacao(&recibo, sim);
+            if let Some(o) = IdOcorrencia::de_texto(&recibo.alvo) {
+                v["pagamentos_informados"] = pagamentos_json(p, &o)?;
+            }
+            Ok(v)
         })
     }
 

@@ -36,6 +36,7 @@ sbf-mcp = { path = "../sbf-mcp" }
 sbf-planejamento = { path = "../sbf-planejamento" }
 sbf-coleta = { path = "../sbf-coleta" }
 sbf-worker = { path = "../sbf-worker" }
+sbf-hub = { path = "../sbf-hub" }
 sbf-mensageiros = { path = "../sbf-mensageiros" }
 sbf-gmail = { path = "../sbf-gmail" }
 sbf-telegram = { path = "../sbf-telegram" }
@@ -55,6 +56,7 @@ serde = { workspace = true }
 ctrlc = { version = "3", features = ["termination"] }
 zeroize = { workspace = true }
 rusqlite = { workspace = true }
+tempfile = { workspace = true }
 
 # Só para o `with_x11()` do event loop: o eframe não reexporta a extensão de plataforma.
 [target.'cfg(target_os = "linux")'.dependencies]

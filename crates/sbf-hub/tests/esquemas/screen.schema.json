@@ -1,0 +1,446 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.chico-hub.example.invalid/v1/screen.schema.json",
+  "title": "Chico Hub Declarative Screen v1",
+  "description": "A whole Screen published by a plugin backend (M2M screens.publish) and rendered by the host with native Components. Sent whole on every update (no patches); version must increase; serialized size <= 256 KiB (checked by validateScreen). v0.2 (additive, still schemaVersion 1; the 0.2.0 extension adds the `search` and `results` Components and the ephemeral result Screen, `$defs/resultScreen`, returned by an Action result): optional `views` (the Visões toolbar) and the `card` Component (expandable; one presentation per view; optional lazy detail). v0.4 (additive): optional `group` (Screens of one group form a Submódulo whose history the host shows as a carousel, newest first) and the top-level `checklist` Component (decidable items, checked by default, decided by one button). v0.6 (additive): optional `menu` (header menu Actions without params; `awaitNewScreen` makes the host wait for a newer Screen of the group). v0.7 (additive): the `form` Component (typed fields sent as one Action), `durable` on action/search/form (the Action waits up to 7 days for the plugin) and `screenId` on a list item (tap opens that Screen of the same plugin).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "screenId", "title", "version", "components"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "screenId": { "$ref": "#/$defs/screenId" },
+    "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "generatedAt": { "type": "string", "format": "date-time" },
+    "views": { "type": "array", "minItems": 1, "maxItems": 6, "items": { "$ref": "#/$defs/viewDef" } },
+    "defaultView": { "$ref": "#/$defs/viewId" },
+    "group": { "$ref": "#/$defs/screenGroup" },
+    "menu": { "type": "array", "minItems": 1, "maxItems": 5, "items": { "$ref": "#/$defs/menuItem" }, "description": "v0.6: Ações do menu do cabeçalho (botão de menu à direita). Sem parâmetros." },
+    "components": { "type": "array", "maxItems": 200, "items": { "$ref": "#/$defs/component" } }
+  },
+  "$defs": {
+    "screenId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,63}$" },
+    "componentId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "viewId": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,23}$" },
+    "viewDef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "properties": {
+        "id": { "$ref": "#/$defs/viewId" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "icon": { "type": "string", "pattern": "^[a-z][a-z0-9-]{0,31}$" },
+        "columns": { "enum": [1, 2], "description": "Cards per row in this view: 1 (default) or 2 (a grid)." }
+      }
+    },
+    "tooltip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "description": "A short note shown behind a small icon: tap the icon and the text appears below the element.",
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "level": { "enum": ["info", "attention", "critical"], "description": "Icon and colour. Default info." }
+      }
+    },
+    "screenGroup": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label"],
+      "description": "Submódulo: Screens that share group.id are pages of one history (e.g. one Relatório per Screen). The host lists the group once and opens a carousel on its newest Screen (by generatedAt, else receivedAt).",
+      "properties": {
+        "id": { "$ref": "#/$defs/viewId" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 24 },
+        "icon": { "$ref": "#/$defs/componentId", "description": "iconId of an Icon the plugin published." }
+      }
+    },
+    "menuItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["actionId", "label"],
+      "description": "An Action offered in the host's header menu (v0.6). Sent without params under the current screenId. With awaitNewScreen, the host covers the screen with a waiting overlay until a newer Screen of the same group arrives (or the timeout).",
+      "properties": {
+        "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 32 },
+        "confirm": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "awaitNewScreen": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["message"],
+          "properties": {
+            "message": { "type": "string", "minLength": 1, "maxLength": 120 },
+            "timeoutSec": { "type": "integer", "minimum": 10, "maximum": 600 }
+          }
+        }
+      }
+    },
+    "checklistItemId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,15}$" },
+    "checklistItem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title"],
+      "properties": {
+        "id": { "$ref": "#/$defs/checklistItemId" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "subtitle": { "type": "string", "maxLength": 200 },
+        "checked": { "type": "boolean", "description": "Initial state of the box. Default true." },
+        "decided": { "enum": ["approved", "rejected"], "description": "Already decided (here or on another Screen): the host shows the outcome and no box." },
+        "tooltip": { "$ref": "#/$defs/tooltip" }
+      }
+    },
+    "checklist": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "groups", "actionId", "label"],
+      "description": "Decidable items grouped in blocks, each with a box (checked by default). One button sends the Action with params {checklist, approve, reject}: comma-separated ids of the undecided items, checked ones in approve, the rest in reject.",
+      "properties": {
+        "type": { "const": "checklist" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "groups": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["title", "items"],
+            "properties": {
+              "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+              "items": { "type": "array", "minItems": 1, "maxItems": 30, "items": { "$ref": "#/$defs/checklistItem" } }
+            }
+          }
+        },
+        "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "confirm": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "durable": { "type": "boolean", "description": "v0.7: the Action it generates is durable (waits up to 7 days for the plugin; the host sends a clientRequestId). Default false." },
+    "status": { "enum": ["ok", "attention", "critical", "unknown", "neutral"] },
+    "scalarMap": {
+      "type": "object",
+      "maxProperties": 10,
+      "propertyNames": { "pattern": "^[A-Za-z][A-Za-z0-9_]{0,39}$" },
+      "additionalProperties": { "type": ["string", "number", "boolean", "null"], "maxLength": 200 }
+    },
+    "text": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "text"],
+      "properties": {
+        "type": { "const": "text" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "text": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "style": { "enum": ["body", "title", "caption", "mono"] }
+      }
+    },
+    "metric": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "label", "value"],
+      "properties": {
+        "type": { "const": "metric" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "value": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 16 },
+        "max": { "type": "number", "exclusiveMinimum": 0 },
+        "band": { "enum": ["ok", "attention", "critical"] },
+        "caption": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "list": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "items"],
+      "properties": {
+        "type": { "const": "list" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "title", "status"],
+            "properties": {
+              "id": { "$ref": "#/$defs/componentId" },
+              "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "subtitle": { "type": "string", "maxLength": 200 },
+              "status": { "$ref": "#/$defs/status" },
+              "trailing": { "type": "string", "maxLength": 40 },
+              "screenId": { "$ref": "#/$defs/screenId", "description": "v0.7: tapping the item opens this Screen of the same plugin. Absent = not tappable." }
+            }
+          }
+        }
+      }
+    },
+    "series": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "points"],
+      "properties": {
+        "type": { "const": "series" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "unit": { "type": "string", "maxLength": 16 },
+        "yMin": { "type": "number" },
+        "yMax": { "type": "number" },
+        "points": {
+          "type": "array",
+          "maxItems": 500,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["t", "v"],
+            "properties": { "t": { "type": "string", "format": "date-time" }, "v": { "type": "number" } }
+          }
+        }
+      }
+    },
+    "action": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "actionId", "label"],
+      "properties": {
+        "type": { "const": "action" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "style": { "enum": ["primary", "secondary", "danger"] },
+        "confirm": { "type": "string", "maxLength": 200 },
+        "params": { "$ref": "#/$defs/scalarMap" },
+        "durable": { "$ref": "#/$defs/durable" }
+      }
+    },
+    "cardView": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "show": { "type": "boolean" },
+        "caption": { "type": "string", "maxLength": 200 },
+        "spark": { "type": "array", "minItems": 2, "maxItems": 48, "items": { "type": "number" } }
+      }
+    },
+    "card": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "label", "value"],
+      "description": "Expandable Card: always label + bar; each view may add a caption and a sparkline, or start hidden (show=false; the owner can turn it on). detailId points to a CardDetail the host fetches from the Gateway only when the Card is tapped.",
+      "properties": {
+        "type": { "const": "card" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "value": { "type": "number" },
+        "unit": { "type": "string", "maxLength": 16 },
+        "max": { "type": "number", "exclusiveMinimum": 0 },
+        "band": { "enum": ["ok", "attention", "critical"] },
+        "caption": { "type": "string", "maxLength": 200 },
+        "detailId": { "$ref": "#/$defs/componentId" },
+        "sparkMin": { "type": "number" },
+        "sparkMax": { "type": "number" },
+        "icon": { "$ref": "#/$defs/componentId", "description": "iconId of an Icon the plugin published; drawn small beside the label." },
+        "tooltip": { "$ref": "#/$defs/tooltip" },
+        "expected": { "type": "number", "description": "Where the pace says the value should be now, in the unit of value; drawn as a tick on the bar (same scale as max)." },
+        "views": { "type": "object", "maxProperties": 6, "propertyNames": { "$ref": "#/$defs/viewId" }, "additionalProperties": { "$ref": "#/$defs/cardView" } }
+      }
+    },
+    "search": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "actionId"],
+      "description": "Search field. Submitting it queues an Action with params = this component's params plus query (the typed or dictated term, 1..200 chars, set by the host). `query` is reserved and must not appear in params.",
+      "properties": {
+        "type": { "const": "search" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "placeholder": { "type": "string", "maxLength": 80 },
+        "dictation": { "type": "boolean", "description": "Offer the host's microphone button (default true)." },
+        "params": { "$ref": "#/$defs/scalarMap" },
+        "durable": { "$ref": "#/$defs/durable" }
+      }
+    },
+    "results": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "items"],
+      "description": "Search hits with snippet, subtitle and an external link. Only meaningful as a leaf of a Screen or of an ephemeral result Screen.",
+      "properties": {
+        "type": { "const": "results" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "items": {
+          "type": "array",
+          "maxItems": 100,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "title"],
+            "properties": {
+              "id": { "$ref": "#/$defs/componentId" },
+              "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+              "subtitle": { "type": "string", "maxLength": 200 },
+              "trailing": { "type": "string", "maxLength": 40 },
+              "snippet": { "$ref": "#/$defs/snippet" },
+              "link": { "$ref": "#/$defs/link" }
+            }
+          }
+        }
+      }
+    },
+    "snippet": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["text"],
+      "description": "Plain text; highlights are ranges in UTF-16 code units (JS string indices), sorted and non-overlapping (checked by validateScreen). Never markup.",
+      "properties": {
+        "text": { "type": "string", "minLength": 1, "maxLength": 400 },
+        "highlights": {
+          "type": "array",
+          "maxItems": 10,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["start", "length"],
+            "properties": { "start": { "type": "integer", "minimum": 0, "maximum": 399 }, "length": { "type": "integer", "minimum": 1, "maximum": 400 } }
+          }
+        }
+      }
+    },
+    "link": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["url"],
+      "description": "External link opened by the host on tap (app or browser). https only, no credentials in the URL (checked by validateScreen).",
+      "properties": {
+        "url": { "type": "string", "format": "uri", "pattern": "^https://[^\\s]+$", "maxLength": 2048 },
+        "label": { "type": "string", "maxLength": 40 }
+      }
+    },
+    "formMoney": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "label", "kind"],
+      "description": "Integer amount in cents; the host shows and edits it in BRL and sends cents. min defaults to 0.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_]{0,31}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "required": { "type": "boolean", "description": "Default true." },
+        "kind": { "const": "money" },
+        "initial": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "min": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+        "max": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 }
+      }
+    },
+    "formDate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "label", "kind"],
+      "description": "YYYY-MM-DD; calendar validity and initial/min/max coherence are checked by validateScreen.",
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_]{0,31}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "required": { "type": "boolean", "description": "Default true." },
+        "kind": { "const": "date" },
+        "initial": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "min": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" },
+        "max": { "type": "string", "pattern": "^\\d{4}-\\d{2}-\\d{2}$" }
+      }
+    },
+    "formChoice": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "label", "kind", "options"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_]{0,31}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "required": { "type": "boolean", "description": "Default true." },
+        "kind": { "const": "choice" },
+        "options": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 20,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["value", "label"],
+            "properties": {
+              "value": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" },
+              "label": { "type": "string", "minLength": 1, "maxLength": 80 }
+            }
+          }
+        },
+        "initial": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$", "description": "One of the option values." }
+      }
+    },
+    "formText": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "label", "kind"],
+      "properties": {
+        "name": { "type": "string", "pattern": "^[a-z][a-zA-Z0-9_]{0,31}$" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "required": { "type": "boolean", "description": "Default true." },
+        "kind": { "const": "text" },
+        "maxLength": { "type": "integer", "minimum": 1, "maximum": 200, "description": "Default 200." },
+        "initial": { "type": "string", "maxLength": 200 }
+      }
+    },
+    "formField": { "oneOf": [{ "$ref": "#/$defs/formMoney" }, { "$ref": "#/$defs/formDate" }, { "$ref": "#/$defs/formChoice" }, { "$ref": "#/$defs/formText" }] },
+    "form": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "id", "actionId", "submitLabel", "fields"],
+      "description": "v0.7: typed fields sent as ONE Action. The host sends params = the fixed `params` plus one value per filled field (money: integer cents; date, choice, text: string); an empty optional field is left out. Field names are unique and do not collide with `params` keys, and params + fields <= 10 (checked by validateScreen). isActionOffered accepts the Action only when the fixed params are identical, every required field is present, every value is valid for its kind and limits, and there is no extra key.",
+      "properties": {
+        "type": { "const": "form" },
+        "id": { "type": "string", "pattern": "^[A-Za-z0-9_.:-]{1,64}$" },
+        "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+        "submitLabel": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "params": { "$ref": "#/$defs/scalarMap" },
+        "durable": { "$ref": "#/$defs/durable" },
+        "confirm": { "type": "string", "maxLength": 200 },
+        "fields": { "type": "array", "minItems": 1, "maxItems": 8, "items": { "$ref": "#/$defs/formField" } }
+      }
+    },
+    "leaf": { "oneOf": [{ "$ref": "#/$defs/text" }, { "$ref": "#/$defs/metric" }, { "$ref": "#/$defs/list" }, { "$ref": "#/$defs/series" }, { "$ref": "#/$defs/action" }, { "$ref": "#/$defs/card" }, { "$ref": "#/$defs/search" }, { "$ref": "#/$defs/results" }, { "$ref": "#/$defs/form" }] },
+    "passiveLeaf": { "oneOf": [{ "$ref": "#/$defs/text" }, { "$ref": "#/$defs/metric" }, { "$ref": "#/$defs/list" }, { "$ref": "#/$defs/series" }, { "$ref": "#/$defs/results" }] },
+    "section": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "children"],
+      "properties": {
+        "type": { "const": "section" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "tooltip": { "$ref": "#/$defs/tooltip" },
+        "children": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/leaf" } }
+      }
+    },
+    "passiveSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "children"],
+      "properties": {
+        "type": { "const": "section" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "children": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/passiveLeaf" } }
+      }
+    },
+    "component": { "oneOf": [{ "$ref": "#/$defs/leaf" }, { "$ref": "#/$defs/section" }, { "$ref": "#/$defs/checklist" }] },
+    "resultScreen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["schemaVersion", "title", "components"],
+      "description": "Ephemeral Screen returned inside an Action result (0.2.0). Not stored as a Screen, never replaces the stored one, has no screenId/version. Passive Components only (no action/search: the Gateway accepts only Actions offered by the stored Screen). Serialized size <= 64 KiB (checked by validateActionResult).",
+      "properties": {
+        "schemaVersion": { "const": 1 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "components": { "type": "array", "maxItems": 100, "items": { "oneOf": [{ "$ref": "#/$defs/passiveLeaf" }, { "$ref": "#/$defs/passiveSection" }] } }
+      }
+    }
+  }
+}

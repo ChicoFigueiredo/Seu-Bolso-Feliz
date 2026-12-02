@@ -17,10 +17,10 @@ use crate::plano::{
     FERRAMENTAS_DE_ESCRITA as ESCRITA_DO_PLANO, PedidoDeAjustarQuantidade, PedidoDeAlteracao,
     PedidoDeAplicacao, PedidoDeAplicarModelo, PedidoDeAplicarProposta, PedidoDeCancelamento,
     PedidoDeCompromisso, PedidoDeConciliacao, PedidoDeConciliar, PedidoDeCriarModelo,
-    PedidoDeDefinirParametro, PedidoDeDesconciliar, PedidoDeDesfazer, PedidoDeExcecao,
-    PedidoDeExclusao, PedidoDeLista, PedidoDePausa, PedidoDePeriodo, PedidoDeProjecao,
-    PedidoDePropostas, PedidoDeRecusaDeProposta, PedidoDeRetomada, PedidoDeSimulacao,
-    PedidoNovoCompromisso,
+    PedidoDeDefinirParametro, PedidoDeDesconciliar, PedidoDeDesfazer, PedidoDeDesfazerPagamento,
+    PedidoDeExcecao, PedidoDeExclusao, PedidoDeInformarPagamento, PedidoDeLista, PedidoDePausa,
+    PedidoDePeriodo, PedidoDeProjecao, PedidoDePropostas, PedidoDeRecusaDeProposta,
+    PedidoDeRetomada, PedidoDeSimulacao, PedidoNovoCompromisso,
 };
 use crate::regras::{
     FERRAMENTAS as FERRAMENTAS_DAS_REGRAS, FERRAMENTAS_DE_ESCRITA as ESCRITA_DAS_REGRAS,
@@ -576,7 +576,7 @@ impl Servidor {
     }
 
     #[tool(
-        description = "PROPÕE uma exceção em uma ocorrência: adiar, dispensar (com motivo), pago_informado ou valor_so_deste_mes. Exige chave de idempotência. Nada muda até alguém confirmar (a janela do SBF ou aplicar_proposta). Há backup automático antes da primeira escrita."
+        description = "PROPÕE uma exceção em uma ocorrência: adiar, dispensar (com motivo), pago_informado (soma um pagamento informado) ou valor_so_deste_mes. Exige chave de idempotência. Nada muda até alguém confirmar (a janela do SBF ou aplicar_proposta). Há backup automático antes da primeira escrita."
     )]
     fn propor_excecao(
         &self,
@@ -631,7 +631,7 @@ impl Servidor {
     }
 
     #[tool(
-        description = "APLICA AGORA uma exceção numa ocorrência: adiar, dispensar (com motivo), pago_informado ou valor_so_deste_mes. Histórico com autor mcp. Para voltar atrás: desfazer. Backup automático antes da primeira escrita."
+        description = "APLICA AGORA uma exceção numa ocorrência: adiar, dispensar (com motivo), pago_informado (vira um pagamento informado, como informar_pagamento) ou valor_so_deste_mes. Histórico com autor mcp. Para voltar atrás: desfazer. Backup automático antes da primeira escrita."
     )]
     fn excecao(&self, Parameters(p): Parameters<PedidoDeExcecao>) -> Result<String, String> {
         self.plano("excecao", |l| l.aplicar("excecao", &Alt::Excecao(p)))
@@ -731,6 +731,26 @@ impl Servidor {
         Parameters(p): Parameters<PedidoDeAjustarQuantidade>,
     ) -> Result<String, String> {
         self.plano("ajustar_quantidade", |l| l.ajustar_quantidade(&p))
+    }
+
+    #[tool(
+        description = "APLICA AGORA um pagamento informado numa ocorrência (valor em centavos, maior que zero; data AAAA-MM-DD, padrão hoje, nunca no futuro). Pagamentos informados SOMAM: a diarista paga em quatro sextas gera quatro. Não é pagamento no banco: fica a conferir até a conciliação. A resposta lista os pagamentos da ocorrência, com id. Histórico com autor mcp. Para tirar só um: desfazer_pagamento; para voltar atrás: desfazer. Backup automático antes da primeira escrita."
+    )]
+    fn informar_pagamento(
+        &self,
+        Parameters(p): Parameters<PedidoDeInformarPagamento>,
+    ) -> Result<String, String> {
+        self.plano("informar_pagamento", |l| l.informar_pagamento(&p))
+    }
+
+    #[tool(
+        description = "APLICA AGORA a retirada de UM pagamento informado (id_pagamento, de informar_pagamento ou obter_compromisso): os outros da ocorrência ficam e o histórico preserva o que foi desfeito. Histórico com autor mcp. Para voltar atrás: desfazer. Backup automático antes da primeira escrita."
+    )]
+    fn desfazer_pagamento(
+        &self,
+        Parameters(p): Parameters<PedidoDeDesfazerPagamento>,
+    ) -> Result<String, String> {
+        self.plano("desfazer_pagamento", |l| l.desfazer_pagamento(&p))
     }
 
     #[tool(
@@ -868,7 +888,7 @@ impl Servidor {
     router = self.tool_router,
     name = "sbf",
     version = "0.1.0",
-    instructions = "Inventario financeiro, livro-caixa e controle mensal do usuario. DESDE A D15 (2026-11-18) este servidor tem CONTROLE TOTAL: as ferramentas aplicar_*, criar_compromisso, pausar, retomar, cancelar, excecao, excluir_logicamente, conciliar, desconciliar, recusar_proposta, criar_modelo, aplicar_modelo, definir_parametro, ajustar_quantidade e as de regra (ativar_regra, desativar_regra, reverter_regra, consolidar_regra) APLICAM na hora, sem confirmacao na janela, com autor mcp no historico e no Rastro (gmail_coletar e telegram_coletar/telegram_seguir tambem aplicam direto: coletam o Gmail e o Telegram para o cofre); desfazer volta atras a ultima alteracao do mcp (reverter_regra para regras). As ferramentas propor_* continuam so propondo. Exemplo de regra falhando bloqueia a ativacao (vale para o mcp tambem). ROTEIROS ESCRITOS (Luau, navegador com credenciais) sao diferentes das regras: o mcp so PROPOE (propor_roteiro_escrito cria um RASCUNHO com autor mcp) e consulta (listar_roteiros_escritos, ver_roteiro_escrito); NAO existe ferramenta que ative, desative, teste ou execute roteiro escrito, e ativar e so do usuario, no terminal (sbf roteiros escrito ativar) ou na janela. Antes da primeira escrita de cada banco na sessao ha backup automatico em <cofre>/backups/mcp/ (e fazer_backup sob demanda); se o backup falha, a escrita e recusada. A triagem do inventario continua so do usuario: sugerir apenas PROPOE classificacoes (Inventario > Triagem por IA). Valores em centavos. Comece por inventario_resumo; simule antes de aplicar (simular_mudanca, simular_regra, testar_regra); leia fornecedores e decisoes_recentes para seguir o criterio do usuario."
+    instructions = "Inventario financeiro, livro-caixa e controle mensal do usuario. DESDE A D15 (2026-11-18) este servidor tem CONTROLE TOTAL: as ferramentas aplicar_*, criar_compromisso, pausar, retomar, cancelar, excecao, excluir_logicamente, conciliar, desconciliar, recusar_proposta, criar_modelo, aplicar_modelo, definir_parametro, ajustar_quantidade, informar_pagamento, desfazer_pagamento e as de regra (ativar_regra, desativar_regra, reverter_regra, consolidar_regra) APLICAM na hora, sem confirmacao na janela, com autor mcp no historico e no Rastro (gmail_coletar e telegram_coletar/telegram_seguir tambem aplicam direto: coletam o Gmail e o Telegram para o cofre); desfazer volta atras a ultima alteracao do mcp (reverter_regra para regras). As ferramentas propor_* continuam so propondo. Exemplo de regra falhando bloqueia a ativacao (vale para o mcp tambem). ROTEIROS ESCRITOS (Luau, navegador com credenciais) sao diferentes das regras: o mcp so PROPOE (propor_roteiro_escrito cria um RASCUNHO com autor mcp) e consulta (listar_roteiros_escritos, ver_roteiro_escrito); NAO existe ferramenta que ative, desative, teste ou execute roteiro escrito, e ativar e so do usuario, no terminal (sbf roteiros escrito ativar) ou na janela. Antes da primeira escrita de cada banco na sessao ha backup automatico em <cofre>/backups/mcp/ (e fazer_backup sob demanda); se o backup falha, a escrita e recusada. A triagem do inventario continua so do usuario: sugerir apenas PROPOE classificacoes (Inventario > Triagem por IA). Valores em centavos. Comece por inventario_resumo; simule antes de aplicar (simular_mudanca, simular_regra, testar_regra); leia fornecedores e decisoes_recentes para seguir o criterio do usuario."
 )]
 impl rmcp::ServerHandler for Servidor {}
 

@@ -1,0 +1,28 @@
+[package]
+name = "sbf-hub"
+description = "A ponte do SBF com o Chico Hub (spec 18, ADR-023): publica as Telas do controle mensal no Gateway, busca as ações do celular e publica o resumo das 8h. Só conexões de saída. Não conhece o planejamento: fala com ele pelo trait estreito `PlanoDoHub`."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sbf-livro = { path = "../sbf-livro", default-features = false }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+sha2 = { workspace = true }
+regex = { workspace = true }
+base64 = "0.22"
+zeroize = { workspace = true }
+# O mesmo reqwest do resto do workspace, na variante síncrona: a ponte roda numa thread própria.
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
+
+[dev-dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+tempfile = { workspace = true }
+jsonschema = { version = "0.30", default-features = false }
+
+[lints]
+workspace = true

@@ -11,6 +11,7 @@ pub struct Falso {
     pub origens: HashMap<OrigemImportada, String>,
     pub excecoes: Vec<(IdOcorrencia, Excecao)>,
     pub conciliacoes: Vec<Conciliacao>,
+    pub pagamentos: Vec<PagamentoInformado>,
     pub aplicadas: Vec<(Alteracao, Autor)>,
     /// O que `controle` devolve nas linhas.
     pub ocorrencias: Vec<Ocorrencia>,
@@ -175,6 +176,40 @@ impl Planejamento for Falso {
             Alteracao::Conciliar { conciliacao } => {
                 self.conciliacoes.push(conciliacao.clone());
             }
+            Alteracao::InformarPagamento {
+                ocorrencia,
+                valor,
+                data,
+                prova,
+                ordem,
+                origem,
+            } => {
+                // A mesma prova na mesma ocorrência não grava de novo (como o banco real).
+                if prova.as_ref().is_some_and(|p| {
+                    self.pagamentos
+                        .iter()
+                        .any(|x| x.ocorrencia == *ocorrencia && x.prova.as_ref() == Some(p))
+                }) {
+                    return Ok(Recibo {
+                        alteracao_id: String::new(),
+                        alvo: ocorrencia.to_string(),
+                        versao_nova: 1,
+                        quando: "2026-11-16T00:00:00Z".to_owned(),
+                    });
+                }
+                self.pagamentos.push(PagamentoInformado {
+                    id: format!("pag{n}"),
+                    ocorrencia: ocorrencia.clone(),
+                    valor: *valor,
+                    data: *data,
+                    prova: prova.clone(),
+                    ordem: ordem.clone(),
+                    origem: *origem,
+                    autor: autor.clone(),
+                    criado_em: "2026-11-16T00:00:00Z".to_owned(),
+                    desfeito: false,
+                });
+            }
             Alteracao::Editar {
                 recorrente,
                 escopo: Escopo::DaquiEmDiante(c),
@@ -289,6 +324,15 @@ impl Planejamento for Falso {
 
     fn contas(&self) -> Resultado<Vec<ContaDoPlanejamento>> {
         Ok(self.contas.clone())
+    }
+
+    fn pagamentos_informados(&self, o: &IdOcorrencia) -> Resultado<Vec<PagamentoInformado>> {
+        Ok(self
+            .pagamentos
+            .iter()
+            .filter(|p| p.ocorrencia == *o && !p.desfeito)
+            .cloned()
+            .collect())
     }
 
     fn assinatura(&self, recorrente: &str) -> Resultado<Option<Assinatura>> {

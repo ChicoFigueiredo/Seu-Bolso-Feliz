@@ -1,0 +1,37 @@
+//! A ponte do Seu Bolso Feliz com o Chico Hub (spec 18, ADR-023).
+//!
+//! O Hub não conhece o SBF: o SBF é um plugin declarativo que o `sbf worker` do PC alimenta e
+//! consulta por conexões de saída. Este crate faz a ponte e **não** conhece o planejamento: fala
+//! com ele pelo trait estreito [`plano::PlanoDoHub`].
+//!
+//! | Módulo | O que faz |
+//! |---|---|
+//! | [`plano`] | o trait e os tipos que o adaptador do planejamento implementa |
+//! | [`falso`] | um plano em memória para testes |
+//! | [`privacidade`] | a máscara de texto livre (CPF, telefone, e-mail, chave e ID do Pix) |
+//! | [`formato`] | "R$ 1.234,56", datas e horas de São Paulo, instantes |
+//! | [`telas`] | as Telas (JSON do contrato do SDK 0.7), funções puras |
+//! | [`manifesto`] | o manifesto do plugin e o ícone |
+//! | [`cliente`] | o cliente M2M do Gateway (HTTP síncrono) |
+//! | [`despacho`] | a ação do Gateway vira chamada ao plano e resultado em português |
+//! | [`resumo`] | o alerta das 8h |
+//! | [`ponte`] | a ponte rodando numa thread, com estado observável |
+//!
+//! Privacidade (D10): nenhuma Tela, alerta ou log leva CPF, CNPJ, conta, chave nem ID do Pix.
+
+pub mod cliente;
+pub mod despacho;
+pub mod falso;
+pub mod formato;
+pub mod manifesto;
+pub mod plano;
+pub mod ponte;
+pub mod privacidade;
+pub mod resumo;
+pub mod telas;
+
+pub use plano::{
+    AUTOR_HUB, AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
+    MotivoDaRecusa, PagamentoDoHub, PlanoDoHub, ProvaDoHub, ResultadoDaAcao, VisaoDoCiclo,
+};
+pub use ponte::{Config, Credenciais, EstadoDaPonte, Ponte, Relogio, RelogioDoSistema};

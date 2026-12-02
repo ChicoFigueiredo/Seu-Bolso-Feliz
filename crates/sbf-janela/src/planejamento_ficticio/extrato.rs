@@ -93,6 +93,7 @@ impl PlanejamentoFicticio {
             ));
             // Os dois meses de trás já foram conciliados; o do mês corrente fica sugerido.
             self.excecoes.retain(|e| e.ocorrencia != oc.id);
+            self.pagamentos.retain(|p| p.ocorrencia != oc.id);
             self.conciliacoes.retain(|c| c.ocorrencia != oc.id);
             self.conciliacoes.push(Conciliacao {
                 ocorrencia: oc.id.clone(),

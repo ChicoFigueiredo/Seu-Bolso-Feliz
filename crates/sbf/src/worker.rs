@@ -285,6 +285,7 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
     let dados_do_rag = dados.clone();
     let dados_do_ocr = dados.clone();
     let dados_dos_padroes = dados.clone();
+    let hub_ativo = config.hub.ativo;
     match Worker::novo(dados, config, Some(nuvem), Some(triador)) {
         Ok(w) => {
             let mut w = w
@@ -312,6 +313,11 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
             w = w.com_gmail(Box::new(crate::gmail::GmailReal {
                 dados: dados_do_gmail,
             }));
+            // A ponte com o Chico Hub (spec 18): só abre o chaveiro e só sobe com `hub.ativo`. O
+            // plano real é injetado em `hub::plano_do_hub`; sem ele a ponte não sobe.
+            if hub_ativo {
+                w = w.com_hub(crate::hub::preparo(cofre));
+            }
             w.rodar(&parar);
             ExitCode::SUCCESS
         }

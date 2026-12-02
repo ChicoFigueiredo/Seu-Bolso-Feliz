@@ -7,6 +7,7 @@
 //! - Nenhum valor ou nome vai a log: os erros aqui carregam só a mensagem do SQLite.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -16,12 +17,13 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     AlvoDoDocumento, Assinatura, Autor, Cancelamento, Centavos, Competencia, Composicao,
-    Conciliacao, Data, DocumentoVinculado, ErroDoPlanejamento, ExcecaoGravada, Exclusao, Grupo,
-    IdOcorrencia, Pausa, Recorrente, Resultado, Versao,
+    Conciliacao, Data, DocumentoVinculado, ErroDoPlanejamento, Excecao, ExcecaoGravada, Exclusao,
+    Grupo, IdOcorrencia, ItemParaResolver, OrigemDoPagamento, PagamentoInformado, Pausa,
+    Recorrente, Resultado, Versao,
 };
 
 /// A versão do esquema que este código cria e entende.
-pub const VERSAO_DO_ESQUEMA: u32 = 9;
+pub const VERSAO_DO_ESQUEMA: u32 = 10;
 
 const ESPERA_OCUPADO: Duration = Duration::from_secs(30);
 
@@ -325,6 +327,52 @@ const MIGRACOES: &[&str] = &[
     "
     ALTER TABLE contas_do_planejamento ADD COLUMN apelido_da_conta TEXT;
     ",
+    // 10: Pagamentos informados que somam (spec 18, D6). O pago informado deixa de ser uma
+    // exceção de valor único e passa a ser a soma de `pagamento_informado`; a conversão das
+    // exceções antigas é o passo em Rust `converter_pago_informado` (a data nula vira o
+    // vencimento, que só o motor sabe). `hub_acao` guarda o id de cada ação do Chico Hub já
+    // aplicada (idempotência: o id e a alteração gravam na mesma transação). `para_resolver`
+    // guarda o que o usuário informou e o banco desmente. Sem DELETE: desfazer deixa a linha
+    // marcada.
+    "
+    CREATE TABLE pagamento_informado (
+        id         TEXT PRIMARY KEY,
+        ocorrencia TEXT NOT NULL,
+        valor      INTEGER NOT NULL CHECK (valor > 0),
+        data       TEXT NOT NULL,
+        prova      TEXT,
+        ordem      TEXT,
+        origem     TEXT NOT NULL,
+        autor      TEXT NOT NULL,
+        criado_em  TEXT NOT NULL,
+        desfeito   INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX pagamento_informado_por_ocorrencia ON pagamento_informado (ocorrencia);
+
+    CREATE TABLE hub_acao (
+        id        TEXT PRIMARY KEY,
+        tipo      TEXT NOT NULL,
+        resultado TEXT NOT NULL,
+        em        TEXT NOT NULL
+    );
+
+    CREATE TABLE para_resolver (
+        id           TEXT PRIMARY KEY,
+        ocorrencia   TEXT NOT NULL,
+        motivo       TEXT NOT NULL,
+        criado_em    TEXT NOT NULL,
+        resolvido_em TEXT
+    );
+
+    CREATE TRIGGER pagamento_informado_sem_delete BEFORE DELETE ON pagamento_informado
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    CREATE TRIGGER hub_acao_sem_update BEFORE UPDATE ON hub_acao
+    BEGIN SELECT RAISE(ABORT, 'o histórico só cresce'); END;
+    CREATE TRIGGER hub_acao_sem_delete BEFORE DELETE ON hub_acao
+    BEGIN SELECT RAISE(ABORT, 'o histórico só cresce'); END;
+    CREATE TRIGGER para_resolver_sem_delete BEFORE DELETE ON para_resolver
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    ",
 ];
 
 impl From<rusqlite::Error> for ErroDoPlanejamento {
@@ -371,7 +419,7 @@ impl Banco {
         let caminho = caminho.as_ref();
         criar_privado(caminho)?;
         let conexao = Connection::open(caminho)?;
-        Banco::preparar(conexao)
+        Banco::preparar(conexao, Some(caminho))
     }
 
     /// Um banco só na memória, para testes.
@@ -379,31 +427,39 @@ impl Banco {
     /// # Errors
     /// Falha do SQLite.
     pub fn em_memoria() -> Resultado<Banco> {
-        Banco::preparar(Connection::open_in_memory()?)
+        Banco::preparar(Connection::open_in_memory()?, None)
     }
 
-    fn preparar(conexao: Connection) -> Resultado<Banco> {
+    fn preparar(conexao: Connection, caminho: Option<&Path>) -> Resultado<Banco> {
         conexao.busy_timeout(ESPERA_OCUPADO)?;
         // `journal_mode` devolve uma linha; em memória ele fica em `memory`, e tudo bem.
         conexao.query_row("PRAGMA journal_mode = WAL", [], |_| Ok(()))?;
         conexao.pragma_update(None, "foreign_keys", true)?;
         conexao.pragma_update(None, "synchronous", "NORMAL")?;
         let mut banco = Banco { conexao };
-        banco.migrar()?;
+        banco.migrar(caminho)?;
         crate::modelo::semear_fabrica(&banco.conexao)?;
         Ok(banco)
     }
 
-    fn migrar(&mut self) -> Resultado<()> {
+    fn migrar(&mut self, caminho: Option<&Path>) -> Resultado<()> {
         let atual = self.versao_do_esquema()?;
         if atual > VERSAO_DO_ESQUEMA {
             return Err(ErroDoPlanejamento::Banco(format!(
                 "o banco é da versão {atual}; este app só entende até a {VERSAO_DO_ESQUEMA}"
             )));
         }
+        // Regra do cofre: antes de mexer em dado existente, a cópia íntegra. Banco novo
+        // (versão 0) e banco em memória não têm o que proteger.
+        if let (Some(caminho), true) = (caminho, atual > 0 && atual < VERSAO_DO_ESQUEMA) {
+            backup_antes_de_migrar(&self.conexao, caminho)?;
+        }
         for (indice, sql) in MIGRACOES.iter().enumerate().skip(atual as usize) {
             let tx = self.conexao.transaction()?;
             tx.execute_batch(sql)?;
+            if indice + 1 == 10 {
+                converter_pago_informado(&tx)?;
+            }
             tx.pragma_update(
                 None,
                 "user_version",
@@ -432,6 +488,155 @@ impl Banco {
     pub(crate) fn conexao_mut(&mut self) -> &mut Connection {
         &mut self.conexao
     }
+}
+
+fn falha_de_backup(motivo: impl fmt::Display) -> ErroDoPlanejamento {
+    ErroDoPlanejamento::Banco(format!(
+        "não consegui fazer o backup do planejamento antes de migrar ({motivo}): nada foi migrado"
+    ))
+}
+
+/// Copia o banco, pela API de backup do SQLite (consistente com o WAL), para
+/// `<pasta do arquivo>/backups/migracao-AAAAMMDD-HHMMSS/planejamento.sqlite` (UTC) e roda
+/// `PRAGMA integrity_check` na cópia. Qualquer falha devolve erro e a migração não acontece.
+fn backup_antes_de_migrar(origem: &Connection, caminho: &Path) -> Resultado<()> {
+    use rusqlite::backup::{Backup, StepResult};
+
+    let pasta = match caminho.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let carimbo: String = rfc3339(agora_unix())
+        .chars()
+        .filter(char::is_ascii_digit)
+        .collect();
+    let dir = pasta
+        .join("backups")
+        .join(format!("migracao-{}-{}", &carimbo[..8], &carimbo[8..14]));
+    let destino = dir.join("planejamento.sqlite");
+    std::fs::create_dir_all(&dir).map_err(falha_de_backup)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))
+            .map_err(falha_de_backup)?;
+    }
+    let copiar = || -> Resultado<()> {
+        let mut copia = Connection::open(&destino).map_err(falha_de_backup)?;
+        {
+            let backup = Backup::new(origem, &mut copia).map_err(falha_de_backup)?;
+            loop {
+                match backup.step(-1).map_err(falha_de_backup)? {
+                    StepResult::Done => break,
+                    StepResult::More => {}
+                    _ => std::thread::sleep(Duration::from_millis(20)),
+                }
+            }
+        }
+        let integro: String = copia
+            .query_row("PRAGMA integrity_check", [], |l| l.get(0))
+            .map_err(falha_de_backup)?;
+        if integro != "ok" {
+            return Err(falha_de_backup("a cópia não passou no integrity_check"));
+        }
+        // Um arquivo só, sem `-wal`.
+        copia
+            .query_row("PRAGMA journal_mode = DELETE", [], |_| Ok(()))
+            .map_err(falha_de_backup)?;
+        copia.close().map_err(|(_, e)| falha_de_backup(e))
+    };
+    let resultado = copiar();
+    if resultado.is_err() {
+        // Não deixa uma cópia ruim parecendo backup.
+        let _ = std::fs::remove_dir_all(&dir);
+        return resultado;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&destino, std::fs::Permissions::from_mode(0o600))
+            .map_err(falha_de_backup)?;
+    }
+    Ok(())
+}
+
+/// Passo em Rust da migração 10: cada exceção `pago_informado` viva vira um pagamento
+/// informado (origem `migrado`, mesmo valor, data e autor). Data nula vira o vencimento da
+/// ocorrência; se o motor não a acha mais, o dia em que a exceção foi gravada. A exceção
+/// antiga fica no banco, mas deixa de valer na projeção. Valor que não é positivo não cabe
+/// no modelo novo e fica só na exceção.
+fn converter_pago_informado(c: &Connection) -> Resultado<()> {
+    let linhas: Vec<(String, String, String, String, String)> = {
+        let mut stmt = c.prepare(
+            "SELECT recorrente_id, ocorrencia, excecao, quando, autor FROM excecoes
+             WHERE tipo = 'pago_informado' AND desfeita = 0 ORDER BY rowid",
+        )?;
+        stmt.query_map([], |l| {
+            Ok((l.get(0)?, l.get(1)?, l.get(2)?, l.get(3)?, l.get(4)?))
+        })?
+        .collect::<Result<_, _>>()?
+    };
+    for (recorrente, ocorrencia, excecao, quando, autor) in linhas {
+        let Ok(Excecao::PagoInformado { valor, data }) = de_json::<Excecao>(&excecao) else {
+            continue;
+        };
+        if valor.0 <= 0 {
+            continue;
+        }
+        let id_oc = IdOcorrencia::de_texto(&ocorrencia)
+            .ok_or_else(|| ErroDoPlanejamento::Banco("ocorrência inválida no banco".into()))?;
+        let data = match data {
+            Some(d) => d,
+            None => vencimento_da(c, &recorrente, &id_oc)?
+                .or_else(|| quando.get(..10).and_then(Data::de_iso))
+                .unwrap_or_else(|| id_oc.competencia.dia(1)),
+        };
+        c.execute(
+            "INSERT INTO pagamento_informado
+                 (id, ocorrencia, valor, data, prova, ordem, origem, autor, criado_em, desfeito)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL, 'migrado', ?5, ?6, 0)",
+            params![
+                novo_id(c, "pag")?,
+                ocorrencia,
+                valor.0,
+                data.to_string(),
+                autor,
+                quando
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// O vencimento (com o adiamento) da ocorrência, se o motor ainda a projeta.
+fn vencimento_da(
+    c: &Connection,
+    recorrente: &str,
+    ocorrencia: &IdOcorrencia,
+) -> Resultado<Option<Data>> {
+    let Some((rec, excecoes, conciliacoes, pagamentos)) = carregar_um(c, recorrente)? else {
+        return Ok(None);
+    };
+    let qualquer_dia = Data {
+        ano: 2000,
+        mes: 1,
+        dia: 1,
+    };
+    Ok(crate::projecao::projetar_competencias_seguindo(
+        &rec,
+        &excecoes,
+        &conciliacoes,
+        [ocorrencia.competencia],
+        qualquer_dia,
+        None,
+        crate::projecao::Apoio {
+            pagamentos: &pagamentos,
+            ..Default::default()
+        },
+    )
+    .into_iter()
+    .find(|o| o.id == *ocorrencia)
+    .map(|o| o.vencimento))
 }
 
 /// Cria o arquivo vazio com 0600 antes de o SQLite abri-lo (os arquivos `-wal` e `-shm`
@@ -466,6 +671,8 @@ pub(crate) struct Dados {
     pub recorrentes: Vec<Recorrente>,
     pub excecoes: HashMap<String, Vec<ExcecaoGravada>>,
     pub conciliacoes: HashMap<String, Vec<Conciliacao>>,
+    /// Os pagamentos informados vivos, por recorrente.
+    pub pagamentos: HashMap<String, Vec<PagamentoInformado>>,
     pub grupos: Vec<Grupo>,
     /// O início do acompanhamento, se definido.
     pub inicio: Option<Data>,
@@ -485,6 +692,7 @@ impl Dados {
         crate::projecao::Apoio {
             seguidas: self.seguidas_de(id),
             calculados: Some(calculados),
+            pagamentos: self.pagamentos_de(id),
         }
     }
 
@@ -502,6 +710,10 @@ impl Dados {
 
     pub fn conciliacoes_de(&self, id: &str) -> &[Conciliacao] {
         self.conciliacoes.get(id).map_or(&[], Vec::as_slice)
+    }
+
+    pub fn pagamentos_de(&self, id: &str) -> &[PagamentoInformado] {
+        self.pagamentos.get(id).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -788,6 +1000,94 @@ pub(crate) fn ler_conciliacoes(
     Ok(mapa)
 }
 
+/// Os pagamentos informados, por recorrente. `so_o` restringe a um recorrente;
+/// `incluir_desfeitos = false` tira os desfeitos. Do mais antigo ao mais novo.
+pub(crate) fn ler_pagamentos(
+    conexao: &Connection,
+    so_o: Option<&str>,
+    incluir_desfeitos: bool,
+) -> Resultado<HashMap<String, Vec<PagamentoInformado>>> {
+    let mut stmt = conexao.prepare(
+        "SELECT id, ocorrencia, valor, data, prova, ordem, origem, autor, criado_em, desfeito
+         FROM pagamento_informado
+         WHERE (?1 OR desfeito = 0)
+           AND (?2 IS NULL OR (ocorrencia >= ?2 || ':' AND ocorrencia < ?2 || ';'))
+         ORDER BY data, rowid",
+    )?;
+    let linhas = stmt
+        .query_map(params![incluir_desfeitos, so_o], |l| {
+            Ok((
+                l.get::<_, String>(0)?,
+                l.get::<_, String>(1)?,
+                l.get::<_, i64>(2)?,
+                l.get::<_, String>(3)?,
+                l.get::<_, Option<String>>(4)?,
+                l.get::<_, Option<String>>(5)?,
+                l.get::<_, String>(6)?,
+                l.get::<_, String>(7)?,
+                l.get::<_, String>(8)?,
+                l.get::<_, bool>(9)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut mapa: HashMap<String, Vec<PagamentoInformado>> = HashMap::new();
+    for (id, ocorrencia, valor, data, prova, ordem, origem, autor, criado_em, desfeito) in linhas {
+        let ocorrencia = IdOcorrencia::de_texto(&ocorrencia)
+            .ok_or_else(|| ErroDoPlanejamento::Banco("ocorrência inválida no banco".into()))?;
+        if so_o.is_some_and(|r| ocorrencia.recorrente != r) {
+            continue;
+        }
+        mapa.entry(ocorrencia.recorrente.clone())
+            .or_default()
+            .push(PagamentoInformado {
+                id,
+                ocorrencia,
+                valor: Centavos(valor),
+                data: ler_data(&data)?,
+                prova,
+                ordem,
+                origem: OrigemDoPagamento::de_texto(&origem).ok_or_else(|| {
+                    ErroDoPlanejamento::Banco("origem de pagamento inválida".into())
+                })?,
+                autor: de_json(&autor)?,
+                criado_em,
+                desfeito,
+            });
+    }
+    Ok(mapa)
+}
+
+/// Os itens de Para resolver ainda abertos, do mais antigo ao mais novo.
+pub(crate) fn ler_para_resolver(conexao: &Connection) -> Resultado<Vec<ItemParaResolver>> {
+    let mut stmt = conexao.prepare(
+        "SELECT id, ocorrencia, motivo, criado_em FROM para_resolver
+         WHERE resolvido_em IS NULL ORDER BY criado_em, rowid",
+    )?;
+    let linhas = stmt
+        .query_map([], |l| {
+            Ok((
+                l.get::<_, String>(0)?,
+                l.get::<_, String>(1)?,
+                l.get::<_, String>(2)?,
+                l.get::<_, String>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    linhas
+        .into_iter()
+        .map(|(id, ocorrencia, motivo, criado_em)| {
+            Ok(ItemParaResolver {
+                id,
+                ocorrencia: IdOcorrencia::de_texto(&ocorrencia).ok_or_else(|| {
+                    ErroDoPlanejamento::Banco("ocorrência inválida no banco".into())
+                })?,
+                motivo,
+                criado_em,
+            })
+        })
+        .collect()
+}
+
 pub(crate) fn ler_grupos(conexao: &Connection) -> Resultado<Vec<Grupo>> {
     let mut stmt = conexao.prepare("SELECT nome, posicao FROM grupos ORDER BY posicao, nome")?;
     let grupos = stmt
@@ -807,6 +1107,7 @@ pub(crate) fn carregar_dados(conexao: &Connection) -> Resultado<Dados> {
         recorrentes: ler_recorrentes(conexao, None, false)?,
         excecoes: ler_excecoes(conexao, None)?,
         conciliacoes: ler_conciliacoes(conexao, None)?,
+        pagamentos: ler_pagamentos(conexao, None, false)?,
         grupos: ler_grupos(conexao)?,
         inicio: ler_inicio(conexao)?,
         seguidas: ler_rubricas_seguidas(conexao)?,
@@ -943,8 +1244,13 @@ pub(crate) fn ler_inicio(conexao: &Connection) -> Resultado<Option<Data>> {
         .transpose()
 }
 
-/// Um recorrente com as exceções e as conciliações dele.
-pub(crate) type UmRecorrente = (Recorrente, Vec<ExcecaoGravada>, Vec<Conciliacao>);
+/// Um recorrente com as exceções, as conciliações e os pagamentos informados vivos dele.
+pub(crate) type UmRecorrente = (
+    Recorrente,
+    Vec<ExcecaoGravada>,
+    Vec<Conciliacao>,
+    Vec<PagamentoInformado>,
+);
 
 /// Um recorrente só, com as exceções e conciliações dele.
 pub(crate) fn carregar_um(conexao: &Connection, id: &str) -> Resultado<Option<UmRecorrente>> {
@@ -957,7 +1263,10 @@ pub(crate) fn carregar_um(conexao: &Connection, id: &str) -> Resultado<Option<Um
     let conciliacoes = ler_conciliacoes(conexao, Some(id))?
         .remove(id)
         .unwrap_or_default();
-    Ok(Some((rec, excecoes, conciliacoes)))
+    let pagamentos = ler_pagamentos(conexao, Some(id), false)?
+        .remove(id)
+        .unwrap_or_default();
+    Ok(Some((rec, excecoes, conciliacoes, pagamentos)))
 }
 
 /// Um id novo, aleatório (do próprio SQLite), com prefixo legível.
