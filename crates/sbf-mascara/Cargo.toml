@@ -1,0 +1,13 @@
+[package]
+name = "sbf-mascara"
+description = "A regra única de privacidade do texto livre (ADR-015, spec 18 D10): detectores de e-mail, chave aleatória, ID do Pix, CPF, CNPJ, telefone, agência, conta e números longos, com a marca escolhida pelo chamador"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+regex = { workspace = true }
+
+[lints]
+workspace = true

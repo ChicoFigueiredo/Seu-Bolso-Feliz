@@ -5876,6 +5876,7 @@ dependencies = [
  "regex",
  "reqwest",
  "sbf-livro",
+ "sbf-mascara",
  "serde",
  "serde_json",
  "sha2 0.10.9",
@@ -5979,6 +5980,13 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sbf-mascara"
+version = "0.1.0"
+dependencies = [
+ "regex",
 ]
 
 [[package]]
@@ -6170,6 +6178,7 @@ dependencies = [
  "sbf-chaveiro",
  "sbf-ia",
  "sbf-inventario",
+ "sbf-mascara",
  "sbf-mcp",
  "sbf-planejamento",
  "sbf-reconhecimento",
