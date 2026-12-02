@@ -1104,9 +1104,11 @@ mod testes {
             .iter()
             .map(|t| t["screenId"].as_str().unwrap())
             .collect();
-        // Um detalhe por ocorrência (a de novembro e a de outubro, em atraso) e a inicial por último.
-        assert_eq!(ids.len(), 3, "{ids:?}");
+        // Um detalhe por ocorrência (a de novembro e a de outubro, em atraso), a Tela de propostas
+        // da Rita e a inicial por último.
+        assert_eq!(ids.len(), 4, "{ids:?}");
         assert_eq!(*ids.last().unwrap(), "falta-pagar");
+        assert_eq!(ids[2], "propostas");
         assert!(ids[..2].iter().all(|i| i.starts_with("ocorrencia-")));
         assert!(telas.to_string().contains("Diarista"));
         // O banco e a pasta ficaram exatamente como estavam (nem `-wal` nem `-shm` sobraram).
