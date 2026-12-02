@@ -61,6 +61,30 @@ impl ConfigDaTriagem {
     }
 }
 
+/// A ponte com o Chico Hub (spec 18). Desligada por padrão: sem `ativo`, o worker não abre
+/// conexão nenhuma. A credencial M2M mora no Chaveiro (`conexao:hub/client_id` e
+/// `conexao:hub/client_secret`), nunca aqui.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ConfigDoHub {
+    /// A ponte sobe com o worker?
+    pub ativo: bool,
+    /// O endereço do Gateway (https).
+    pub base: String,
+    /// O id do plugin no Hub.
+    pub plugin: String,
+}
+
+impl Default for ConfigDoHub {
+    fn default() -> Self {
+        Self {
+            ativo: false,
+            base: "https://hub.chicofigueiredo.com.br".to_owned(),
+            plugin: "br.chico.seu-bolso-feliz".to_owned(),
+        }
+    }
+}
+
 /// A configuração do worker.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -80,6 +104,8 @@ pub struct Config {
     pub triagem: ConfigDaTriagem,
     /// Diferença do fuso local para o UTC, em horas (Brasil: -3).
     pub fuso_horas: i64,
+    /// A ponte com o Chico Hub.
+    pub hub: ConfigDoHub,
 }
 
 impl Default for Config {
@@ -92,6 +118,7 @@ impl Default for Config {
             telegram_minutos: 15,
             triagem: ConfigDaTriagem::default(),
             fuso_horas: -3,
+            hub: ConfigDoHub::default(),
         }
     }
 }
@@ -200,6 +227,19 @@ pub fn hora_local(agora: u64, fuso_horas: i64) -> u32 {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn o_hub_vem_desligado_e_o_arquivo_antigo_sem_hub_continua_valendo() {
+        let c = Config::default();
+        assert!(!c.hub.ativo);
+        assert_eq!(c.hub.base, "https://hub.chicofigueiredo.com.br");
+        assert_eq!(c.hub.plugin, "br.chico.seu-bolso-feliz");
+        let antigo: Config = serde_json::from_str(r#"{"gmail_minutos": 10}"#).unwrap();
+        assert!(!antigo.hub.ativo && antigo.gmail_minutos == 10);
+        let ligado: Config = serde_json::from_str(r#"{"hub": {"ativo": true}}"#).unwrap();
+        assert!(ligado.hub.ativo);
+        assert_eq!(ligado.hub.plugin, "br.chico.seu-bolso-feliz");
+    }
 
     #[test]
     fn janela_de_trabalho_normal_e_que_atravessa_a_noite() {

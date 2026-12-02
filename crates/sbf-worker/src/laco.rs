@@ -21,6 +21,9 @@
 //! 10. **Passada de padrões** (spec 15, D4): lê os documentos que já têm texto guardado com os
 //!     padrões de reconhecimento vigentes, só para marcar as listas (grava a execução, nunca
 //!     decisão, proposta nem Caixa de entrada). Lotes pequenos com pausa, com retomada.
+//! 11. **Ponte com o Chico Hub** (spec 18): se `hub.ativo` e o plano está injetado, o worker
+//!     sobe a thread da ponte (o long-poll não cabe no passo de 1 s); a cada passo o laço copia o
+//!     estado dela para `worker-estado.json` e os eventos dela para o log.
 //!
 //! O que cada etapa **faz** de verdade vem por trait ([`ColetorDeNuvem`], [`Triador`]), para
 //! o laço ser testável sem rclone nem `claude`. O estado vai para `worker-estado.json` a cada
@@ -35,6 +38,8 @@ use std::time::Duration;
 use rusqlite::Connection;
 use sbf_coleta::pastas::{self, Contadores, Opcoes, Varredor, Vigia};
 use sbf_inventario::caixa_de_entrada;
+
+use sbf_hub::{Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, RelogioDoSistema};
 
 use crate::config::{Config, hora_local};
 use crate::estado::{EstadoDoWorker, UltimaColeta, agora};
@@ -419,6 +424,21 @@ pub const INTERVALO_DOS_PONTOS: u64 = 6 * 3600;
 /// [`crate::estado::VALIDADE_S`].
 pub const BATIMENTO_DO_ESTADO: u64 = 10;
 
+/// O que o `sbf` entrega ao worker para a ponte com o Hub subir: a credencial M2M (do
+/// Chaveiro) e o plano do controle mensal (o adaptador sobre o `sbf-planejamento`).
+pub struct PreparoDoHub {
+    /// A credencial M2M do plugin.
+    pub credenciais: Credenciais,
+    /// O plano.
+    pub plano: Box<dyn PlanoDoHub>,
+}
+
+impl std::fmt::Debug for PreparoDoHub {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparoDoHub").finish_non_exhaustive()
+    }
+}
+
 /// O worker.
 pub struct Worker {
     dados: Dados,
@@ -435,6 +455,11 @@ pub struct Worker {
     passada: Option<Box<dyn PassadaDePadroes>>,
     reconhecedor_de_pastas: Option<Box<dyn ReconhecedorDePastas>>,
     registro: Registro,
+    /// A ponte com o Chico Hub (estado observável e eventos) e o que ela precisa para subir.
+    ponte: Ponte,
+    hub: Option<PreparoDoHub>,
+    /// O último estado da ponte copiado para o arquivo.
+    hub_copiado: Option<EstadoDaPonte>,
     /// O estado que vai para o arquivo.
     pub estado: EstadoDoWorker,
     vigia: Option<Vigia>,
@@ -526,6 +551,9 @@ impl Worker {
             passada: None,
             reconhecedor_de_pastas: None,
             registro,
+            ponte: Ponte::nova(),
+            hub: None,
+            hub_copiado: None,
             estado,
             vigia,
             varreduras: HashMap::new(),
@@ -555,6 +583,13 @@ impl Worker {
             vigiadas: w.estado.vigiando,
         });
         Ok(w)
+    }
+
+    /// Entrega a credencial e o plano da ponte com o Hub. Só sobe se `hub.ativo`.
+    #[must_use]
+    pub fn com_hub(mut self, preparo: PreparoDoHub) -> Self {
+        self.hub = Some(preparo);
+        self
     }
 
     /// Liga a coleta de mensageiros (sem mudar a assinatura de [`Worker::novo`]).
@@ -899,6 +934,7 @@ impl Worker {
             self.proximos_pontos = agora_ + INTERVALO_DOS_PONTOS;
             self.passo_dos_pontos();
         }
+        self.sincronizar_a_ponte();
         if self.sujo || agora_.saturating_sub(self.gravado_em) >= 10 {
             self.gravar_estado();
         }
@@ -1166,6 +1202,56 @@ impl Worker {
         self
     }
 
+    /// Sobe a thread da ponte, se `hub.ativo`. Sem o plano ou sem credencial, a ponte não sobe e
+    /// o estado diz por quê. A thread não é juntada à força na saída (ver [`Self::rodar`]).
+    fn subir_a_ponte(&mut self, parar: &Arc<AtomicBool>) -> Option<std::thread::JoinHandle<()>> {
+        if !self.config.hub.ativo {
+            self.ponte.desligar();
+            return None;
+        }
+        let Some(preparo) = self.hub.take() else {
+            let _ = self.registro.registrar(&Evento::Hub {
+                evento: "plano_do_hub_indisponivel",
+            });
+            self.ponte.indisponivel("plano do hub indisponível");
+            return None;
+        };
+        let config = sbf_hub::Config {
+            base: self.config.hub.base.clone(),
+            plugin: self.config.hub.plugin.clone(),
+            ..sbf_hub::Config::default()
+        };
+        let (ponte, parar) = (self.ponte.clone(), Arc::clone(parar));
+        std::thread::Builder::new()
+            .name("sbf-hub".to_owned())
+            .spawn(move || {
+                ponte.rodar(
+                    config,
+                    preparo.credenciais,
+                    preparo.plano,
+                    &RelogioDoSistema,
+                    &parar,
+                );
+            })
+            .ok()
+    }
+
+    /// Copia o estado da ponte para o arquivo e os eventos dela para o log.
+    fn sincronizar_a_ponte(&mut self) {
+        for evento in self.ponte.colher_eventos() {
+            let _ = self.registro.registrar(&Evento::Hub { evento });
+        }
+        if !self.config.hub.ativo {
+            return;
+        }
+        let agora_ = self.ponte.estado();
+        if self.hub_copiado.as_ref() != Some(&agora_) {
+            self.estado.hub = Some(agora_.clone());
+            self.hub_copiado = Some(agora_);
+            self.sujo = true;
+        }
+    }
+
     fn gravar_estado(&mut self) {
         match self.estado.gravar(&self.dados.estado()) {
             Ok(()) => {
@@ -1192,6 +1278,8 @@ impl Worker {
     pub fn rodar(&mut self, cancelar: &AtomicBool) {
         self.gravar_estado();
         let parar = AtomicBool::new(false);
+        let parar_a_ponte = Arc::new(AtomicBool::new(false));
+        let ponte = self.subir_a_ponte(&parar_a_ponte);
         let caminho = self.dados.estado();
         let pulso = Arc::clone(&self.pulso);
         let (pid, batimento_s) = (self.estado.pid, self.batimento_s);
@@ -1202,6 +1290,18 @@ impl Worker {
             }
             parar.store(true, Ordering::Relaxed);
         });
+        // A ponte pode estar no meio de um long-poll de até 30 s: espera um pouco e segue. A
+        // thread solta morre com o processo; uma ação aplicada e não respondida volta pelo id.
+        parar_a_ponte.store(true, Ordering::Relaxed);
+        if let Some(fio) = ponte {
+            let limite = std::time::Instant::now() + Duration::from_secs(2);
+            while !fio.is_finished() && std::time::Instant::now() < limite {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if fio.is_finished() {
+                let _ = fio.join();
+            }
+        }
         self.encerrar();
     }
 

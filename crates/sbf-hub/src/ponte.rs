@@ -153,6 +153,13 @@ impl Ponte {
         *travar(&self.estado) = EstadoDaPonte::Desligada;
     }
 
+    /// Marca a ponte como desconectada por um motivo de configuração (frase fixa).
+    pub fn indisponivel(&self, motivo: &str) {
+        *travar(&self.estado) = EstadoDaPonte::Desconectada {
+            motivo: motivo.to_owned(),
+        };
+    }
+
     /// Os eventos de log desde a última chamada (rótulos fixos, sem conteúdo).
     #[must_use]
     pub fn colher_eventos(&self) -> Vec<&'static str> {

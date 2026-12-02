@@ -6154,7 +6154,9 @@ version = "0.1.0"
 dependencies = [
  "rusqlite",
  "sbf-coleta",
+ "sbf-hub",
  "sbf-inventario",
+ "sbf-livro",
  "sbf-processo",
  "serde",
  "serde_json",

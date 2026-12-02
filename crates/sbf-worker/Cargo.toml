@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 sbf-coleta = { path = "../sbf-coleta" }
 sbf-processo = { path = "../sbf-processo" }
+sbf-hub = { path = "../sbf-hub" }
 rusqlite = { workspace = true }
 sbf-inventario = { workspace = true }
 serde = { workspace = true }
@@ -16,6 +17,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+sbf-livro = { path = "../sbf-livro", default-features = false }
 tempfile = { workspace = true }
 
 [lints]

@@ -1050,3 +1050,98 @@ fn falha_ao_ligar_ao_controle_vira_aviso_e_nao_derruba_o_reconhecimento() {
     assert!(!log.contains("passo=reconhecimento"), "{log}");
     assert!(!log.contains("vinculou automaticamente"), "{log}");
 }
+
+// ---------------------------------------------------------------- ponte com o Chico Hub (spec 18)
+
+fn preparo_do_hub() -> sbf_worker::laco::PreparoDoHub {
+    use sbf_hub::falso::PlanoFalso;
+    let d = |t: &str| sbf_livro_data(t);
+    sbf_worker::laco::PreparoDoHub {
+        credenciais: sbf_hub::Credenciais::novas("id-de-teste", "segredo-de-teste"),
+        plano: Box::new(PlanoFalso::novo(
+            d("2026-12-01"),
+            d("2026-11-20"),
+            d("2026-12-19"),
+            vec![],
+            vec![],
+        )),
+    }
+}
+
+fn sbf_livro_data(t: &str) -> sbf_livro::Data {
+    sbf_livro::Data::de_iso(t).unwrap()
+}
+
+/// Roda o laço por `ms` e devolve o log.
+fn rodar_por(c: &Cenario, w: &mut Worker, ms: u64) -> String {
+    let cancelar = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(Duration::from_millis(ms));
+            cancelar.store(true, Ordering::Relaxed);
+        });
+        w.rodar(&cancelar);
+    });
+    std::fs::read_to_string(c.dados.log()).unwrap()
+}
+
+#[test]
+fn hub_desligado_nao_sobe_a_ponte_nem_toca_o_estado() {
+    let c = cenario();
+    let mut w = Worker::novo(c.dados.clone(), Config::default(), None, None)
+        .unwrap()
+        .com_hub(preparo_do_hub());
+    let log = rodar_por(&c, &mut w, 1500);
+    assert!(!log.contains("hub evento="), "{log}");
+    let e = EstadoDoWorker::ler(&c.dados.estado()).unwrap();
+    assert_eq!(e.hub, None);
+}
+
+#[test]
+fn hub_ativo_sem_o_plano_diz_que_o_plano_esta_indisponivel() {
+    let c = cenario();
+    let mut config = Config::default();
+    config.hub.ativo = true;
+    let mut w = Worker::novo(c.dados.clone(), config, None, None).unwrap();
+    let log = rodar_por(&c, &mut w, 1500);
+    assert!(
+        log.contains("hub evento=plano_do_hub_indisponivel"),
+        "{log}"
+    );
+    let e = EstadoDoWorker::ler(&c.dados.estado()).unwrap();
+    assert_eq!(
+        e.hub,
+        Some(sbf_hub::EstadoDaPonte::Desconectada {
+            motivo: "plano do hub indisponível".to_owned()
+        })
+    );
+}
+
+#[test]
+fn hub_ativo_com_plano_sobe_a_ponte_em_thread_propria_e_o_estado_vai_ao_arquivo() {
+    let c = cenario();
+    let mut config = Config::default();
+    config.hub.ativo = true;
+    // Porta fechada: a ponte conecta, falha e fica em "sem conexão" sem travar o laço de 1 s.
+    config.hub.base = "http://127.0.0.1:9".to_owned();
+    let mut w = Worker::novo(c.dados.clone(), config, None, None)
+        .unwrap()
+        .com_hub(preparo_do_hub());
+    let t0 = std::time::Instant::now();
+    let log = rodar_por(&c, &mut w, 2500);
+    assert!(
+        t0.elapsed() < Duration::from_secs(8),
+        "a saída não espera a ponte"
+    );
+    assert!(log.contains("hub evento=conectando"), "{log}");
+    assert!(log.contains("hub evento=sem_conexao"), "{log}");
+    assert!(
+        !log.contains("segredo-de-teste") && !log.contains("id-de-teste"),
+        "{log}"
+    );
+    let e = EstadoDoWorker::ler(&c.dados.estado()).unwrap();
+    assert!(matches!(
+        e.hub,
+        Some(sbf_hub::EstadoDaPonte::Desconectada { ref motivo }) if motivo == "sem conexão com o Gateway"
+    ));
+}
