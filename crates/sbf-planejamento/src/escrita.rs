@@ -166,6 +166,22 @@ pub(crate) fn aplicar_na(
         Alteracao::DefinirApelidoDaConta { codigo, apelido } => {
             definir_apelido_da_conta(c, codigo, apelido.as_deref(), autor, agora)?
         }
+        Alteracao::CriarComPagamento {
+            recorrente,
+            valor,
+            data,
+            ordem,
+            origem,
+        } => criar_com_pagamento(
+            c,
+            recorrente,
+            *valor,
+            *data,
+            ordem.as_deref(),
+            *origem,
+            autor,
+            agora,
+        )?,
         Alteracao::InformarPagamento {
             ocorrencia,
             valor,
@@ -626,6 +642,43 @@ fn criar_recorrente(
     })
 }
 
+/// Um compromisso avulso e o pagamento informado dele, na mesma transação (D20).
+#[allow(clippy::too_many_arguments)]
+fn criar_com_pagamento(
+    c: &Connection,
+    novo: &NovoRecorrente,
+    valor: crate::Centavos,
+    data: Data,
+    ordem: Option<&str>,
+    origem: crate::OrigemDoPagamento,
+    autor: &Autor,
+    agora: &str,
+) -> Resultado<Feito> {
+    let Frequencia::Unica { data: vence } = novo.primeira_versao.frequencia else {
+        return invalida("o compromisso avulso tem frequência única");
+    };
+    if valor.0 <= 0 {
+        return invalida("o valor do pagamento tem de ser maior que zero");
+    }
+    let criado = criar_recorrente(c, novo, None, agora)?;
+    let ocorrencia = id_da_ocorrencia(c, &criado.alvo, Competencia::de_data(vence))?;
+    informar_pagamento(
+        c,
+        &ocorrencia,
+        valor,
+        data,
+        None,
+        ordem,
+        origem,
+        autor,
+        agora,
+    )?;
+    Ok(Feito {
+        resumo: "Criou o compromisso avulso e informou o pagamento.".into(),
+        ..criado
+    })
+}
+
 fn aplicar_mudanca(v: &mut Versao, m: &MudancaDeVersao) {
     if let Some(valor) = m.valor {
         v.valor = valor;
@@ -691,22 +744,29 @@ fn editar(
     }
     let (resumo, inversa) = match escopo {
         Escopo::SoEsteMes(competencia) => {
-            let so_valor = campos == ["valor"];
-            let Some(Some(valor)) = mudanca.valor.filter(|_| so_valor) else {
-                return invalida("só o valor muda só neste mês, e ele precisa ter valor");
-            };
             let ocorrencia = id_da_ocorrencia(c, id, competencia)?;
-            let exc = registrar_excecao(
-                c,
-                &ocorrencia,
-                &Excecao::ValorSoDesteMes { valor },
-                autor,
-                agora,
-            )?;
-            (
-                format!("Mudou o valor só de {competencia}."),
-                inversa_de(Alteracao::DesfazerExcecao { id: exc }),
-            )
+            let (excecao, resumo) = if campos == ["valor"] {
+                let Some(Some(valor)) = mudanca.valor else {
+                    return invalida("só o valor muda só neste mês, e ele precisa ter valor");
+                };
+                (
+                    Excecao::ValorSoDesteMes { valor },
+                    format!("Mudou o valor só de {competencia}."),
+                )
+            } else if campos == ["centro"] {
+                let Some(Some(centro)) = mudanca.centro.clone() else {
+                    return invalida("o centro só deste mês precisa de um centro");
+                };
+                nao_vazio(&centro, "o centro")?;
+                (
+                    Excecao::CentroSoDesteMes { centro },
+                    format!("Mudou o centro só de {competencia}."),
+                )
+            } else {
+                return invalida("só o valor ou só o centro mudam só neste mês");
+            };
+            let exc = registrar_excecao(c, &ocorrencia, &excecao, autor, agora)?;
+            (resumo, inversa_de(Alteracao::DesfazerExcecao { id: exc }))
         }
         Escopo::DaquiEmDiante(competencia) => {
             if let Some(f) = &mudanca.frequencia {
@@ -792,6 +852,7 @@ fn tipo_da_excecao(e: &Excecao) -> &'static str {
         Excecao::ValorSoDesteMes { .. } => "valor_so_deste_mes",
         Excecao::PagoInformado { .. } => "pago_informado",
         Excecao::QuantidadeSoDesteMes { .. } => "quantidade_so_deste_mes",
+        Excecao::CentroSoDesteMes { .. } => "centro_so_deste_mes",
     }
 }
 
@@ -992,6 +1053,9 @@ fn excecao_avulsa(
         Excecao::PagoInformado { .. } => format!("Pago informado legado em {ocorrencia}."),
         Excecao::QuantidadeSoDesteMes { .. } => {
             format!("Ajustou a quantidade só de {}.", ocorrencia.competencia)
+        }
+        Excecao::CentroSoDesteMes { .. } => {
+            format!("Mudou o centro só de {}.", ocorrencia.competencia)
         }
     };
     Ok(Feito {
@@ -1503,12 +1567,12 @@ fn vincular_documento(
         ],
     )?;
     Ok(Feito {
+        inversa: inversa_de(Alteracao::DesvincularDocumento { id: id.clone() }),
         alvo: id,
         recorrente: Some(recorrente),
         resumo: "Vinculou um documento.".into(),
         versao_nova: rec.versao_do_registro,
         grava_historico: true,
-        inversa: None,
     })
 }
 

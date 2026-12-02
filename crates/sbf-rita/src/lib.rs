@@ -17,6 +17,7 @@ pub mod esqueleto;
 pub mod ferramentas;
 pub mod laco;
 pub mod mcp;
+pub mod ordens;
 pub mod pre_teste;
 pub mod prompt;
 pub mod provedores;

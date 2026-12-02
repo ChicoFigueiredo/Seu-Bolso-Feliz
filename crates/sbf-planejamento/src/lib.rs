@@ -377,6 +377,10 @@ pub enum Excecao {
     QuantidadeSoDesteMes {
         quantidade: i64,
     },
+    /// O centro só desta ocorrência (spec 18, R11): as outras seguem o da versão.
+    CentroSoDesteMes {
+        centro: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -920,7 +924,8 @@ impl Autor {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "tipo", rename_all = "snake_case")]
 pub enum Escopo {
-    /// Só o valor deste mês (vira [`Excecao::ValorSoDesteMes`]). Outros campos: inválido.
+    /// Só o valor deste mês (vira [`Excecao::ValorSoDesteMes`]) ou só o centro (vira
+    /// [`Excecao::CentroSoDesteMes`]). Outros campos: inválido.
     SoEsteMes(Competencia),
     /// Versão nova a partir desta competência; as anteriores não mudam.
     DaquiEmDiante(Competencia),
@@ -1115,6 +1120,17 @@ pub enum Alteracao {
     DefinirApelidoDaConta {
         codigo: String,
         apelido: Option<String>,
+    },
+    /// Um compromisso avulso (`Frequencia::Unica`) já com o pagamento informado na ocorrência
+    /// dele, num passo só (spec 18, D20): é o que "paguei o encanador, R$ 200" vira quando
+    /// nenhuma ocorrência casa. Desfazer tira o compromisso.
+    CriarComPagamento {
+        recorrente: NovoRecorrente,
+        /// Positivo.
+        valor: Centavos,
+        data: Data,
+        ordem: Option<String>,
+        origem: OrigemDoPagamento,
     },
     /// Soma um pagamento informado à ocorrência (D6). Com `prova`, a mesma prova na mesma
     /// ocorrência não conta duas vezes: a segunda vez não grava nada.

@@ -38,6 +38,8 @@ uso: sbf rita [--inventario <cofre>] --documento <sha|caminho> [opções] \"pedi
   --modelo <nome>            o modelo (padrão do local: qwen3-coder:30b)
   --area <nome>              a área que a tela mostraria (padrão: Documentos)
 
+Para ensaiar uma ordem do celular: `sbf rita ordem --ajuda`.
+
 Só lê o cofre. A única escrita é um RASCUNHO em regras.sqlite, depois de um backup, e uma
 linha por envio em saida_ia (ADR-015): sem o inventário do cofre, nada é enviado. Rita nunca
 ativa nada.";
@@ -340,6 +342,10 @@ fn executar(l: &Linha) -> Result<(), String> {
 }
 
 pub fn rodar(args: &[String]) -> ExitCode {
+    // `sbf rita ordem ...`: o motor de ordens do celular (spec 18), em `rita_ordem.rs`.
+    if args.first().map(String::as_str) == Some("ordem") {
+        return crate::rita_ordem::rodar(&args[1..]);
+    }
     let l = match separar(args) {
         Ok(l) => l,
         Err(m) => {

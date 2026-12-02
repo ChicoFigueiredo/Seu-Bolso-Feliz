@@ -2983,6 +2983,7 @@ fn aba_excecoes(ui: &mut Ui, v: &[sbf_planejamento::ExcecaoGravada]) {
             Excecao::ValorSoDesteMes { .. } => "Valor só deste mês",
             Excecao::PagoInformado { .. } => "Pago informado (legado)",
             Excecao::QuantidadeSoDesteMes { .. } => "Quantidade só deste mês",
+            Excecao::CentroSoDesteMes { .. } => "Centro só deste mês",
         };
         componentes::cartao(ui, |ui| {
             ui.label(

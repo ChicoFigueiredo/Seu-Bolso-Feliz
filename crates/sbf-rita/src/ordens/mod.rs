@@ -1,0 +1,22 @@
+//! O motor de ordens da Rita (spec 18, F2).
+pub(crate) mod despacho;
+pub mod ferramentas;
+pub mod formato;
+pub mod laco;
+pub mod mascara;
+pub mod prompt;
+pub mod provedores;
+pub(crate) mod similar;
+pub mod sqlite;
+pub mod tipos;
+
+pub use tipos::*;
+
+pub use ferramentas::{
+    Aplicacao, CandidatoDeMovimento, CatalogoDaOrdem, CompromissoAchado, EscopoDoCentro,
+    FERRAMENTAS_DA_ORDEM, FerramentasDaOrdem, NovoAvulso, Proposto, definicoes,
+};
+pub use laco::{DESTINATARIO_DAS_ORDENS, RegistroDeSaida, processar};
+pub use prompt::TETO_DE_CHAMADAS;
+pub use provedores::{CadeiaDeProvedores, ConfiguracaoDasOrdens};
+pub use sqlite::{FerramentasSqlite, GravadorDePadroes};

@@ -1546,6 +1546,13 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
         Alteracao::CriarRecorrente { recorrente, .. } => {
             format!("Criar o compromisso \u{201c}{}\u{201d}.", recorrente.nome)
         }
+        Alteracao::CriarComPagamento {
+            recorrente, valor, ..
+        } => format!(
+            "Criar o compromisso avulso \u{201c}{}\u{201d} já com o pagamento de {}.",
+            recorrente.nome,
+            reais(*valor)
+        ),
         Alteracao::Editar {
             recorrente,
             escopo: e,
@@ -1666,6 +1673,9 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
                     format!(
                         "Ajustar a quantidade de \u{201c}{n}\u{201d} só em {mes} para {quantidade}."
                     )
+                }
+                Excecao::CentroSoDesteMes { centro } => {
+                    format!("Mudar o centro de \u{201c}{n}\u{201d} só em {mes} para {centro}.")
                 }
             }
         }
