@@ -1057,14 +1057,17 @@ fn preparo_do_hub() -> sbf_worker::laco::PreparoDoHub {
     use sbf_hub::falso::PlanoFalso;
     let d = |t: &str| sbf_livro_data(t);
     sbf_worker::laco::PreparoDoHub {
-        credenciais: sbf_hub::Credenciais::novas("id-de-teste", "segredo-de-teste"),
-        plano: Box::new(PlanoFalso::novo(
+        credenciais: Some(sbf_hub::Credenciais::novas(
+            "id-de-teste",
+            "segredo-de-teste",
+        )),
+        plano: Some(Box::new(PlanoFalso::novo(
             d("2026-12-01"),
             d("2026-11-20"),
             d("2026-12-19"),
             vec![],
             vec![],
-        )),
+        ))),
     }
 }
 
@@ -1143,5 +1146,24 @@ fn hub_ativo_com_plano_sobe_a_ponte_em_thread_propria_e_o_estado_vai_ao_arquivo(
     assert!(matches!(
         e.hub,
         Some(sbf_hub::EstadoDaPonte::Desconectada { ref motivo }) if motivo == "sem conexão com o Gateway"
+    ));
+}
+
+#[test]
+fn hub_ativo_com_plano_mas_sem_credencial_diz_o_que_falta() {
+    let c = cenario();
+    let mut config = Config::default();
+    config.hub.ativo = true;
+    let mut preparo = preparo_do_hub();
+    preparo.credenciais = None;
+    let mut w = Worker::novo(c.dados.clone(), config, None, None)
+        .unwrap()
+        .com_hub(preparo);
+    let log = rodar_por(&c, &mut w, 1200);
+    assert!(log.contains("hub evento=sem_credencial_do_hub"), "{log}");
+    let e = EstadoDoWorker::ler(&c.dados.estado()).unwrap();
+    assert!(matches!(
+        e.hub,
+        Some(sbf_hub::EstadoDaPonte::Desconectada { ref motivo }) if motivo.contains("sbf hub credencial")
     ));
 }

@@ -425,12 +425,13 @@ pub const INTERVALO_DOS_PONTOS: u64 = 6 * 3600;
 pub const BATIMENTO_DO_ESTADO: u64 = 10;
 
 /// O que o `sbf` entrega ao worker para a ponte com o Hub subir: a credencial M2M (do
-/// Chaveiro) e o plano do controle mensal (o adaptador sobre o `sbf-planejamento`).
+/// Chaveiro) e o plano do controle mensal (o adaptador sobre o `sbf-planejamento`). Cada peça
+/// pode faltar: a ponte só sobe com as duas, e o estado diz qual falta.
 pub struct PreparoDoHub {
-    /// A credencial M2M do plugin.
-    pub credenciais: Credenciais,
-    /// O plano.
-    pub plano: Box<dyn PlanoDoHub>,
+    /// A credencial M2M do plugin, se está no Chaveiro.
+    pub credenciais: Option<Credenciais>,
+    /// O plano, se o adaptador existe.
+    pub plano: Option<Box<dyn PlanoDoHub>>,
 }
 
 impl std::fmt::Debug for PreparoDoHub {
@@ -1209,11 +1210,23 @@ impl Worker {
             self.ponte.desligar();
             return None;
         }
-        let Some(preparo) = self.hub.take() else {
+        let (credenciais, plano) = match self.hub.take() {
+            Some(PreparoDoHub { credenciais, plano }) => (credenciais, plano),
+            None => (None, None),
+        };
+        let Some(plano) = plano else {
             let _ = self.registro.registrar(&Evento::Hub {
                 evento: "plano_do_hub_indisponivel",
             });
             self.ponte.indisponivel("plano do hub indisponível");
+            return None;
+        };
+        let Some(credenciais) = credenciais else {
+            let _ = self.registro.registrar(&Evento::Hub {
+                evento: "sem_credencial_do_hub",
+            });
+            self.ponte
+                .indisponivel("sem credencial do hub no chaveiro (sbf hub credencial)");
             return None;
         };
         let config = sbf_hub::Config {
@@ -1225,13 +1238,7 @@ impl Worker {
         std::thread::Builder::new()
             .name("sbf-hub".to_owned())
             .spawn(move || {
-                ponte.rodar(
-                    config,
-                    preparo.credenciais,
-                    preparo.plano,
-                    &RelogioDoSistema,
-                    &parar,
-                );
+                ponte.rodar(config, credenciais, plano, &RelogioDoSistema, &parar);
             })
             .ok()
     }

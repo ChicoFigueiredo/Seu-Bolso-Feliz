@@ -12,6 +12,9 @@
 //!   a interface só espia o canal.
 //! - **E-mail** ([`crate::email_ui`]): as contas (Gmail; o Outlook está em breve), com Entrar,
 //!   Sair, rótulos seguidos e credenciais do aplicativo.
+//! - **Chico Hub** (spec 18): o estado da ponte do worker (Desligada, Ok ou Atenção), a última Tela
+//!   publicada e quantas ações do celular foram aplicadas. Só lê `worker.json` e
+//!   `worker-estado.json`; quem liga é `hub.ativo` e a credencial, `sbf hub credencial`.
 //! - **Pluggy** e **pastas do worker**: só o estado, lido do que já existe no inventário e em
 //!   `worker.json` (nada é consultado na rede).
 
@@ -70,15 +73,18 @@ pub enum AbaDeConexoes {
     Pastas,
     /// Os provedores de IA de Rita (spec 15).
     Ia,
+    /// A ponte com o Chico Hub (spec 18).
+    Hub,
 }
 
 impl AbaDeConexoes {
-    const TODAS: [Self; 5] = [
+    const TODAS: [Self; 6] = [
         Self::Telegram,
         Self::Email,
         Self::Pluggy,
         Self::Pastas,
         Self::Ia,
+        Self::Hub,
     ];
 
     /// O nome guardado nas preferências.
@@ -90,6 +96,7 @@ impl AbaDeConexoes {
             Self::Pluggy => "pluggy",
             Self::Pastas => "pastas",
             Self::Ia => "ia",
+            Self::Hub => "hub",
         }
     }
 
@@ -102,6 +109,7 @@ impl AbaDeConexoes {
             Self::Pluggy => "Pluggy e bancos",
             Self::Pastas => "Pastas vigiadas",
             Self::Ia => "IA",
+            Self::Hub => "Chico Hub",
         }
     }
 
@@ -112,6 +120,57 @@ impl AbaDeConexoes {
             .into_iter()
             .find(|a| a.chave() == c)
             .unwrap_or_default()
+    }
+}
+
+/// O que a aba do Chico Hub mostra: `hub.ativo` do `worker.json` e o estado que a ponte deixou em
+/// `worker-estado.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct LeituraDoHub {
+    /// `hub.ativo` está ligado em `worker.json`.
+    pub ativo: bool,
+    /// O worker está rodando agora.
+    pub worker_rodando: bool,
+    /// O estado da ponte, se o worker o escreveu.
+    pub estado: Option<sbf_hub::EstadoDaPonte>,
+}
+
+impl LeituraDoHub {
+    /// Lê da pasta de dados do app. `agora_s` e `agora_ms` são o relógio do sistema.
+    #[must_use]
+    pub fn ler(dados: &Path, agora_s: u64) -> Self {
+        let ativo = sbf_worker::config::Config::carregar(&dados.join("worker.json"))
+            .is_ok_and(|c| c.hub.ativo);
+        let worker = sbf_worker::estado::EstadoDoWorker::ler(&dados.join("worker-estado.json"));
+        Self {
+            ativo,
+            worker_rodando: worker.as_ref().is_some_and(|e| e.rodando(agora_s)),
+            estado: worker.and_then(|e| e.hub),
+        }
+    }
+
+    /// A bolinha da aba: Ok com a ponte conectada, Atenção quando está ligada mas não funciona
+    /// (worker parado, desconectada, conectando), Desligado quando `hub.ativo` está desligado.
+    #[must_use]
+    pub fn ponto(&self) -> PontoDeEstado {
+        use sbf_hub::EstadoDaPonte as E;
+        if !self.ativo {
+            return PontoDeEstado::Desligado;
+        }
+        match (&self.estado, self.worker_rodando) {
+            (Some(E::Conectada { .. }), true) => PontoDeEstado::Ok,
+            _ => PontoDeEstado::Atencao,
+        }
+    }
+
+    /// O rótulo curto do estado.
+    #[must_use]
+    pub fn rotulo(&self) -> &'static str {
+        match self.ponto() {
+            PontoDeEstado::Ok => "Ok",
+            PontoDeEstado::Atencao => "Atenção",
+            PontoDeEstado::Desligado => "Desligada",
+        }
     }
 }
 
@@ -177,6 +236,7 @@ pub struct Conexoes {
     escolhida: Option<Conversa>,
     pluggy: Vec<LinhaDeFonte>,
     pastas: Vec<LinhaDeFonte>,
+    hub: LeituraDoHub,
     lido_em: Option<Instant>,
     fontes_lidas_em: Option<Instant>,
     coletando: Option<Receiver<Result<String, String>>>,
@@ -313,6 +373,7 @@ impl Conexoes {
         {
             self.pluggy = ler_conexoes(&a.cofre);
             self.pastas = ler_pastas(&a.dados, &a.cofre);
+            self.hub = LeituraDoHub::ler(&a.dados, agora_em_segundos());
             self.fontes_lidas_em = Some(Instant::now());
         }
     }
@@ -426,6 +487,7 @@ impl Conexoes {
                         "O worker não vigia nenhuma pasta (Opções › Worker).",
                     ),
                     AbaDeConexoes::Ia => self.ia.desenhar(ui),
+                    AbaDeConexoes::Hub => hub_ui(ui, &self.hub),
                 }
             });
     }
@@ -466,6 +528,7 @@ impl Conexoes {
                 }
             }
             AbaDeConexoes::Ia => self.ia.ponto(),
+            AbaDeConexoes::Hub => self.hub.ponto(),
         }
     }
 
@@ -654,6 +717,47 @@ impl Conexoes {
     }
 }
 
+fn agora_em_segundos() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// A aba Chico Hub: estado, última Tela publicada e ações aplicadas.
+fn hub_ui(ui: &mut Ui, h: &LeituraDoHub) {
+    let p = tema::paleta(ui.ctx());
+    componentes::cartao(ui, |ui| {
+        ui.horizontal(|ui| {
+            ui.label(crate::icones::icone_cor(
+                "account_balance_wallet",
+                18.0,
+                p.tinta,
+            ));
+            componentes::titulo(ui, "Chico Hub", 16.0);
+            componentes::selo(ui, "só estado", p.superficie_3, p.tinta_suave);
+        });
+        ui.horizontal(|ui| {
+            ponto(ui, h.ponto());
+            ui.label(RichText::new(h.rotulo()).strong());
+        });
+        let agora_ms = i64::try_from(agora_em_segundos()).unwrap_or(0) * 1000;
+        let frase = match (&h.estado, h.ativo) {
+            (_, false) => "A ponte está desligada (hub.ativo = false em worker.json).".to_owned(),
+            (_, true) if !h.worker_rodando => {
+                "O worker está parado: a ponte só roda com ele.".to_owned()
+            }
+            (Some(e), true) => e.frase(agora_ms),
+            (None, true) => "Sem estado ainda: o worker acabou de subir.".to_owned(),
+        };
+        ui.label(RichText::new(frase).color(p.tinta_suave));
+        ui.label(
+            RichText::new("Para ligar: hub.ativo em worker.json e a credencial no chaveiro (sbf hub credencial). O que se faz no celular com o computador desligado espera e é aplicado quando ele volta.")
+                .size(12.0)
+                .color(p.tinta_suave),
+        );
+    });
+}
+
 fn fontes_ui(ui: &mut Ui, titulo: &str, icone: &str, linhas: &[LinhaDeFonte], vazio: &str) {
     let p = tema::paleta(ui.ctx());
     componentes::cartao(ui, |ui| {
@@ -834,6 +938,59 @@ mod testes {
         let cfg = Config::carregar(&d.path().join(ARQUIVO_DA_CONFIG)).unwrap();
         assert!(!cfg.segue("-1") && cfg.segue("-2"));
         assert_eq!(cfg.seguidas.len(), 1);
+    }
+
+    #[test]
+    fn a_aba_do_hub_le_o_worker_e_distingue_desligada_ok_e_atencao() {
+        use sbf_hub::EstadoDaPonte as E;
+        let d = tempfile::tempdir().unwrap();
+        // Sem arquivo nenhum: desligada.
+        let h = LeituraDoHub::ler(d.path(), 1_000);
+        assert_eq!(
+            (h.ponto(), h.rotulo()),
+            (PontoDeEstado::Desligado, "Desligada")
+        );
+
+        // Ligada em worker.json, worker rodando e ponte conectada: Ok.
+        std::fs::write(d.path().join("worker.json"), r#"{"hub": {"ativo": true}}"#).unwrap();
+        let rodando = sbf_worker::estado::EstadoDoWorker {
+            pid: std::process::id(),
+            atualizado_em: 1_000,
+            hub: Some(E::Conectada {
+                ultima_tela_em: Some(5),
+                acoes_aplicadas: 2,
+            }),
+            ..sbf_worker::estado::EstadoDoWorker::default()
+        };
+        std::fs::write(
+            d.path().join("worker-estado.json"),
+            serde_json::to_vec(&rodando).unwrap(),
+        )
+        .unwrap();
+        let h = LeituraDoHub::ler(d.path(), 1_010);
+        assert_eq!((h.ponto(), h.rotulo()), (PontoDeEstado::Ok, "Ok"));
+
+        // Ponte desconectada: Atenção.
+        let caida = sbf_worker::estado::EstadoDoWorker {
+            hub: Some(E::Desconectada {
+                motivo: "credencial recusada".into(),
+            }),
+            ..rodando.clone()
+        };
+        std::fs::write(
+            d.path().join("worker-estado.json"),
+            serde_json::to_vec(&caida).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(LeituraDoHub::ler(d.path(), 1_010).rotulo(), "Atenção");
+
+        // Worker parado (estado velho): Atenção, mesmo com a ponte "conectada" no arquivo.
+        std::fs::write(
+            d.path().join("worker-estado.json"),
+            serde_json::to_vec(&rodando).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(LeituraDoHub::ler(d.path(), 9_999).rotulo(), "Atenção");
     }
 
     #[test]

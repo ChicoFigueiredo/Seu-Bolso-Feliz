@@ -15,7 +15,7 @@ use serde_json::json;
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
 use crate::despacho::{Resposta, despachar};
-use crate::formato::{dia_de, hora_de};
+use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
 use crate::plano::{PlanoDoHub, VisaoDoCiclo};
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
@@ -90,6 +90,36 @@ pub enum EstadoDaPonte {
         /// Por quê.
         motivo: String,
     },
+}
+
+impl EstadoDaPonte {
+    /// Uma frase curta para a janela e para `sbf hub estado`. `agora_ms` decide se a última
+    /// Tela é "de hoje" (só a hora) ou de outro dia (dia e hora). Nunca leva conteúdo.
+    #[must_use]
+    pub fn frase(&self, agora_ms: i64) -> String {
+        match self {
+            Self::Desligada => "desligada".to_owned(),
+            Self::Conectando => "conectando".to_owned(),
+            Self::Conectada {
+                ultima_tela_em,
+                acoes_aplicadas,
+            } => {
+                let tela = match ultima_tela_em {
+                    None => "nenhuma Tela publicada ainda".to_owned(),
+                    Some(ms) if dia_de(*ms) == dia_de(agora_ms) => {
+                        format!("última Tela às {}", hora_minuto(*ms))
+                    }
+                    Some(ms) => format!(
+                        "última Tela em {} às {}",
+                        dia_mes(dia_de(*ms)),
+                        hora_minuto(*ms)
+                    ),
+                };
+                format!("conectada · {tela} · {acoes_aplicadas} ações aplicadas")
+            }
+            Self::Desconectada { motivo } => format!("desconectada: {motivo}"),
+        }
+    }
 }
 
 const MOTIVO_SEM_REDE: &str = "sem conexão com o Gateway";
@@ -499,5 +529,51 @@ impl Laco<'_> {
         for (id, r) in fila {
             self.responder(id, r);
         }
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn a_frase_do_estado_nao_leva_conteudo() {
+        // 2026-12-01 12:30 em São Paulo.
+        let agora = 1_796_139_000_000;
+        assert_eq!(EstadoDaPonte::Desligada.frase(agora), "desligada");
+        let c = EstadoDaPonte::Conectada {
+            ultima_tela_em: Some(agora - 60_000),
+            acoes_aplicadas: 3,
+        };
+        assert_eq!(
+            c.frase(agora),
+            "conectada · última Tela às 12:29 · 3 ações aplicadas"
+        );
+        let antiga = EstadoDaPonte::Conectada {
+            ultima_tela_em: Some(agora - 86_400_000),
+            acoes_aplicadas: 0,
+        };
+        assert_eq!(
+            antiga.frase(agora),
+            "conectada · última Tela em 30/11 às 12:30 · 0 ações aplicadas"
+        );
+        let d = EstadoDaPonte::Desconectada {
+            motivo: "credencial recusada".to_owned(),
+        };
+        assert_eq!(d.frase(agora), "desconectada: credencial recusada");
+    }
+
+    #[test]
+    fn o_estado_vai_e_volta_pelo_json_do_arquivo_do_worker() {
+        let e = EstadoDaPonte::Conectada {
+            ultima_tela_em: Some(5),
+            acoes_aplicadas: 2,
+        };
+        let t = serde_json::to_string(&e).unwrap();
+        assert_eq!(serde_json::from_str::<EstadoDaPonte>(&t).unwrap(), e);
+        assert_eq!(
+            serde_json::to_string(&EstadoDaPonte::Desligada).unwrap(),
+            r#"{"situacao":"desligada"}"#
+        );
     }
 }

@@ -91,7 +91,7 @@ fn gravar(config: &Config) -> Result<(), String> {
 }
 
 /// Lê uma linha do terminal (na saída de erro, para não sujar a saída).
-fn ler_linha(pergunta: &str) -> Result<Zeroizing<String>, String> {
+pub(crate) fn ler_linha(pergunta: &str) -> Result<Zeroizing<String>, String> {
     eprint!("{pergunta}");
     let _ = std::io::stderr().flush();
     let mut linha = Zeroizing::new(String::new());
@@ -101,7 +101,7 @@ fn ler_linha(pergunta: &str) -> Result<Zeroizing<String>, String> {
     Ok(Zeroizing::new(linha.trim().to_owned()))
 }
 
-fn eco(ligado: bool) {
+pub(crate) fn eco(ligado: bool) {
     let _ = std::process::Command::new("stty")
         .arg(if ligado { "echo" } else { "-echo" })
         .stdin(std::process::Stdio::inherit())
