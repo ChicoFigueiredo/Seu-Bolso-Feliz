@@ -45,7 +45,7 @@ struct Pedido {
     comando: Comando,
 }
 
-/// `ia:<modelo>`, `regra:<nome>`, `usuario`, `importacao` ou `mcp`.
+/// `ia:<modelo>`, `regra:<nome>`, `usuario`, `importacao`, `mcp`, `hub` ou `rita`.
 fn autor_de(texto: &str) -> Result<Autor, String> {
     let texto = texto.trim();
     match texto.split_once(':') {
@@ -59,6 +59,8 @@ fn autor_de(texto: &str) -> Result<Autor, String> {
             "usuario" => Ok(Autor::Usuario),
             "importacao" => Ok(Autor::Importacao),
             "mcp" => Ok(Autor::Mcp),
+            "hub" => Ok(Autor::Hub),
+            "rita" => Ok(Autor::Rita),
             _ => Err(format!("autor desconhecido: {texto}")),
         },
         Some(_) => Err(format!("autor desconhecido: {texto}")),
