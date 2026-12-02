@@ -33,7 +33,7 @@ mod resumo;
 mod rotulo;
 mod servico;
 
-pub use banco::Banco;
+pub use banco::{Banco, VERSAO_DO_ESQUEMA};
 pub use modelo::FABRICA_NOME_DO_MODELO;
 pub use projecao::{
     projetar, projetar_competencias, projetar_competencias_desde, projetar_desde, versao_vigente,

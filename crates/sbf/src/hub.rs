@@ -2,8 +2,14 @@
 //!
 //! ```text
 //! sbf hub credencial [--apagar]   guarda (ou apaga) o client_id e o segredo M2M no chaveiro
+//! sbf hub credencial --stdin      o mesmo, lendo duas linhas da entrada (client_id, segredo)
+//! sbf hub credencial --id         imprime só o client_id guardado (não é segredo)
+//! sbf hub ativar [--desligar]     liga (ou desliga) hub.ativo em worker.json
 //! sbf hub estado                  o que está ligado, a credencial e o estado da ponte
 //! sbf hub manifesto               imprime o manifesto do plugin (para o registro no Hub)
+//! sbf hub telas --inventario <cofre> [--hoje AAAA-MM-DD]
+//!                                 ensaio sem rede: imprime em JSON as Telas que seriam publicadas
+//!                                 (lê uma cópia do banco; nunca escreve nele)
 //! ```
 //!
 //! A credencial vive no Chaveiro (`conexao:hub/client_id` e `conexao:hub/client_secret`), nunca em
@@ -35,7 +41,7 @@ pub const ROTULO_DO_CLIENT_ID: &str = "hub/client_id";
 /// O rótulo (sob `conexao:`) do segredo da credencial M2M.
 pub const ROTULO_DO_SEGREDO: &str = "hub/client_secret";
 
-const USO: &str = "uso: sbf hub credencial [--apagar] | estado | manifesto";
+const USO: &str = "uso: sbf hub credencial [--apagar|--stdin|--id] | ativar [--desligar] | estado | manifesto | telas --inventario <cofre> [--hoje AAAA-MM-DD]";
 
 fn ler(c: &Chaveiro, nome: &str) -> Option<String> {
     if !c.tem_segredo_de_conexao(nome) {
@@ -74,6 +80,8 @@ pub fn credenciais_do_chaveiro(c: &Chaveiro) -> Option<Credenciais> {
 /// - autor: sempre [`Autor::Hub`]; origem do pagamento: [`OrigemDoPagamento::Manual`].
 pub struct PlanoDoHubSqlite {
     cofre: PathBuf,
+    /// Onde está `planejamento.sqlite`: o próprio cofre, salvo no ensaio (que lê uma cópia).
+    pasta_do_banco: PathBuf,
     hoje: Box<dyn Fn() -> Data + Send>,
 }
 
@@ -81,13 +89,22 @@ impl PlanoDoHubSqlite {
     /// O plano do `cofre`; `hoje` dá o dia de São Paulo (injetado nos testes).
     pub fn novo(cofre: PathBuf, hoje: impl Fn() -> Data + Send + 'static) -> Self {
         Self {
+            pasta_do_banco: cofre.clone(),
             cofre,
             hoje: Box::new(hoje),
         }
     }
 
+    /// Lê o `planejamento.sqlite` de outra pasta (a cópia do ensaio); saldos e movimentos seguem
+    /// vindo do cofre.
+    #[must_use]
+    fn com_banco_em(mut self, pasta: PathBuf) -> Self {
+        self.pasta_do_banco = pasta;
+        self
+    }
+
     fn abrir(&self) -> Result<PlanejamentoSqlite, ErroDoPlano> {
-        let banco = sbf_planejamento::Banco::abrir(self.cofre.join("planejamento.sqlite"))
+        let banco = sbf_planejamento::Banco::abrir(self.pasta_do_banco.join("planejamento.sqlite"))
             .map_err(erro_do_plano)?;
         Ok(crate::script::com_calculo(
             PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&self.cofre))
@@ -265,6 +282,98 @@ pub fn plano_do_hub(cofre: &Path) -> Option<Box<dyn PlanoDoHub>> {
     })
 }
 
+/// O ensaio sem rede: as Telas que a ponte publicaria hoje, na ordem de publicação (detalhes antes,
+/// inicial por último), como um vetor JSON. **Não escreve nada no cofre**: copia o banco para uma
+/// pasta temporária (0700, some ao fim), confere a versão do esquema na cópia, recusa o que pediria
+/// migração (a migração 10 grava) e lê a cópia. A cópia é de um instante: se o worker gravar bem
+/// durante ela, o ensaio pode mostrar o estado de um instante antes. Nada de rede, chaveiro nem
+/// `worker.json`.
+fn telas_do_ensaio(cofre: &Path, hoje: Data, agora_ms: i64) -> Result<serde_json::Value, String> {
+    let origem = cofre.join("planejamento.sqlite");
+    if !origem.is_file() {
+        return Err(format!(
+            "não há planejamento.sqlite em {} (use --inventario <pasta-do-cofre>)",
+            cofre.display()
+        ));
+    }
+    let temporaria = tempfile::tempdir().map_err(|e| format!("pasta temporária: {e}"))?;
+    // Só se lê o cofre: o banco (e o `-wal`, se o worker deixou um) vão para a pasta temporária e
+    // tudo o que segue acontece na cópia. Abrir o original, mesmo só para leitura, deixaria `-shm`
+    // e `-wal` na pasta do cofre.
+    let copia = temporaria.path().join("planejamento.sqlite");
+    std::fs::copy(&origem, &copia).map_err(|e| format!("não copiei o planejamento: {e}"))?;
+    let wal = cofre.join("planejamento.sqlite-wal");
+    if wal.is_file() {
+        std::fs::copy(&wal, temporaria.path().join("planejamento.sqlite-wal"))
+            .map_err(|e| format!("não copiei o planejamento: {e}"))?;
+    }
+    {
+        let leitura = rusqlite::Connection::open_with_flags(
+            &copia,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .map_err(|e| format!("não abri a cópia do planejamento: {e}"))?;
+        let versao: u32 = leitura
+            .query_row("PRAGMA user_version", [], |l| l.get(0))
+            .map_err(|e| e.to_string())?;
+        if versao != sbf_planejamento::VERSAO_DO_ESQUEMA {
+            return Err(format!(
+                "o planejamento está na versão {versao} do esquema e o app espera a {}: rode antes numa cópia (abrir o banco migraria e gravaria nele).",
+                sbf_planejamento::VERSAO_DO_ESQUEMA
+            ));
+        }
+    }
+    let plano = PlanoDoHubSqlite::novo(cofre.to_path_buf(), move || hoje)
+        .com_banco_em(temporaria.path().to_path_buf());
+    let visao = plano.visao(hoje).map_err(|e| e.to_string())?;
+    let telas = sbf_hub::telas::telas_do_ciclo(
+        &visao,
+        hoje,
+        sbf_hub::telas::Carimbo {
+            versao: agora_ms,
+            agora_ms,
+        },
+    );
+    Ok(serde_json::Value::Array(
+        telas.into_iter().map(|(_, t)| t).collect(),
+    ))
+}
+
+/// `--inventario <cofre> [--hoje AAAA-MM-DD]`.
+fn opcoes_do_ensaio(args: &[String]) -> Result<(PathBuf, Option<Data>), String> {
+    let mut cofre = None;
+    let mut hoje = None;
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--inventario" => {
+                cofre = Some(PathBuf::from(
+                    it.next().ok_or("falta o valor de --inventario")?,
+                ));
+            }
+            "--hoje" => {
+                let t = it.next().ok_or("falta o valor de --hoje")?;
+                hoje = Some(Data::de_iso(t).ok_or_else(|| format!("--hoje inválido: {t}"))?);
+            }
+            outro => return Err(format!("opção desconhecida: {outro}\n{USO}")),
+        }
+    }
+    let cofre = cofre.ok_or_else(|| format!("falta --inventario <pasta-do-cofre>\n{USO}"))?;
+    Ok((cofre, hoje))
+}
+
+fn cmd_telas(args: &[String]) -> Result<(), String> {
+    let (cofre, hoje) = opcoes_do_ensaio(args)?;
+    let hoje = hoje.unwrap_or_else(Data::hoje_em_sao_paulo);
+    let agora_ms = i64::try_from(agora()).unwrap_or(0).saturating_mul(1000);
+    let telas = telas_do_ensaio(&cofre, hoje, agora_ms)?;
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&telas).map_err(|e| e.to_string())?
+    );
+    Ok(())
+}
+
 /// O que o worker precisa para subir a ponte. Só abre o chaveiro quando o worker pede (`hub.ativo`).
 #[must_use]
 pub fn preparo(cofre: &Path) -> PreparoDoHub {
@@ -280,6 +389,33 @@ fn pasta_de_dados() -> Result<PathBuf, String> {
     sbf_chaveiro::pasta_de_dados_do_app().map_err(|e| e.to_string())
 }
 
+/// Lê a credencial de `entrada`: duas linhas, `client_id` e depois o segredo. É o caminho do script
+/// de registro, que entrega o segredo por um pipe: nada vai a argv.
+fn credencial_do_stdin(entrada: &mut impl std::io::BufRead) -> Result<(String, String), String> {
+    let mut ler = || -> Result<String, String> {
+        let mut linha = String::new();
+        entrada
+            .read_line(&mut linha)
+            .map_err(|e| format!("leitura da entrada: {e}"))?;
+        Ok(linha.trim().to_owned())
+    };
+    let id = ler()?;
+    let segredo = ler()?;
+    if id.is_empty() || segredo.is_empty() {
+        return Err("a entrada precisa de duas linhas: client_id e client_secret".to_owned());
+    }
+    Ok((id, segredo))
+}
+
+fn guardar_credencial(chaveiro: &Chaveiro, id: &str, segredo: &str) -> Result<(), String> {
+    chaveiro
+        .guardar_segredo_de_conexao(ROTULO_DO_CLIENT_ID, Segredo::novo(id))
+        .map_err(|e| e.to_string())?;
+    chaveiro
+        .guardar_segredo_de_conexao(ROTULO_DO_SEGREDO, Segredo::novo(segredo))
+        .map_err(|e| e.to_string())
+}
+
 fn cmd_credencial(args: &[String]) -> Result<(), String> {
     let chaveiro = Chaveiro::abrir_na_pasta_padrao().map_err(|e| format!("chaveiro: {e}"))?;
     if args.iter().any(|a| a == "--apagar") {
@@ -289,6 +425,18 @@ fn cmd_credencial(args: &[String]) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
         }
         println!("credencial do Chico Hub apagada do chaveiro.");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--id") {
+        // O `client_id` não é segredo: o script de registro o compara com o do Gateway.
+        let id = ler(&chaveiro, ROTULO_DO_CLIENT_ID).ok_or("sem credencial no chaveiro")?;
+        println!("{id}");
+        return Ok(());
+    }
+    if args.iter().any(|a| a == "--stdin") {
+        let (id, segredo) = credencial_do_stdin(&mut std::io::stdin().lock())?;
+        guardar_credencial(&chaveiro, &id, &segredo)?;
+        println!("credencial do Chico Hub guardada no chaveiro.");
         return Ok(());
     }
     eprintln!(
@@ -303,13 +451,24 @@ fn cmd_credencial(args: &[String]) -> Result<(), String> {
     if id.is_empty() || segredo.is_empty() {
         return Err("client_id e client_secret são obrigatórios".to_owned());
     }
-    chaveiro
-        .guardar_segredo_de_conexao(ROTULO_DO_CLIENT_ID, Segredo::novo(id.as_str()))
-        .map_err(|e| e.to_string())?;
-    chaveiro
-        .guardar_segredo_de_conexao(ROTULO_DO_SEGREDO, Segredo::novo(segredo.as_str()))
-        .map_err(|e| e.to_string())?;
+    guardar_credencial(&chaveiro, &id, &segredo)?;
     println!("credencial do Chico Hub guardada no chaveiro.");
+    Ok(())
+}
+
+/// Liga (ou desliga) `hub.ativo` no `worker.json` de `arquivo`, sem tocar no resto do arquivo.
+fn ativar_em(arquivo: &Path, ligar: bool) -> Result<(), String> {
+    let mut config = Config::carregar(arquivo).map_err(|e| e.to_string())?;
+    config.hub.ativo = ligar;
+    config.salvar(arquivo).map_err(|e| e.to_string())
+}
+
+fn cmd_ativar(args: &[String]) -> Result<(), String> {
+    let ligar = !args.iter().any(|a| a == "--desligar");
+    ativar_em(&pasta_de_dados()?.join("worker.json"), ligar)?;
+    println!(
+        "hub.ativo = {ligar} em worker.json (reinicie o worker: systemctl --user restart sbf-worker.service)."
+    );
     Ok(())
 }
 
@@ -363,6 +522,8 @@ pub fn rodar(args: &[String]) -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("credencial") => cmd_credencial(&args[1..]),
         Some("estado") => cmd_estado(),
+        Some("telas") => cmd_telas(&args[1..]),
+        Some("ativar") => cmd_ativar(&args[1..]),
         Some("manifesto") => {
             print!("{MANIFESTO}");
             Ok(())
@@ -703,6 +864,116 @@ mod testes {
         assert_eq!(l.provas.len(), 1, "{:?}", l.provas);
         assert_eq!(l.provas[0].tipo, "comprovante");
         assert_eq!(l.provas[0].data, d(2026, 11, 24));
+    }
+
+    // ---------------------------------------------------------------- o ensaio sem rede
+
+    fn bytes_do_banco(cofre: &std::path::Path) -> Vec<u8> {
+        std::fs::read(cofre.join("planejamento.sqlite")).unwrap()
+    }
+
+    fn nomes_na_pasta(cofre: &std::path::Path) -> Vec<String> {
+        let mut v: Vec<String> = std::fs::read_dir(cofre)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        v.sort();
+        v
+    }
+
+    #[test]
+    fn o_ensaio_imprime_a_inicial_e_os_detalhes_sem_escrever_no_banco() {
+        let (cofre, _) = cofre_com_diarista();
+        let antes = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
+        let telas = telas_do_ensaio(cofre.path(), HOJE, 1_796_139_000_000).unwrap();
+        let ids: Vec<&str> = telas
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["screenId"].as_str().unwrap())
+            .collect();
+        // Um detalhe por ocorrência (a de novembro e a de outubro, em atraso) e a inicial por último.
+        assert_eq!(ids.len(), 3, "{ids:?}");
+        assert_eq!(*ids.last().unwrap(), "falta-pagar");
+        assert!(ids[..2].iter().all(|i| i.starts_with("ocorrencia-")));
+        assert!(telas.to_string().contains("Diarista"));
+        // O banco e a pasta ficaram exatamente como estavam (nem `-wal` nem `-shm` sobraram).
+        let depois = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
+        assert_eq!(depois.1, antes.1, "arquivos na pasta");
+        assert!(depois.0 == antes.0, "o banco mudou");
+    }
+
+    #[test]
+    fn o_ensaio_recusa_banco_em_versao_velha_sem_migrar() {
+        let (cofre, _) = cofre_com_diarista();
+        let c = rusqlite::Connection::open(cofre.path().join("planejamento.sqlite")).unwrap();
+        c.pragma_update(None, "user_version", 9).unwrap();
+        drop(c);
+        let antes = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
+        let erro = telas_do_ensaio(cofre.path(), HOJE, 1).unwrap_err();
+        assert!(erro.contains("rode antes numa cópia"), "{erro}");
+        assert!(erro.contains('9'), "{erro}");
+        let depois = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
+        assert_eq!(depois.1, antes.1, "arquivos na pasta");
+        assert!(depois.0 == antes.0, "o banco mudou");
+    }
+
+    #[test]
+    fn o_ensaio_sem_banco_diz_que_nao_ha_planejamento_e_nao_cria_nada() {
+        let d = tempfile::tempdir().unwrap();
+        let erro = telas_do_ensaio(d.path(), HOJE, 1).unwrap_err();
+        assert!(erro.contains("planejamento.sqlite"), "{erro}");
+        assert!(nomes_na_pasta(d.path()).is_empty());
+    }
+
+    // ---------------------------------------------------------------- credencial por stdin
+
+    #[test]
+    fn a_credencial_por_stdin_sao_duas_linhas_client_id_e_segredo() {
+        let mut entrada: &[u8] = b"cli_ficticio\nsegredo-ficticio\n";
+        let (id, segredo) = credencial_do_stdin(&mut entrada).unwrap();
+        assert_eq!(
+            (id.as_str(), segredo.as_str()),
+            ("cli_ficticio", "segredo-ficticio")
+        );
+        // Fim de linha do Windows e espaços nas pontas não entram.
+        let mut entrada: &[u8] = b" cli_x \r\nsegredo-y\r\n";
+        let (id, segredo) = credencial_do_stdin(&mut entrada).unwrap();
+        assert_eq!((id.as_str(), segredo.as_str()), ("cli_x", "segredo-y"));
+        for ruim in [&b""[..], b"so-o-id\n", b"\nsegredo\n", b"id\n\n"] {
+            let mut e = ruim;
+            assert!(credencial_do_stdin(&mut e).is_err(), "{ruim:?}");
+        }
+    }
+
+    #[test]
+    fn ativar_liga_e_desliga_so_hub_ativo_e_guarda_o_resto_do_worker_json() {
+        let pasta = tempfile::tempdir().unwrap();
+        let arq = pasta.path().join("worker.json");
+        std::fs::write(&arq, br#"{"reconciliar_minutos": 7}"#).unwrap();
+        ativar_em(&arq, true).unwrap();
+        let c = Config::carregar(&arq).unwrap();
+        assert!(c.hub.ativo);
+        let bruto: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&arq).unwrap()).unwrap();
+        assert_eq!(bruto["reconciliar_minutos"], 7);
+        ativar_em(&arq, false).unwrap();
+        assert!(!Config::carregar(&arq).unwrap().hub.ativo);
+        // Sem o arquivo, cria com os padrões.
+        let novo = pasta.path().join("outro.json");
+        ativar_em(&novo, true).unwrap();
+        assert!(Config::carregar(&novo).unwrap().hub.ativo);
+    }
+
+    #[test]
+    fn a_linha_de_comando_do_ensaio_le_inventario_e_hoje() {
+        let args = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        let (cofre, hoje) =
+            opcoes_do_ensaio(&args(&["--inventario", "/x", "--hoje", "2026-12-01"])).unwrap();
+        assert_eq!((cofre, hoje), (PathBuf::from("/x"), Some(d(2026, 12, 1))));
+        assert!(opcoes_do_ensaio(&args(&["--hoje", "2026-12-01"])).is_err());
+        assert!(opcoes_do_ensaio(&args(&["--inventario", "/x", "--hoje", "ontem"])).is_err());
+        assert!(opcoes_do_ensaio(&args(&["--inventario", "/x", "--zzz"])).is_err());
     }
 
     #[test]
