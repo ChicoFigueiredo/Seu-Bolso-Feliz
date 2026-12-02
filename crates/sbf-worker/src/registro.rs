@@ -284,9 +284,16 @@ impl fmt::Display for Evento<'_> {
     }
 }
 
-/// O log em arquivo.
-#[derive(Debug)]
+/// O log em arquivo. Clonar dá outra mão no mesmo arquivo (a thread do batimento também escreve,
+/// por exemplo, os eventos da ponte com o Hub enquanto o laço está preso num passo longo); as
+/// escritas e a rotação passam por uma trava só.
+#[derive(Debug, Clone)]
 pub struct Registro {
+    dentro: std::sync::Arc<std::sync::Mutex<Interno>>,
+}
+
+#[derive(Debug)]
+struct Interno {
     caminho: PathBuf,
     arquivo: Option<File>,
     limite: u64,
@@ -306,15 +313,30 @@ impl Registro {
     /// # Errors
     /// Falha de disco.
     pub fn com_limite(caminho: &Path, limite: u64) -> Resultado<Self> {
-        let mut r = Self {
+        let mut i = Interno {
             caminho: caminho.to_path_buf(),
             arquivo: None,
             limite,
         };
-        r.garantir_aberto()?;
-        Ok(r)
+        i.garantir_aberto()?;
+        Ok(Self {
+            dentro: std::sync::Arc::new(std::sync::Mutex::new(i)),
+        })
     }
 
+    /// Escreve um evento com a hora (UTC, segundos unix).
+    ///
+    /// # Errors
+    /// Falha de disco.
+    pub fn registrar(&mut self, evento: &Evento<'_>) -> Resultado<()> {
+        self.dentro
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .registrar(evento)
+    }
+}
+
+impl Interno {
     fn garantir_aberto(&mut self) -> Resultado<()> {
         if self.arquivo.is_none() {
             let mut o = OpenOptions::new();
@@ -345,11 +367,7 @@ impl Registro {
         self.garantir_aberto()
     }
 
-    /// Escreve um evento com a hora (UTC, segundos unix).
-    ///
-    /// # Errors
-    /// Falha de disco.
-    pub fn registrar(&mut self, evento: &Evento<'_>) -> Resultado<()> {
+    fn registrar(&mut self, evento: &Evento<'_>) -> Resultado<()> {
         self.garantir_aberto()?;
         let tamanho = self
             .arquivo

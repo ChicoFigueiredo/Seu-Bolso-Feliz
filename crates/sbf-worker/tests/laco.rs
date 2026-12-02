@@ -1069,6 +1069,7 @@ fn preparo_do_hub() -> sbf_worker::laco::PreparoDoHub {
             vec![],
         ))),
         recebedor: None,
+        ordens: None,
     }
 }
 
@@ -1167,4 +1168,54 @@ fn hub_ativo_com_plano_mas_sem_credencial_diz_o_que_falta() {
         e.hub,
         Some(sbf_hub::EstadoDaPonte::Desconectada { ref motivo }) if motivo.contains("sbf hub credencial")
     ));
+}
+
+/// O Gmail que demora: o passo do laço fica preso aqui, como na varredura inicial de uma pasta
+/// grande (minutos, no cofre de verdade).
+struct GmailLento(u64);
+impl ColetorDeGmail for GmailLento {
+    fn coletar(&mut self, _: &AtomicBool) -> Result<ResumoDoGmail, Falha> {
+        std::thread::sleep(Duration::from_millis(self.0));
+        Ok(ResumoDoGmail::default())
+    }
+}
+
+/// O estado da ponte e os eventos dela chegam ao `worker-estado.json` e ao `worker.log` ENQUANTO
+/// o passo está preso num trabalho longo. Antes, o laço só os copiava no fim do passo: com a
+/// varredura inicial de uma pasta grande o arquivo ficava com `"hub": null` e o log sem evento
+/// `hub` por minutos, e `sbf hub estado` dizia "sem estado ainda" com a ponte já publicando.
+#[test]
+fn o_estado_da_ponte_chega_ao_arquivo_com_o_passo_preso_num_trabalho_longo() {
+    let c = cenario();
+    let mut config = Config::default();
+    config.hub.ativo = true;
+    config.hub.base = "http://127.0.0.1:9".to_owned();
+    let mut w = Worker::novo(c.dados.clone(), config, None, None)
+        .unwrap()
+        .com_gmail(Box::new(GmailLento(3_000)))
+        .com_hub(preparo_do_hub());
+    let visto = std::sync::Mutex::new(None);
+    let cancelar = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            // O passo está dentro do Gmail lento (3 s); espera a ponte ter tentado.
+            std::thread::sleep(Duration::from_millis(1_500));
+            let estado = EstadoDoWorker::ler(&c.dados.estado()).and_then(|e| e.hub);
+            let log = std::fs::read_to_string(c.dados.log()).unwrap_or_default();
+            *visto.lock().unwrap() = Some((estado, log));
+            std::thread::sleep(Duration::from_millis(2_500));
+            cancelar.store(true, Ordering::Relaxed);
+        });
+        w.rodar(&cancelar);
+    });
+    let (estado, log) = visto.lock().unwrap().take().unwrap();
+    assert!(
+        matches!(
+            estado,
+            Some(sbf_hub::EstadoDaPonte::Desconectada { ref motivo }) if motivo == "sem conexão com o Gateway"
+        ),
+        "o estado da ponte tem de estar no arquivo com o passo ainda preso: {estado:?}"
+    );
+    assert!(log.contains("hub evento=conectando"), "{log}");
+    assert!(log.contains("hub evento=sem_conexao"), "{log}");
 }
