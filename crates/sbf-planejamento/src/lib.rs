@@ -40,6 +40,10 @@ pub use projecao::{
 };
 pub use rotulo::Rotulador;
 pub use servico::PlanejamentoSqlite;
+pub use servico::hub::{
+    MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub, ResultadoDoHub, VisaoDoPlano,
+    revisao_da_ocorrencia,
+};
 
 use serde::{Deserialize, Serialize};
 

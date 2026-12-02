@@ -12,6 +12,7 @@ use sbf_regras::script::ExecutorDeScript;
 use rusqlite::{Connection, OptionalExtension, params};
 
 mod extrato;
+pub(crate) mod hub;
 mod salario;
 
 use crate::banco::{

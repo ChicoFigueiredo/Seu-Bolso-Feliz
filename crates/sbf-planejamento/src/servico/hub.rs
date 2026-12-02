@@ -1,0 +1,488 @@
+//! O planejamento visto pelo Chico Hub (spec 18, F1): a visão do plano, a revisão de cada
+//! ocorrência e as operações idempotentes que o adaptador da ponte chama.
+//!
+//! - **Idempotência.** O id da ação do Hub e a alteração gravam na MESMA transação: reenviar
+//!   o mesmo id devolve [`ResultadoDoHub::JaAplicada`], sem reaplicar. A queda entre o commit
+//!   e o `POST result` não duplica na volta.
+//! - **Proposta presa à revisão.** A ação leva a [`revisao_da_ocorrencia`] da Tela de onde o
+//!   usuário tocou; se a ocorrência mudou, nada grava (F1-CA-14).
+//! - **Privacidade (D10).** A visão não leva CPF, conta, chave Pix nem ID do Pix: das
+//!   conciliações só vão a data e o valor.
+//!
+//! Nenhum valor, nome ou conta vai a log.
+
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+
+use super::{PlanejamentoSqlite, banco, fotografar};
+use crate::banco::{novo_id, rfc3339};
+use crate::escrita::aplicar_na;
+use crate::modelo::Calculadora;
+use crate::{
+    Alteracao, AlvoDoDocumento, Autor, Centavos, Ciclo, Data, DiaDeCorte, EstadoDaOcorrencia,
+    Filtro, IdOcorrencia, Natureza, Ocorrencia, OrigemDoPagamento, Periodo, Planejamento,
+    Resultado, TipoDeDocumento,
+};
+
+/// O motivo de o Hub ter sido recusado (nada foi gravado, salvo o item de Para resolver da
+/// [`MotivoDaRecusa::Conciliada`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MotivoDaRecusa {
+    /// A ocorrência mudou depois de a Tela ser publicada (previsto, vencimento, estado, soma
+    /// informada ou conciliado): "a ocorrência mudou".
+    OcorrenciaMudou,
+    /// A ocorrência está conciliada: o banco diz que pagou. Abre um item de Para resolver.
+    Conciliada,
+    /// Valor zero ou negativo.
+    ValorInvalido,
+    /// Data depois de hoje.
+    DataFutura,
+    PagamentoNaoEncontrado,
+    OcorrenciaNaoEncontrada,
+}
+
+/// O resultado de uma operação do Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "resultado", rename_all = "snake_case")]
+pub enum ResultadoDoHub {
+    /// Gravou agora. `pagamento_id` é o pagamento criado (ou o desfeito).
+    Aplicada {
+        mensagem: String,
+        pagamento_id: Option<String>,
+    },
+    /// O id da ação já tinha sido aplicado: devolve o resultado guardado, sem reaplicar.
+    JaAplicada {
+        mensagem: String,
+    },
+    Recusada {
+        motivo: MotivoDaRecusa,
+    },
+}
+
+/// Um pagamento informado, como o Hub o vê.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PagamentoDoHub {
+    pub id: String,
+    pub valor: Centavos,
+    pub data: Data,
+    pub origem: OrigemDoPagamento,
+    /// O Hub pode oferecer "Não paguei" para este pagamento. Conciliada não esconde o botão:
+    /// a recusa abre o item de Para resolver e a Tela explica.
+    pub desfazivel: bool,
+}
+
+/// Uma prova da ocorrência, sem dado pessoal: nem CPF, nem conta, nem ID do Pix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tipo_de_prova", rename_all = "snake_case")]
+pub enum ProvaDoHub {
+    /// Um documento do cofre ligado à ocorrência (qualquer tipo: quem mostra decide).
+    Documento {
+        tipo: TipoDeDocumento,
+        nome: String,
+        data: Option<Data>,
+    },
+    /// Uma conciliação confirmada: do movimento só a data e o valor.
+    Conciliacao { data: Data, valor: Centavos },
+}
+
+/// Uma ocorrência de saída do ciclo (ou em atraso de antes), como o Hub a vê.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OcorrenciaDoHub {
+    /// O id estável da ocorrência (`IdOcorrencia` em texto; [`IdOcorrencia::de_texto`] lê).
+    pub id: String,
+    pub nome: String,
+    /// O vencimento com o adiamento aplicado.
+    pub vencimento: Data,
+    pub previsto: Option<Centavos>,
+    /// A soma dos pagamentos informados (0 sem nenhum).
+    pub informado: Centavos,
+    pub conciliado: Centavos,
+    /// D7: `max(0, previsto − max(informado, conciliado))`; 0 sem previsto.
+    pub falta: Centavos,
+    /// D7: o informado que ainda espera o banco.
+    pub a_conferir: Centavos,
+    pub estado: EstadoDaOcorrencia,
+    pub centro: Option<String>,
+    pub grupo: String,
+    /// Sem valor, ou valor só estimado: o total que a inclui é estimativa.
+    pub sem_valor_confirmado: bool,
+    /// [`revisao_da_ocorrencia`]: a ação do Hub volta com ela.
+    pub revisao: String,
+    pub pagamentos: Vec<PagamentoDoHub>,
+    pub provas: Vec<ProvaDoHub>,
+}
+
+/// A visão do plano para a Tela "Falta pagar": as saídas do ciclo e as em atraso de ciclos
+/// anteriores, por vencimento. Dispensada fica fora; adiada vale pelo vencimento novo.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisaoDoPlano {
+    /// O ciclo de hoje (corte no dia 20), `inicio` e `fim` inclusive.
+    pub ciclo: Ciclo,
+    /// As ocorrências cujo vencimento cai no ciclo.
+    pub no_ciclo: Vec<OcorrenciaDoHub>,
+    /// As ainda devidas de ciclos anteriores.
+    pub em_atraso_de_antes: Vec<OcorrenciaDoHub>,
+}
+
+/// A revisão de uma ocorrência: 12 hexadecimais do sha256 de previsto, vencimento, estado,
+/// soma informada e conciliado. Muda quando qualquer um deles muda; o Hub a leva na ação e o
+/// SBF recusa a ação se a ocorrência já é outra (F1-CA-14).
+#[must_use]
+pub fn revisao_da_ocorrencia(o: &Ocorrencia) -> String {
+    let valor = |v: Option<Centavos>| v.map_or_else(|| "-".to_owned(), |c| c.0.to_string());
+    let estado = serde_json::to_string(&o.estado).unwrap_or_default();
+    let texto = format!(
+        "previsto={}|vencimento={}|estado={}|informado={}|conciliado={}",
+        valor(o.previsto),
+        o.vencimento,
+        estado,
+        valor(o.pago_informado),
+        valor(o.conciliado),
+    );
+    Sha256::digest(texto.as_bytes())
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// O motivo gravado no item de Para resolver quando "Não paguei" bate numa conciliada.
+const MOTIVO_O_BANCO_DIZ_QUE_PAGOU: &str = "o banco diz que pagou";
+
+fn acao_ja_aplicada(c: &Connection, acao_id: &str) -> Resultado<Option<String>> {
+    let guardado: Option<String> = c
+        .query_row(
+            "SELECT resultado FROM hub_acao WHERE id = ?1",
+            params![acao_id],
+            |l| l.get(0),
+        )
+        .optional()?;
+    Ok(guardado.map(|texto| {
+        serde_json::from_str::<serde_json::Value>(&texto)
+            .ok()
+            .and_then(|v| {
+                v.get("mensagem")
+                    .and_then(|m| m.as_str().map(str::to_owned))
+            })
+            .unwrap_or(texto)
+    }))
+}
+
+fn guardar_acao(
+    c: &Connection,
+    acao_id: &str,
+    tipo: &str,
+    mensagem: &str,
+    pagamento_id: Option<&str>,
+    agora: &str,
+) -> Resultado<()> {
+    c.execute(
+        "INSERT INTO hub_acao (id, tipo, resultado, em) VALUES (?1, ?2, ?3, ?4)",
+        params![
+            acao_id,
+            tipo,
+            serde_json::json!({ "mensagem": mensagem, "pagamento_id": pagamento_id }).to_string(),
+            agora
+        ],
+    )?;
+    Ok(())
+}
+
+/// A ocorrência como está agora, ou `None` se não existe (ou o compromisso foi excluído).
+fn ocorrencia_atual(
+    c: &Connection,
+    calculadora: &Calculadora,
+    id: &IdOcorrencia,
+    hoje: Data,
+) -> Resultado<Option<Ocorrencia>> {
+    Ok(fotografar(
+        c,
+        calculadora,
+        Some(&id.recorrente),
+        id.competencia,
+        1,
+        hoje,
+    )?
+    .ocorrencias
+    .into_iter()
+    .find(|o| o.id == *id))
+}
+
+fn recusada(motivo: MotivoDaRecusa) -> ResultadoDoHub {
+    ResultadoDoHub::Recusada { motivo }
+}
+
+impl PlanejamentoSqlite {
+    /// "Paguei", vindo do Hub: soma um pagamento informado à ocorrência, uma vez só por
+    /// `acao_id` (F1-CA-12) e só se a ocorrência ainda é a da Tela (`revisao_esperada`,
+    /// F1-CA-14). O id da ação e a alteração gravam na mesma transação.
+    ///
+    /// Recusa valor ≤ 0 e data depois de `hoje`; valor acima do previsto é aceito (a falta
+    /// fica em 0). Recusar não grava nada e não guarda o id: o Hub pode mandar de novo.
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado) ou alteração inválida.
+    #[allow(clippy::too_many_arguments)]
+    pub fn informar_pagamento_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        valor: Centavos,
+        data: Data,
+        autor: Autor,
+        prova: Option<&str>,
+        ordem: Option<&str>,
+        origem: OrigemDoPagamento,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora = rfc3339(self.agora());
+        let calculadora = &self.calculadora;
+        let tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        if valor.0 <= 0 {
+            return Ok(recusada(MotivoDaRecusa::ValorInvalido));
+        }
+        if data > hoje {
+            return Ok(recusada(MotivoDaRecusa::DataFutura));
+        }
+        let Some(atual) = ocorrencia_atual(&tx, calculadora, ocorrencia, hoje)? else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        if revisao_da_ocorrencia(&atual) != revisao_esperada {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let recibo = aplicar_na(
+            &tx,
+            &Alteracao::InformarPagamento {
+                ocorrencia: ocorrencia.clone(),
+                valor,
+                data,
+                prova: prova.map(str::to_owned),
+                ordem: ordem.map(str::to_owned),
+                origem,
+            },
+            &autor,
+            &agora,
+        )?;
+        let resultado = if recibo.alteracao_id.is_empty() {
+            // A mesma prova já estava nesta ocorrência: nada mudou.
+            let mensagem = "Esse pagamento já estava informado.".to_owned();
+            guardar_acao(&tx, acao_id, "informar_pagamento", &mensagem, None, &agora)?;
+            ResultadoDoHub::JaAplicada { mensagem }
+        } else {
+            let pagamento_id: String = tx.query_row(
+                "SELECT id FROM pagamento_informado WHERE ocorrencia = ?1
+                 ORDER BY rowid DESC LIMIT 1",
+                params![ocorrencia.to_string()],
+                |l| l.get(0),
+            )?;
+            let mensagem = "Pagamento informado.".to_owned();
+            guardar_acao(
+                &tx,
+                acao_id,
+                "informar_pagamento",
+                &mensagem,
+                Some(&pagamento_id),
+                &agora,
+            )?;
+            ResultadoDoHub::Aplicada {
+                mensagem,
+                pagamento_id: Some(pagamento_id),
+            }
+        };
+        tx.commit()?;
+        Ok(resultado)
+    }
+
+    /// "Não paguei", vindo do Hub: tira só `pagamento_id` (os outros ficam), uma vez só por
+    /// `acao_id`, e só se a ocorrência ainda é a da Tela.
+    ///
+    /// Com a ocorrência Conciliada nada é desfeito (F1-CA-11): grava um item de Para resolver,
+    /// "o banco diz que pagou" (um só enquanto aberto), e devolve
+    /// `Recusada { Conciliada }`.
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado) ou alteração inválida.
+    pub fn desfazer_pagamento_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        pagamento_id: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora = rfc3339(self.agora());
+        let calculadora = &self.calculadora;
+        let tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        let Some(atual) = ocorrencia_atual(&tx, calculadora, ocorrencia, hoje)? else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        if revisao_da_ocorrencia(&atual) != revisao_esperada {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let existe = banco::existe(
+            &tx,
+            "SELECT 1 FROM pagamento_informado
+             WHERE id = ?1 AND ocorrencia = ?2 AND desfeito = 0",
+            params![pagamento_id, ocorrencia.to_string()],
+        )?;
+        if !existe {
+            return Ok(recusada(MotivoDaRecusa::PagamentoNaoEncontrado));
+        }
+        if atual.estado == EstadoDaOcorrencia::Conciliada {
+            let aberto = banco::existe(
+                &tx,
+                "SELECT 1 FROM para_resolver
+                 WHERE ocorrencia = ?1 AND motivo = ?2 AND resolvido_em IS NULL",
+                params![ocorrencia.to_string(), MOTIVO_O_BANCO_DIZ_QUE_PAGOU],
+            )?;
+            if !aberto {
+                tx.execute(
+                    "INSERT INTO para_resolver (id, ocorrencia, motivo, criado_em)
+                     VALUES (?1, ?2, ?3, ?4)",
+                    params![
+                        novo_id(&tx, "res")?,
+                        ocorrencia.to_string(),
+                        MOTIVO_O_BANCO_DIZ_QUE_PAGOU,
+                        agora
+                    ],
+                )?;
+            }
+            tx.commit()?;
+            return Ok(recusada(MotivoDaRecusa::Conciliada));
+        }
+        aplicar_na(
+            &tx,
+            &Alteracao::DesfazerPagamento {
+                pagamento: pagamento_id.to_owned(),
+            },
+            &autor,
+            &agora,
+        )?;
+        let mensagem = "Pagamento desfeito.".to_owned();
+        guardar_acao(
+            &tx,
+            acao_id,
+            "desfazer_pagamento",
+            &mensagem,
+            Some(pagamento_id),
+            &agora,
+        )?;
+        tx.commit()?;
+        Ok(ResultadoDoHub::Aplicada {
+            mensagem,
+            pagamento_id: Some(pagamento_id.to_owned()),
+        })
+    }
+
+    /// A visão do plano para a Tela "Falta pagar": o ciclo de `hoje` (corte no dia 20), as
+    /// saídas que vencem nele e as saídas em atraso de ciclos anteriores. Dispensada e
+    /// suprimida ficam fora; adiada vale pelo vencimento novo.
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn visao_para_o_hub(&self, hoje: Data) -> Resultado<VisaoDoPlano> {
+        let ciclo = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        let controle = self.controle(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje)?;
+        let c = self.banco.conexao();
+        let pagamentos = banco::ler_pagamentos(c, None, false)?;
+        let conciliacoes = banco::ler_conciliacoes(c, None)?;
+
+        let montar =
+            |linhas: Vec<Ocorrencia>| -> Resultado<Vec<OcorrenciaDoHub>> {
+                let mut visiveis: Vec<Ocorrencia> = linhas
+                    .into_iter()
+                    .filter(|o| {
+                        matches!(o.natureza, Natureza::Saida)
+                            && !o.suprimida()
+                            && o.estado != EstadoDaOcorrencia::Dispensada
+                    })
+                    .collect();
+                visiveis.sort_by(|a, b| {
+                    a.vencimento
+                        .cmp(&b.vencimento)
+                        .then_with(|| a.nome.cmp(&b.nome))
+                        .then_with(|| a.id.cmp(&b.id))
+                });
+                visiveis
+                    .iter()
+                    .map(|o| {
+                        let dono = &o.id.recorrente;
+                        let pagamentos_da_ocorrencia = pagamentos
+                            .get(dono)
+                            .into_iter()
+                            .flatten()
+                            .filter(|p| p.ocorrencia == o.id)
+                            .map(|p| PagamentoDoHub {
+                                id: p.id.clone(),
+                                valor: p.valor,
+                                data: p.data,
+                                origem: p.origem,
+                                desfazivel: true,
+                            })
+                            .collect();
+                        let mut provas: Vec<ProvaDoHub> =
+                        banco::ler_documentos(c, dono, Some(&o.id.to_string()))?
+                            .into_iter()
+                            .filter(|d| {
+                                matches!(&d.alvo, AlvoDoDocumento::Ocorrencia { id } if *id == o.id)
+                            })
+                            .map(|d| ProvaDoHub::Documento {
+                                tipo: d.tipo,
+                                nome: d.nome,
+                                data: d.data,
+                            })
+                            .collect();
+                        provas.extend(
+                            conciliacoes
+                                .get(dono)
+                                .into_iter()
+                                .flatten()
+                                .filter(|x| x.confirmada && x.ocorrencia == o.id)
+                                .map(|x| ProvaDoHub::Conciliacao {
+                                    data: x.data,
+                                    valor: x.valor,
+                                }),
+                        );
+                        Ok(OcorrenciaDoHub {
+                            id: o.id.to_string(),
+                            nome: o.nome.clone(),
+                            vencimento: o.vencimento,
+                            previsto: o.previsto,
+                            informado: o.pago_informado.unwrap_or_default(),
+                            conciliado: o.conciliado.unwrap_or_default(),
+                            falta: o.falta().unwrap_or_default(),
+                            a_conferir: o.a_conferir(),
+                            estado: o.estado,
+                            centro: o.centro.clone(),
+                            grupo: o.grupo.clone(),
+                            sem_valor_confirmado: o.e_incerta(),
+                            revisao: revisao_da_ocorrencia(o),
+                            pagamentos: pagamentos_da_ocorrencia,
+                            provas,
+                        })
+                    })
+                    .collect()
+            };
+        Ok(VisaoDoPlano {
+            ciclo,
+            no_ciclo: montar(controle.linhas)?,
+            em_atraso_de_antes: montar(controle.atrasadas_de_antes)?,
+        })
+    }
+}
