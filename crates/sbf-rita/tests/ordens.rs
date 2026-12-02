@@ -1942,7 +1942,7 @@ fn propor_pausa_com_argumento_invalido_ou_estado_que_nao_vale_e_erro_e_nada_grav
     let prov = falso(vec![
         chamadas(&[(
             "propor_pausa",
-            json!({"compromisso": rec, "desde": "2027-02", "motivo": "x"}),
+            json!({"compromisso": rec, "desde": "2026-12", "motivo": "x"}),
         )]),
         fim("ok"),
     ]);
@@ -2154,4 +2154,198 @@ fn o_prompt_manda_propor_a_pausa_perguntar_na_duvida_e_resolve_o_mes_pelo_ciclo_
     ] {
         assert!(i.contains(trecho), "falta no prompt: {trecho}");
     }
+}
+
+// ------------------------------------------------------------------ revisão independente: validação em código
+
+fn erro_da_ferramenta(prov: &Arc<FalsoDeConversa>) -> String {
+    prov.pedidos()[1]
+        .mensagens
+        .iter()
+        .find_map(|m| match m {
+            Mensagem::Ferramenta { conteudo, .. } => Some(conteudo.clone()),
+            _ => None,
+        })
+        .expect("saída da ferramenta")
+}
+
+fn pausa_com(
+    p: &mut PlanejamentoSqlite,
+    ordem: &Ordem,
+    args: Value,
+    ciclo: Option<&str>,
+) -> (Result<RespostaDaOrdem, ErroDaOrdem>, String) {
+    let prov = falso(vec![chamadas(&[("propor_pausa", args)]), fim("ok")]);
+    let mut registro = RegistroFalso::novo();
+    let mut f =
+        FerramentasSqlite::novo(p, centros()).com_ciclo(ciclo.and_then(|c| {
+            sbf_planejamento::Ciclo::do_nome(c, sbf_planejamento::DiaDeCorte::PADRAO)
+        }));
+    let r = processar(ordem, &mut f, &cadeia(&prov), &mut registro);
+    (r, erro_da_ferramenta(&prov))
+}
+
+fn ordem_no_ciclo(ciclo: &str) -> Ordem {
+    let mut o = ordem("pausa");
+    o.ciclo = sbf_planejamento::Ciclo::do_nome(ciclo, sbf_planejamento::DiaDeCorte::PADRAO);
+    o
+}
+
+#[test]
+fn a_pausa_nao_passa_do_ultimo_mes_que_comeca_ate_o_fim_do_ciclo_ou_do_dia() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    // Sem ciclo, hoje é 01/12/2026: janeiro de 2027 é depois.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "2027-01", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(
+        erro.contains("depois do ciclo da ordem") && erro.contains("12/2026"),
+        "{erro}"
+    );
+    // Do card 2026-11 (20/11 a 19/12), dezembro vale e janeiro não.
+    let (r, _) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2026-12", "motivo": "x"}),
+        Some("2026-11"),
+    );
+    assert_eq!(r.expect("resposta").propostas.len(), 1);
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2027-01", "motivo": "x"}),
+        Some("2026-11"),
+    );
+    assert!(r.expect("resposta").propostas.is_empty(), "{erro}");
+    assert!(erro.contains("depois do ciclo"), "{erro}");
+    // Num card futuro (2027-02, até 19/03/2027), março vale.
+    let (r, _) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2027-02"),
+        json!({"compromisso": rec, "desde": "2027-03", "motivo": "x"}),
+        Some("2027-02"),
+    );
+    assert_eq!(r.expect("resposta").propostas.len(), 1);
+}
+
+#[test]
+fn a_pausa_recusa_mais_de_24_meses_no_passado_e_antes_da_primeira_versao() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "2024-11", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(erro.contains("mais de 24 meses"), "{erro}");
+    // 24 meses exatos passam do limite? Dezembro/2024 é o limite (hoje 12/2026): aceito pelo
+    // limite, mas o compromisso só existe desde 12/2026.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "2026-11", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(erro.contains("só existe a partir de 12/2026"), "{erro}");
+    assert!(p.propostas(false).expect("propostas").is_empty());
+}
+
+#[test]
+fn a_pausa_recusa_arquivado_e_o_que_nao_e_saida() {
+    let mut p = plano();
+    let arquivado = criar(&mut p, "Revista", Some(3_000), 5, None);
+    let base = recorrente(&p, &arquivado).versao_do_registro;
+    p.aplicar(
+        Alteracao::Arquivar {
+            recorrente: arquivado.clone(),
+            arquivado: true,
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("arquivar");
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": arquivado, "desde": "2026-12", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(erro.contains("arquivado"), "{erro}");
+}
+
+#[test]
+fn pausa_sobreposta_a_uma_fechada_volta_com_o_periodo_e_a_chave_leva_o_fim() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    // Duas propostas da MESMA ordem para o mesmo mês, com fins diferentes: duas propostas.
+    for (i, ate) in [None, Some("2027-03")].into_iter().enumerate() {
+        let mut args = json!({"compromisso": rec, "desde": "2026-12", "motivo": "viagem"});
+        if let Some(a) = ate {
+            args["ate"] = json!(a);
+        }
+        let (r, _) = pausa_com(&mut p, &ordem("pausa"), args, None);
+        assert_eq!(r.expect("resposta").propostas.len(), 1, "{i}");
+    }
+    assert_eq!(p.propostas(true).expect("propostas").len(), 2);
+    // Com uma pausa fechada já gravada, outra que a cruza é recusada com o período.
+    let base = recorrente(&p, &rec).versao_do_registro;
+    p.aplicar(
+        Alteracao::Pausar {
+            recorrente: rec.clone(),
+            desde: comp(2026, 12),
+            ate: Some(comp(2027, 3)),
+            motivo: "x".into(),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("pausar");
+    let mut o2 = Ordem::nova("ordem-2", "pausa", DIA);
+    o2.ciclo = None;
+    let (r, erro) = pausa_com(
+        &mut p,
+        &o2,
+        json!({"compromisso": rec, "desde": "2026-12", "ate": "2027-06", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(
+        erro.contains("já há uma pausa nesse período (de 12/2026 a 02/2027)"),
+        "{erro}"
+    );
+}
+
+#[test]
+fn o_motivo_perde_a_quebra_de_linha_e_e_mascarado_antes_de_cortar_em_200() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    // O CPF começa antes do corte em 200 e termina depois dele: cortar primeiro deixaria um
+    // pedaço dele passar. 190 letras + CPF.
+    let motivo = format!("{}\nCPF 123.456.789-09 fim", "a".repeat(190));
+    let (r, _) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "2026-12", "motivo": motivo}),
+        None,
+    );
+    let r = r.expect("resposta");
+    assert_eq!(r.propostas.len(), 1);
+    let Alteracao::Pausar { motivo, .. } = proposta_de_pausa(&p) else {
+        panic!("era uma pausa");
+    };
+    assert!(!motivo.contains('\n'), "{motivo:?}");
+    assert!(motivo.chars().count() <= 200, "{}", motivo.chars().count());
+    for pedaco in ["123.456", "789-09", "456.789"] {
+        assert!(!motivo.contains(pedaco), "vazou {pedaco}: {motivo}");
+    }
+    assert!(motivo.contains("[CPF]"), "{motivo}");
 }

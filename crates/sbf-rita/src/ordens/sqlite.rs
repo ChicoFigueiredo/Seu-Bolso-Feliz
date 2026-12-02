@@ -600,17 +600,65 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         if rec.excluido.is_some() {
             return Err("esse compromisso está excluído: não há o que pausar".to_owned());
         }
+        if rec.arquivado {
+            return Err("esse compromisso está arquivado: não há o que pausar".to_owned());
+        }
+        if !matches!(rec.natureza, Natureza::Saida) {
+            return Err(format!(
+                "{} não é uma saída (pagamento): só se pausa saída",
+                rec.nome
+            ));
+        }
         if let Some(c) = &rec.cancelamento {
             return Err(format!(
                 "esse compromisso já está cancelado desde {}: não há o que pausar",
                 mes_e_ano(c.desde)
             ));
         }
-        if let Some(aberta) = rec.pausas.iter().find(|p| p.ate.is_none()) {
+        // A data tem de fazer sentido: nem depois do que o card (ou o dia de hoje) alcança, nem
+        // muito no passado, nem antes de o compromisso existir. A recusa volta à Rita, que
+        // pergunta ao usuário em vez de chutar.
+        let limite = Competencia::de_data(pedido.ciclo.map_or(pedido.hoje, |c| c.fim));
+        if pedido.desde > limite {
             return Err(format!(
-                "esse compromisso já está pausado desde {} (sem data para voltar). Se a ordem é voltar, use `propor_retomada`; senão, pergunte ao usuário.",
-                mes_e_ano(aberta.desde)
+                "o mês {} é depois do ciclo da ordem (o último mês possível é {}): pergunte ao usuário a partir de que mês pausar. Nada foi proposto.",
+                mes_e_ano(pedido.desde),
+                mes_e_ano(limite)
             ));
+        }
+        let mais_antigo = Competencia::de_data(pedido.hoje).somar_meses(-24);
+        if pedido.desde < mais_antigo {
+            return Err(format!(
+                "o mês {} tem mais de 24 meses: confira o ano com o usuário (`perguntar`). Nada foi proposto.",
+                mes_e_ano(pedido.desde)
+            ));
+        }
+        if let Some(primeira) = rec.versoes.first()
+            && pedido.desde < primeira.desde
+        {
+            return Err(format!(
+                "o compromisso só existe a partir de {}: pergunte ao usuário o mês. Nada foi proposto.",
+                mes_e_ano(primeira.desde)
+            ));
+        }
+        // Sobreposição com outra pausa (a vazia, de fim igual ao início, não conta).
+        let fim_novo = pedido.ate;
+        if let Some(p) = rec.pausas.iter().find(|p| {
+            p.ate != Some(p.desde)
+                && fim_novo.is_none_or(|f| p.desde < f)
+                && p.ate.is_none_or(|a| a > pedido.desde)
+        }) {
+            return Err(match p.ate {
+                None => format!(
+                    "esse compromisso já está pausado desde {} (sem data para voltar). Se a ordem é voltar, use `propor_retomada`; senão, pergunte ao usuário.",
+                    mes_e_ano(p.desde)
+                ),
+                Some(a) => format!(
+                    "já há uma pausa nesse período (de {} a {}). Pergunte ao usuário o que fazer.",
+                    mes_e_ano(p.desde),
+                    mes_e_ano(a.somar_meses(-1))
+                ),
+            });
         }
         let motivo = pedido.motivo.trim();
         if motivo.is_empty() {
@@ -636,10 +684,15 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             motivo: motivo.to_owned(),
             versao_base: rec.versao_do_registro,
         };
+        // A chave leva o fim: a mesma ordem com outro intervalo é outra proposta, e aceitar aplica
+        // exatamente o que foi mostrado.
+        let fim = pedido
+            .ate
+            .map_or_else(|| "aberta".to_owned(), |a| a.to_string());
         self.proposta(
             alt,
             &format!(
-                "{ORIGEM_DA_PROPOSTA}:{}:pausar:{}:{}",
+                "{ORIGEM_DA_PROPOSTA}:{}:pausar:{}:{}:{fim}",
                 pedido.ordem_id, rec.id, pedido.desde
             ),
             descricao,

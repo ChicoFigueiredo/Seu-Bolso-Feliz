@@ -813,14 +813,23 @@ impl<'a> Despacho<'a> {
                     .to_owned(),
             );
         }
-        // O motivo vai para o plano e para a Tela do celular: nunca com CPF, conta nem chave.
-        let motivo = mascarar(&texto_do(args, "motivo")?);
+        // O motivo vai para o plano e para a Tela do celular: sem quebra de linha e nunca com CPF,
+        // conta nem chave. Mascara ANTES de cortar em 200 (cortar primeiro poderia partir um CPF
+        // ao meio e deixar um pedaço dele passar).
+        let bruto = args
+            .get("motivo")
+            .and_then(Value::as_str)
+            .filter(|m| !m.trim().is_empty())
+            .ok_or("falta `motivo`")?;
+        let uma_linha = bruto.replace(['\r', '\n'], " ");
+        let motivo: String = mascarar(uma_linha.trim()).chars().take(200).collect();
         let p = self.ferramentas.propor_pausa(&PedidoDePausa {
             ordem_id: &self.ordem.id,
             compromisso: &compromisso,
             desde,
             ate,
             motivo: &motivo,
+            ciclo: self.ordem.ciclo,
             hoje: self.hoje,
         })?;
         Ok(self.registrar_proposta(p.proposta_id, p.descricao, Vec::new()))

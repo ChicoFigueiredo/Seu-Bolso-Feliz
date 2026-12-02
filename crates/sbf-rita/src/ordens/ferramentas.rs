@@ -16,7 +16,7 @@
 //! planejamento de verdade.
 
 use sbf_ia::DefinicaoDeFerramenta;
-use sbf_planejamento::{Centavos, Competencia, Data, OcorrenciaDoHub, VisaoDoPlano};
+use sbf_planejamento::{Centavos, Ciclo, Competencia, Data, OcorrenciaDoHub, VisaoDoPlano};
 use serde_json::{Value, json};
 
 /// Os nomes das ferramentas que o provedor recebe, e só estes. É a tabela "Operações da Rita
@@ -172,6 +172,9 @@ pub struct PedidoDePausa<'a> {
     pub ate: Option<Competencia>,
     /// O motivo, tirado da ordem (já sem dado sensível).
     pub motivo: &'a str,
+    /// O ciclo do card de onde a ordem saiu, se saiu de um: `desde` não passa do último mês que
+    /// começa até o fim dele (sem ciclo, do mês de `hoje`).
+    pub ciclo: Option<Ciclo>,
     pub hoje: Data,
 }
 
