@@ -6043,6 +6043,8 @@ dependencies = [
  "sbf-coletor",
  "sbf-gmail",
  "sbf-ia",
+ "sbf-inventario",
+ "sbf-pdf",
  "sbf-processo",
  "serde",
  "serde_json",
