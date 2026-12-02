@@ -10,6 +10,9 @@ use crate::prompt::bloco_de_dados;
 /// O teto de chamadas de ferramenta por ordem (F2-CA-13), também dito ao modelo.
 pub const TETO_DE_CHAMADAS: u32 = 8;
 
+/// Os campos extraídos do documento que nunca vão ao provedor, nem mascarados.
+const CAMPOS_QUE_NAO_SAEM: [&str; 3] = ["documento_favorecido", "id_transacao", "autenticacao"];
+
 /// As instruções fixas. Não levam dado do usuário.
 #[must_use]
 pub fn instrucoes() -> String {
@@ -60,9 +63,16 @@ pub fn mensagem_da_ordem(ordem: &Ordem) -> String {
         bloco_de_dados("Ordem do usuário", &mascarar(ordem.texto.trim())),
     ];
     if let Some(d) = &ordem.documento {
+        // O modelo não precisa do documento do favorecido, do ID do Pix nem do código de
+        // autenticação: quem casa por eles são as ferramentas locais (D10).
+        let campos: std::collections::BTreeMap<&String, &String> = d
+            .campos
+            .iter()
+            .filter(|(nome, _)| !CAMPOS_QUE_NAO_SAEM.contains(&nome.as_str()))
+            .collect();
         let campos = serde_json::json!({
             "documento_anexado": true,
-            "campos_extraidos": d.campos,
+            "campos_extraidos": campos,
         });
         partes.push(bloco_de_dados(
             "Documento enviado junto (campos já extraídos; o arquivo não vai ao provedor)",
