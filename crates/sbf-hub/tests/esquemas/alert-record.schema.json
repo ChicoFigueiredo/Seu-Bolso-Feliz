@@ -1,0 +1,122 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.chico-hub.example.invalid/v1/alert-record.schema.json",
+  "title": "Chico Hub Alert Record v1",
+  "description": "Canonical alert (one per pluginId+eventId) as returned by the Gateway and the bridge. States: open -> acknowledged -> resolved (or open -> resolved). Acknowledged is NOT resolved. After resolution, the same eventId is refused (409 ALREADY_RESOLVED); a recurrence needs a new eventId.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "alertId",
+    "pluginId",
+    "eventId",
+    "severity",
+    "title",
+    "message",
+    "state",
+    "ackRequired",
+    "createdAt",
+    "updatedAt"
+  ],
+  "properties": {
+    "alertId": {
+      "type": "string",
+      "pattern": "^[A-Za-z0-9_-]{1,64}$"
+    },
+    "pluginId": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9]*(\\.[a-z][a-z0-9-]*)+$",
+      "maxLength": 128
+    },
+    "eventId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 160,
+      "pattern": "^[A-Za-z0-9._:-]+$"
+    },
+    "severity": {
+      "enum": [
+        "info",
+        "important",
+        "urgent",
+        "interrupt"
+      ]
+    },
+    "title": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 140
+    },
+    "message": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+    },
+    "state": {
+      "enum": [
+        "open",
+        "acknowledged",
+        "resolved"
+      ]
+    },
+    "ackRequired": {
+      "type": "boolean"
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updatedAt": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "acknowledgedAt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "snoozedUntil": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time",
+      "description": "Reminder suppression. Only meaningful while state=open; acknowledged alerts produce no reminders."
+    },
+    "resolvedAt": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date-time"
+    },
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "route"
+      ],
+      "properties": {
+        "route": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120,
+          "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]*(?:/[A-Za-z0-9_-]+)*$"
+        },
+        "params": {
+          "type": "object",
+          "maxProperties": 20,
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "boolean",
+              "null"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

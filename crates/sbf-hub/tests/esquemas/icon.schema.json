@@ -1,0 +1,16 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.chico-hub.example.invalid/v1/icon.schema.json",
+  "title": "Chico Hub Icon v1",
+  "description": "An image a plugin publishes once (M2M, scope screens.publish) and refers to by iconId from its manifest (`icon`) and from Cards (`icon`). The host fetches it from the Gateway, keeps it, and draws it on a light tile (so dark logos stay visible). SVG is text and is checked for active content; PNG is base64. Decoded size <= 32 KiB (checked by validateIcon).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schemaVersion", "iconId", "version", "format", "data"],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "iconId": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+    "version": { "type": "integer", "minimum": 1, "maximum": 9007199254740991 },
+    "format": { "enum": ["svg", "png"] },
+    "data": { "type": "string", "minLength": 1, "maxLength": 49152, "description": "svg: the markup. png: base64 of the file." }
+  }
+}

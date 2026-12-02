@@ -5,7 +5,7 @@
   "version": "0.1.0",
   "type": "declarative",
   "minHubVersion": "0.13.0",
-  "minSdkVersion": "0.7.0",
+  "minSdkVersion": "0.7.1",
   "requestedCapabilities": [],
   "enabled": true,
   "icon": "bolso",

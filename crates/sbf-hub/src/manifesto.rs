@@ -44,7 +44,7 @@ mod testes {
         assert_eq!(m["icon"], ID_DO_ICONE);
         assert_eq!(m["requestedCapabilities"], json!([]));
         assert_eq!(m["minHubVersion"], "0.13.0");
-        assert_eq!(m["minSdkVersion"], "0.7.0");
+        assert_eq!(m["minSdkVersion"], "0.7.1");
         assert_eq!(m["schemaVersion"], 1);
         // Só os campos que o schema do manifesto conhece.
         let conhecidos = [
