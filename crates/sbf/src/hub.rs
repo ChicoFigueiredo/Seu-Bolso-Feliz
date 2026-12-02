@@ -79,8 +79,9 @@ pub fn credenciais_do_chaveiro(c: &Chaveiro) -> Option<Credenciais> {
 ///   e as suprimidas por pausa ou cancelamento; se uma delas chegasse, a dispensada (nada mais a
 ///   pagar) vira `Conciliada` e as suprimidas viram `Prevista`;
 /// - provas: só o documento do tipo comprovante entra (fatura, boleto, contrato, nota e outros não
-///   provam pagamento), e sem data ele fica de fora (não se inventa data). Cada conciliação
-///   confirmada vira a prova `extrato` com data e valor, sem o id do movimento;
+///   provam pagamento); sem data no documento vale a do vínculo. Cada conciliação confirmada vira
+///   a prova `pluggy` (movimento do Pluggy) ou `extrato` (linha de extrato), com data e valor, sem
+///   o id do movimento;
 /// - autor: sempre [`Autor::Hub`]; origem do pagamento: [`OrigemDoPagamento::Manual`].
 pub struct PlanoDoHubSqlite {
     cofre: PathBuf,
@@ -163,6 +164,8 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
         .provas
         .into_iter()
         .filter_map(|p| match p {
+            // Só o comprovante prova pagamento (fatura, boleto, contrato e nota não). A data é a
+            // do documento, ou a do vínculo quando ele não tinha (o plano já a põe aqui).
             ProvaDoPlano::Documento {
                 tipo: TipoDeDocumento::Comprovante,
                 data: Some(data),
@@ -173,8 +176,12 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
                 valor: None,
             }),
             ProvaDoPlano::Documento { .. } => None,
-            ProvaDoPlano::Conciliacao { data, valor } => Some(ProvaDoHub {
-                tipo: "extrato".to_owned(),
+            ProvaDoPlano::Conciliacao {
+                data,
+                valor,
+                pluggy,
+            } => Some(ProvaDoHub {
+                tipo: if pluggy { "pluggy" } else { "extrato" }.to_owned(),
                 data,
                 valor: Some(valor.0),
             }),
@@ -1123,7 +1130,7 @@ mod testes {
         assert_eq!(l.estado, EstadoDaLinha::Conciliada);
         // A prova do banco entra sem dado pessoal: só tipo, data e valor.
         assert_eq!(l.provas.len(), 1);
-        assert_eq!(l.provas[0].tipo, "extrato");
+        assert_eq!(l.provas[0].tipo, "pluggy", "o movimento é do Pluggy");
         assert_eq!(l.provas[0].valor, Some(60_000));
         let r = p
             .desfazer_pagamento(AcaoDeDesfazer {
@@ -1184,6 +1191,53 @@ mod testes {
         assert_eq!(l.provas.len(), 1, "{:?}", l.provas);
         assert_eq!(l.provas[0].tipo, "comprovante");
         assert_eq!(l.provas[0].data, d(2026, 11, 24));
+    }
+
+    #[test]
+    fn linha_de_extrato_vira_prova_extrato_e_comprovante_sem_data_leva_a_do_vinculo() {
+        use sbf_planejamento::AlvoDoDocumento;
+        let (cofre, alvo) = cofre_com_diarista();
+        let mut s = PlanejamentoSqlite::novo(
+            Banco::abrir(cofre.path().join("planejamento.sqlite")).unwrap(),
+            Box::new(SemSaldos),
+        );
+        let id = IdOcorrencia {
+            recorrente: alvo,
+            competencia: Competencia { ano: 2026, mes: 11 },
+            parcela: None,
+        };
+        s.aplicar(
+            Alteracao::Conciliar {
+                conciliacao: Conciliacao {
+                    ocorrencia: id.clone(),
+                    movimento: "mov_do_extrato_ficticio".into(),
+                    valor: Centavos(60_000),
+                    data: d(2026, 11, 24),
+                    confirmada: true,
+                },
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        s.aplicar(
+            Alteracao::VincularDocumento {
+                alvo: AlvoDoDocumento::Ocorrencia { id },
+                sha256: "aa".into(),
+                tipo_documento: TipoDeDocumento::Comprovante,
+                nome: "sem-data.pdf".into(),
+                data: None,
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        drop(s);
+        let l = a_ocorrencia(&plano(cofre.path()));
+        let tipos: Vec<&str> = l.provas.iter().map(|p| p.tipo.as_str()).collect();
+        assert!(tipos.contains(&"extrato"), "{tipos:?}");
+        assert!(
+            tipos.contains(&"comprovante"),
+            "o comprovante sem data não é descartado: {tipos:?}"
+        );
     }
 
     // ---------------------------------------------------------------- o ensaio sem rede

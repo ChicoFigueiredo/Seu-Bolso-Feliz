@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{PlanejamentoSqlite, banco, fotografar};
-use crate::banco::{novo_id, rfc3339};
+use crate::banco::{de_rfc3339, novo_id, rfc3339};
 use crate::escrita::aplicar_na;
 use crate::modelo::Calculadora;
 use crate::{
@@ -94,8 +94,13 @@ pub enum ProvaDoHub {
         nome: String,
         data: Option<Data>,
     },
-    /// Uma conciliação confirmada: do movimento só a data e o valor.
-    Conciliacao { data: Data, valor: Centavos },
+    /// Uma conciliação confirmada: do movimento só a data, o valor e se veio do Pluggy (o id
+    /// do movimento nunca sai). O comprovante sem data entra com a data do vínculo.
+    Conciliacao {
+        data: Data,
+        valor: Centavos,
+        pluggy: bool,
+    },
 }
 
 /// Uma ocorrência de saída do ciclo (ou em atraso de antes), como o Hub a vê.
@@ -464,7 +469,11 @@ impl PlanejamentoSqlite {
                             .map(|d| ProvaDoHub::Documento {
                                 tipo: d.tipo,
                                 nome: d.nome,
-                                data: d.data,
+                                // Sem data no documento, vale o dia (de São Paulo) em que ele
+                                // foi ligado: a prova não se descarta por falta de data.
+                                data: d.data.or_else(|| {
+                                    de_rfc3339(&d.quando).map(Data::de_instante_em_sao_paulo)
+                                }),
                             })
                             .collect();
                         provas.extend(
@@ -476,6 +485,7 @@ impl PlanejamentoSqlite {
                                 .map(|x| ProvaDoHub::Conciliacao {
                                     data: x.data,
                                     valor: x.valor,
+                                    pluggy: x.movimento.starts_with("pluggy:"),
                                 }),
                         );
                         Ok(OcorrenciaDoHub {

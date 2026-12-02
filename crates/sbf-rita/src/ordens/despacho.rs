@@ -107,7 +107,7 @@ fn ocorrencia_completa_json(o: &OcorrenciaDoHub) -> Value {
                     "nome": nome,
                     "data": data.map(|d| d.to_string()),
                 }),
-                ProvaDoHub::Conciliacao { data, valor } => json!({
+                ProvaDoHub::Conciliacao { data, valor, .. } => json!({
                     "tipo_de_prova": "conciliacao",
                     "data": data.to_string(),
                     "valor_centavos": valor.0,
