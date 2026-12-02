@@ -196,8 +196,9 @@ impl Cenario {
             recuo_inicial_ms: 10,
             recuo_maximo_ms: 80,
         };
-        let (p, pl, r, pa) = (
+        let (p, pl, rita, r, pa) = (
             ponte.clone(),
+            plano.clone(),
             plano.clone(),
             relogio.clone(),
             Arc::clone(&parar),
@@ -207,6 +208,7 @@ impl Cenario {
                 config,
                 Credenciais::novas(CLIENT_ID, SEGREDO),
                 Box::new(pl),
+                Some(Box::new(rita)),
                 None,
                 Some(Box::new(processador)),
                 &r,

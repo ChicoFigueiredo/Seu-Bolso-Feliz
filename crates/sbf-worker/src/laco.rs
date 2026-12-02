@@ -43,7 +43,7 @@ use sbf_inventario::caixa_de_entrada;
 
 use sbf_hub::{
     Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, ProcessadorDeOrdens, RecebedorDeEnvios,
-    RelogioDoSistema,
+    RelogioDoSistema, RitaDoHub,
 };
 
 use crate::config::{Config, hora_local};
@@ -439,6 +439,9 @@ pub struct PreparoDoHub {
     pub credenciais: Option<Credenciais>,
     /// O plano, se o adaptador existe.
     pub plano: Option<Box<dyn PlanoDoHub>>,
+    /// A Rita do Hub (Tela de propostas e as ações dela, spec 18, F2). Sem ela a ponte atende o
+    /// controle mensal e diz "ainda não sabe fazer isso" às ações da Rita.
+    pub rita: Option<Box<dyn RitaDoHub>>,
     /// Quem guarda o comprovante que o celular compartilha (spec 18, F3).
     pub recebedor: Option<Box<dyn RecebedorDeEnvios>>,
     /// Quem atende as ordens à Rita (spec 18, F2), uma por vez, numa thread da ponte. Sem ele,
@@ -1222,14 +1225,15 @@ impl Worker {
             self.ponte.desligar();
             return None;
         }
-        let (credenciais, plano, recebedor, ordens) = match self.hub.take() {
+        let (credenciais, plano, rita, recebedor, ordens) = match self.hub.take() {
             Some(PreparoDoHub {
                 credenciais,
                 plano,
+                rita,
                 recebedor,
                 ordens,
-            }) => (credenciais, plano, recebedor, ordens),
-            None => (None, None, None, None),
+            }) => (credenciais, plano, rita, recebedor, ordens),
+            None => (None, None, None, None, None),
         };
         let Some(plano) = plano else {
             let _ = self.registro.registrar(&Evento::Hub {
@@ -1259,6 +1263,7 @@ impl Worker {
                     config,
                     credenciais,
                     plano,
+                    rita,
                     recebedor,
                     ordens,
                     &RelogioDoSistema,

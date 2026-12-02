@@ -26,8 +26,8 @@ use sbf_hub::plano::{
     AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
     AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
     MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
-    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem,
-    VisaoDoCiclo,
+    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub,
+    SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_livro::Data;
 use sbf_planejamento::{
@@ -276,8 +276,10 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             .map(resultado_da_acao)
             .map_err(erro_do_plano)
     }
+}
 
-    fn painel_da_rita(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+impl RitaDoHub for PlanoDoHubSqlite {
+    fn painel(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
         let p = self.abrir()?;
         let ordens = p.ordens_do_hub_recentes(40).map_err(erro_do_plano)?;
         let guardadas: Vec<(
@@ -530,6 +532,18 @@ pub fn plano_do_hub(cofre: &Path) -> Option<Box<dyn PlanoDoHub>> {
     })
 }
 
+/// **Ponto de injeção da Rita do Hub** (Tela de propostas e as ações dela): o mesmo adaptador
+/// sobre o planejamento do cofre, entregue à parte do plano.
+#[must_use]
+pub fn rita_do_hub(cofre: &Path) -> Option<Box<dyn RitaDoHub>> {
+    cofre.is_dir().then(|| {
+        Box::new(PlanoDoHubSqlite::novo(
+            cofre.to_path_buf(),
+            Data::hoje_em_sao_paulo,
+        )) as Box<dyn RitaDoHub>
+    })
+}
+
 /// O ensaio sem rede: as Telas que a ponte publicaria hoje, na ordem de publicação (detalhes antes,
 /// inicial por último), como um vetor JSON. **Não escreve nada no cofre**: copia o banco para uma
 /// pasta temporária (0700, some ao fim), confere a versão do esquema na cópia, recusa o que pediria
@@ -574,7 +588,7 @@ fn telas_do_ensaio(cofre: &Path, hoje: Data, agora_ms: i64) -> Result<serde_json
     let plano = PlanoDoHubSqlite::novo(cofre.to_path_buf(), move || hoje)
         .com_banco_em(temporaria.path().to_path_buf());
     let visao = plano.visao(hoje).map_err(|e| e.to_string())?;
-    let painel = plano.painel_da_rita(hoje).map_err(|e| e.to_string())?;
+    let painel = plano.painel(hoje).map_err(|e| e.to_string())?;
     let telas = sbf_hub::telas::telas_do_hub(
         &visao,
         &painel,
@@ -632,6 +646,7 @@ pub fn preparo(cofre: &Path) -> PreparoDoHub {
             .ok()
             .and_then(|c| credenciais_do_chaveiro(&c)),
         plano: plano_do_hub(cofre),
+        rita: rita_do_hub(cofre),
         // As ordens à Rita (spec 18, F2): uma por vez, numa thread própria da ponte.
         ordens: cofre.is_dir().then(|| {
             Box::new(crate::hub_ordens::ProcessadorDoCofre::novo(

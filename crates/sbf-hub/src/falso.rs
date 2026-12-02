@@ -13,7 +13,8 @@ use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
     AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
     AcaoDeOrdem, AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    PagamentoDoHub, PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, VisaoDoCiclo,
+    PagamentoDoHub, PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, RitaDoHub,
+    VisaoDoCiclo,
 };
 
 /// A revisão de uma linha: hash do previsto, vencimento, estado, soma informada e conciliado.
@@ -310,8 +311,10 @@ impl PlanoDoHub for PlanoFalso {
         d.aplicadas.insert(a.acao_id, resultado.clone());
         Ok(resultado)
     }
+}
 
-    fn painel_da_rita(&self, _hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+impl RitaDoHub for PlanoFalso {
+    fn painel(&self, _hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
         let d = self.dentro();
         if d.indisponivel {
             return Err(ErroDoPlano::Indisponivel);

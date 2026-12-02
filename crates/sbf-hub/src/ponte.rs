@@ -18,7 +18,7 @@ use crate::despacho::{ACAO_ESCOLHER, ACAO_ORDEM, Resposta, despachar};
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
-use crate::plano::{PlanoDoHub, VisaoDoCiclo};
+use crate::plano::{PainelDaRita, PlanoDoHub, RitaDoHub, VisaoDoCiclo};
 use crate::recebimento::Recebimento;
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
 use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_hub};
@@ -213,6 +213,8 @@ struct Laco<'a> {
     cfg: Config,
     cliente: ClienteHub,
     plano: Box<dyn PlanoDoHub>,
+    /// A Rita do Hub, se esta ponte subiu com ela.
+    rita: Option<Box<dyn RitaDoHub>>,
     relogio: &'a dyn Relogio,
     parar: &'a AtomicBool,
     versao: i64,
@@ -347,7 +349,16 @@ impl Ponte {
         relogio: &dyn Relogio,
         parar: &AtomicBool,
     ) {
-        self.rodar_completa(config, credenciais, plano, recebedor, None, relogio, parar);
+        self.rodar_completa(
+            config,
+            credenciais,
+            plano,
+            None,
+            recebedor,
+            None,
+            relogio,
+            parar,
+        );
     }
 
     /// Como [`Ponte::rodar_com_envios`], e com um `processador` a Rita atende as ordens do campo
@@ -359,6 +370,7 @@ impl Ponte {
         config: Config,
         credenciais: Credenciais,
         plano: Box<dyn PlanoDoHub>,
+        rita: Option<Box<dyn RitaDoHub>>,
         recebedor: Option<Box<dyn RecebedorDeEnvios>>,
         processador: Option<Box<dyn ProcessadorDeOrdens>>,
         relogio: &dyn Relogio,
@@ -388,6 +400,7 @@ impl Ponte {
             cfg: config.clone(),
             cliente,
             plano,
+            rita,
             relogio,
             parar,
             versao: 0,
@@ -572,9 +585,13 @@ impl Laco<'_> {
     fn publicar_telas(&mut self, visao: &VisaoDoCiclo) -> Result<(), ErroDoGateway> {
         let agora = self.relogio.agora_ms();
         let hoje = dia_de(agora);
-        let Ok(painel) = self.plano.painel_da_rita(hoje) else {
-            self.ponte.evento("plano_indisponivel");
-            return Ok(());
+        let painel = match self.rita.as_ref().map(|r| r.painel(hoje)) {
+            None => PainelDaRita::default(),
+            Some(Ok(p)) => p,
+            Some(Err(_)) => {
+                self.ponte.evento("plano_indisponivel");
+                return Ok(());
+            }
         };
         let telas = telas_do_hub(
             visao,
@@ -692,7 +709,12 @@ impl Laco<'_> {
         let Some(acao) = self.cliente.proxima_acao(self.espera_do_poll)? else {
             return Ok(());
         };
-        let resposta = despachar(self.plano.as_mut(), &acao, self.relogio.agora_ms());
+        let resposta = despachar(
+            self.plano.as_mut(),
+            self.rita.as_mut().map(|r| r.as_mut() as &mut dyn RitaDoHub),
+            &acao,
+            self.relogio.agora_ms(),
+        );
         if resposta.ok && matches!(acao.acao.as_str(), ACAO_ORDEM | ACAO_ESCOLHER) {
             // A ordem já está na fila: a thread da Rita a pega e esta espera pouco por Telas.
             self.ponte.ordens.chegou.store(true, Ordering::SeqCst);

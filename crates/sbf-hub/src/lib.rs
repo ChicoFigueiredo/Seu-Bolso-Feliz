@@ -38,8 +38,8 @@ pub use plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
     AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
     MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
-    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem,
-    VisaoDoCiclo,
+    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub,
+    SituacaoDaOrdem, VisaoDoCiclo,
 };
 pub use ponte::{
     Atendimento, Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, ProcessadorDeOrdens,

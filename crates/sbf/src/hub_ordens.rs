@@ -557,6 +557,7 @@ mod testes {
         });
         let processador = ProcessadorDoCofre::novo(cofre.clone(), cadeia, || DIA);
         let plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        let rita = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
         let g = GatewayFalso::iniciar();
         let ponte = Ponte::nova();
         let parar = Arc::new(AtomicBool::new(false));
@@ -574,6 +575,7 @@ mod testes {
                 config,
                 Credenciais::novas(CLIENT_ID, SEGREDO),
                 Box::new(plano),
+                Some(Box::new(rita)),
                 None,
                 Some(Box::new(processador)),
                 &RelogioFalso::em(MEIO_DIA),
