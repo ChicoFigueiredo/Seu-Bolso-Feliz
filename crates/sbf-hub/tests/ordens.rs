@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use comum::{CLIENT_ID, GatewayFalso, SEGREDO};
 use sbf_hub::falso::{PlanoFalso, RelogioFalso, linha_de_teste};
 use sbf_hub::plano::{
-    AplicadaDoHub, OpcaoDoHub, OrdemRecenteDoHub, PerguntaDoHub, PropostaDoHub, SituacaoDaOrdem,
+    AplicadaDoHub, OpcaoDoHub, OrdemRecenteDoHub, PerguntaDoHub, PropostaDoHub, RascunhoDoHub,
+    SituacaoDaOrdem,
 };
 use sbf_hub::{Atendimento, Config, Credenciais, Ponte, ProcessadorDeOrdens};
 use sbf_livro::Data;
@@ -32,6 +33,8 @@ fn d(t: &str) -> Data {
 enum Roteiro {
     /// A Rita aplicou um pagamento e propôs o centro.
     ComProposta,
+    /// A Rita procurou para trás: três conciliações exatas (uma já desatualizada) e um rascunho.
+    ComLote,
     /// A Rita perguntou qual das duas.
     ComPergunta,
     /// Não há provedor configurado.
@@ -68,6 +71,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                     sugeridos: vec!["centro".to_owned()],
                     precisa_revisar: false,
                     ordem: Some(ordem.texto.clone()),
+                    lote: None,
                 });
                 painel.aplicadas.push(AplicadaDoHub {
                     alteracao: format!("alt_{}", self.feitas),
@@ -76,6 +80,25 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                 (
                     SituacaoDaOrdem::Respondida,
                     "Apliquei o pagamento; falta aprovar o centro".to_owned(),
+                )
+            }
+            Roteiro::ComLote => {
+                for i in 0..3 {
+                    painel.propostas.push(PropostaDoHub {
+                        id: format!("exata_{i}"),
+                        descricao: format!("Conciliar o Pix {i} com Diarista"),
+                        sugeridos: vec![],
+                        precisa_revisar: i == 2,
+                        ordem: Some(ordem.texto.clone()),
+                        lote: Some(format!("busca:{}", ordem.acao_id)),
+                    });
+                }
+                painel.rascunhos.push(RascunhoDoHub {
+                    ordem: ordem.texto.clone(),
+                });
+                (
+                    SituacaoDaOrdem::Respondida,
+                    "Achei três Pix para trás".to_owned(),
                 )
             }
             Roteiro::ComPergunta => {
@@ -406,4 +429,38 @@ fn o_log_da_ponte_so_tem_rotulos_fixos_das_ordens() {
     for e in eventos {
         assert!(!e.contains("123") && !e.contains("DigitalOcean"), "{e}");
     }
+}
+
+#[test]
+fn as_exatas_do_para_tras_se_aprovam_juntas_uma_vez_so_e_a_desatualizada_fica() {
+    let c = Cenario::iniciar(Roteiro::ComLote, 50);
+    c.ordem("acao-1", "procura para trás os outros Pix da Diarista");
+    assert!(c.tela_tem("propostas", "Aprovar as 2 exatas"));
+    let tela = c.g.tela("propostas").unwrap().to_string();
+    assert!(tela.contains("Rascunho de padrão criado; ative na janela"));
+    // O botão do lote leva o id do conjunto (o da ordem).
+    c.agir("lt-1", "aprovar-lote", &json!({"lote": "busca:acao-1"}));
+    let r = c.resultado("lt-1");
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(c.plano.efeitos_da_rita(), 2);
+    assert!(
+        r["message"].as_str().unwrap().contains("1 precisa"),
+        "diz quantas ficaram: {r}"
+    );
+    // O Gateway entrega o mesmo id outra vez: nada se repete.
+    let mesma = c.g.estado().entregues["lt-1"].clone();
+    c.g.estado().pendentes.push_back(mesma);
+    assert!(c.g.esperar(3000, |e| e.pendentes.is_empty()));
+    std::thread::sleep(Duration::from_millis(200));
+    assert_eq!(c.plano.efeitos_da_rita(), 2);
+    // Só a desatualizada segue na Tela, marcada, sem botão de aprovar.
+    assert!(c.g.esperar(4000, |e| {
+        let t = e.telas["propostas"].to_string();
+        t.contains("exata_2") && !t.contains("exata_0") && !t.contains("aprovar-lote")
+    }));
+    // Um lote desconhecido não aprova nada.
+    c.agir("lt-2", "aprovar-lote", &json!({"lote": "busca:outra"}));
+    assert_eq!(c.resultado("lt-2")["ok"], false);
+    c.agir("lt-3", "aprovar-lote", &json!({}));
+    assert_eq!(c.resultado("lt-3")["ok"], false);
 }

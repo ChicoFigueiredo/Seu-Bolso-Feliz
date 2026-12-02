@@ -22,7 +22,7 @@ static UUID: LazyLock<Regex> = LazyLock::new(|| {
         .expect("uuid")
 });
 static ID_DO_PIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[ED][A-Za-z0-9]{31}\b").expect("id do pix"));
+    LazyLock::new(|| Regex::new(r"\b[ED][A-Za-z0-9]{31,32}\b").expect("id do pix"));
 /// Dígitos separados por ponto, traço, barra ou espaço; com "(" na frente e ")" no meio.
 static DIGITOS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"\(?\d(?:(?:[.\-/ ]|\) | \()?\d)*").expect("digitos"));
@@ -75,6 +75,9 @@ mod testes {
             ),
             ("id E12345678202612011230abcdEFGH123 x", "id ••• x"),
             ("id D12345678202612011230abcdEFGH123", "id •••"),
+            // Com 32 ou 33 caracteres (alguns bancos imprimem um a mais), como no comprovante.
+            ("id E18236120202612011234abcdef0123x x", "id ••• x"),
+            ("id E18236120202612011234abcdef0123xZ x", "id ••• x"),
         ];
         for (entrada, saida) in casos {
             assert_eq!(mascarar_texto(entrada), saida, "{entrada}");
