@@ -48,9 +48,18 @@ se moveu; uma compra no cartão, no ciclo da data da compra — o pagamento da f
 outro registro. O período de uma fatura de cartão não é um ciclo: chama-se fatura.
 _Avoid_: mês (quando se quer dizer ciclo), período, competência, ciclo da fatura
 
+**Falta pagar**:
+O que ainda vai sair para os compromissos de um ciclo: em cada ocorrência do ciclo, e em
+cada uma em atraso de ciclos anteriores, o previsto menos o já pago (o maior entre o pago
+informado e o conciliado), tudo somado. Como desconta o pago informado, mostra junto quanto
+disso está a conferir. Com alguma ocorrência sem valor confirmado, é estimativa.
+_Avoid_: saldo em aberto, a pagar, contas em aberto, saldo devedor
+
 **Para resolver**:
 A lista da tela Hoje com o que pede atenção no livro-caixa: compromissos vencidos,
-movimentações sem categoria, não alocadas ou não confirmadas e documentos a revisar.
+movimentações sem categoria, não alocadas ou não confirmadas, documentos a revisar e as
+divergências entre o que o usuário informou e o que o banco provou ("não paguei" numa
+ocorrência que o banco diz que pagou).
 _Avoid_: pendências (reservado ao inventário), a revisar
 
 ## Contas
@@ -120,7 +129,9 @@ _Avoid_: lançamento, transação, transaction, despesa
 
 **Compromisso**:
 Uma movimentação futura já conhecida — vence em uma data, com um valor previsto ou
-confirmado.
+confirmado. Pode se repetir (um recorrente) ou ser **avulso**, de uma vez só: o encanador,
+um presente. Um pagamento sem compromisso que case vira um avulso já com o pagamento
+informado, para aparecer no controle mensal.
 _Avoid_: conta a pagar, obrigação, pendência
 
 **Modelo de compromisso**:
@@ -172,10 +183,13 @@ comprova.
 _Avoid_: exclusão, pausa, encerrar
 
 **Pago informado**:
-O valor que o usuário diz ter pago numa ocorrência, sem prova bancária — a coluna "Valor
-Pago" da planilha. Fica a conferir até a ocorrência ser conciliada. Vazio quer dizer "não
+O quanto o usuário diz ter pago numa ocorrência, sem prova bancária — a coluna "Valor
+Pago" da planilha. É a soma dos **pagamentos informados** dela, cada um com valor, data e,
+quando houver, a prova e a ordem de onde veio: a diarista do mês, paga toda sexta, junta
+quatro. O que falta pagar é o previsto menos essa soma. Desfazer tira um pagamento, não
+zera os outros. Fica a conferir até a ocorrência ser conciliada. Vazio quer dizer "não
 informado", nunca "não pago".
-_Avoid_: pago declarado, quitado, baixado
+_Avoid_: pago declarado, quitado, baixado, baixa
 
 **Em atraso**:
 A ocorrência cujo vencimento passou sem pagamento conhecido, e que continua devida. Não
@@ -261,7 +275,9 @@ _Avoid_: inbox de ingestão, fila de jobs, ingestion queue
 **Canal** (da Caixa de entrada):
 Por onde o documento chegou **da primeira vez** (Telegram, Gmail, Celular, Pasta, Arrastado,
 linha de comando). Um só por documento, na lista "Chegou por". Não é a **Origem**: Origem é
-cada lugar onde o conteúdo foi achado, e um documento tem várias.
+cada lugar onde o conteúdo foi achado, e um documento tem várias. **Celular** é o que chega
+pelo compartilhar do Chico Hub; uma pasta vigiada é sempre Pasta, mesmo que o celular
+sincronize com ela.
 _Avoid_: origem (para este sentido), fonte, source
 
 **Sem padrão de reconhecimento**:
@@ -318,6 +334,21 @@ duas importações da mesma coisa — descrevem o mesmo fato financeiro. Conteú
 não é conciliação: é o mesmo documento com mais de uma origem.
 _Avoid_: reconciliation, match, dedup
 
+**Prova**:
+Cada registro ou documento que comprova o pagamento de uma ocorrência: a transação Pix
+trazida pelo Pluggy, a linha do extrato, o print do comprovante salvo do app do banco. Uma
+ocorrência junta várias provas ao longo do tempo, de fontes diferentes, e cada uma guarda de
+onde veio; a mesma prova chegando de novo não conta duas vezes.
+_Avoid_: evidência, comprovação, origem (origem é onde o arquivo foi achado), anexo
+
+**ID do Pix**:
+O identificador único que o Banco Central dá a cada Pix e que aparece tanto no comprovante
+quanto na transação trazida pelo banco. Duas provas com o mesmo ID do Pix descrevem o mesmo
+pagamento, sem margem de dúvida; sem ele, a ligação por favorecido, valor e data é só
+sugestão. O código de autenticação do comprovante é outro número, do banco, e não serve
+para isso.
+_Avoid_: endToEndId, E2E, id da transação
+
 ## Reconhecimento
 
 **Padrão de reconhecimento**:
@@ -355,12 +386,24 @@ banco.
 _Avoid_: plugin, extensão, roteiro (roteiro é o caminho de um site), macro
 
 **Rita**:
-O assistente de IA da janela, num painel ao lado do item selecionado. Lê só o que está na
-tela, responde sobre isso e, por enquanto, só mexe em padrões de reconhecimento: cria o
-rascunho, faz o pré-teste e explica por que um padrão venceu. Quem ativa é o usuário. Pode
-rodar numa IA local ou em qualquer provedor escolhido no Chaveiro. Diferente da triagem por
-IA, que roda em lote e só sugere classificação.
+O assistente de IA do SBF, o mesmo na janela e no celular. Na janela, fica num painel ao
+lado do item selecionado, lê só o que está na tela e mexe em padrões de reconhecimento: cria
+o rascunho, faz o pré-teste e explica por que um padrão venceu. No celular, recebe ordens
+escritas ou ditadas ("paguei a diarista Josi", com o comprovante junto). Aplica sozinha, com
+Desfazer, só o que fica a conferir — o pago informado e a ligação de um documento à
+ocorrência — e propõe o que vira fato ou regra: conciliação, compromisso novo, padrão de
+reconhecimento. Com mais de um candidato, pergunta. Quem ativa padrão e aprova proposta é o
+usuário. Pode rodar numa IA local ou em qualquer provedor escolhido no Chaveiro. Diferente
+da triagem por IA, que roda em lote e só sugere classificação.
 _Avoid_: agente, chat, copiloto, bot
+
+**Ordem**:
+O que o usuário pede à Rita em linguagem natural, escrito ou ditado, com ou sem documento
+junto: "paguei a diarista Josi", "procura para trás os outros Pix da Josi". A nota de um
+compartilhamento feito para o SBF é uma ordem; sem nota, o documento só entra na Caixa de
+entrada. Uma ordem vira o que a Rita aplica e o que ela propõe, e cada um aponta para a
+ordem de onde veio.
+_Avoid_: comando, prompt, instrução, pedido
 
 **Pré-teste**:
 O ensaio de um padrão de reconhecimento antes de ativá-lo: roda sobre o documento em mãos,
@@ -536,9 +579,17 @@ _Avoid_: notificação, gatilho, serviço, monitor
 
 **Canal**:
 Um destino por onde o sistema avisa o usuário: um bot do Telegram, a notificação do
-sistema operacional. Um canal só leva avisos; não traz dados, mesmo quando o aplicativo
-do outro lado também é uma conexão.
+sistema operacional, o Chico Hub. Um canal só leva avisos; não traz dados, mesmo quando o
+aplicativo do outro lado também é uma conexão.
 _Avoid_: notificador, serviço, destino
+
+**Chico Hub**:
+O app do usuário no celular que reúne vários sistemas dele. Para o SBF é três coisas: onde
+se vê o controle mensal do ciclo e se informa um pagamento; uma conexão, que traz documentos
+compartilhados e ordens à Rita; e um canal, que leva o resumo diário. Guarda só a última
+tela que o SBF publicou, com hora da leitura; o controle mensal continua sendo decidido no
+computador do usuário, e o que se faz no celular com ele desligado fica aguardando.
+_Avoid_: mini app, app do SBF, celular (Celular é o canal por onde o documento chegou)
 
 ## Análise
 

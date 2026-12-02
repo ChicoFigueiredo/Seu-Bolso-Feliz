@@ -25,6 +25,7 @@ Substituem a pilha de ~54 documentos antigos (agora em [`../_arquivo/`](../_arqu
 | [14-caixa-de-entrada](14-caixa-de-entrada.md)                                   | Fila do reconhecimento local                              | 🟢 implementada (aceite no próprio arquivo)               |
 | [15-rita-e-padroes-visiveis](15-rita-e-padroes-visiveis.md)                     | Rita e padrões visíveis                                   | ver o próprio arquivo                                     |
 | [16-desktop-roteiros-escritos-fatia-1](16-desktop-roteiros-escritos-fatia-1.md) | Roteiros escritos em Luau + motor de navegador na bancada | 🟡 em implementação (ADR-022)                             |
+| [18-chico-hub](18-chico-hub.md)                                                 | O SBF no Chico Hub: controle mensal, ordens à Rita e comprovantes pelo celular | ⬜ decidida (ADR-023), não implementada |
 
 ## Regras de manutenção (spec-driven)
 
