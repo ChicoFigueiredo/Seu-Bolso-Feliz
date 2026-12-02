@@ -158,6 +158,12 @@ fn esta_paga(l: &LinhaDoHub) -> bool {
     l.falta == 0 && (l.previsto.is_some() || l.informado > 0 || l.conciliado > 0)
 }
 
+/// Sem previsto e sem pagamento: não há valor para informar. A linha aparece como "sem valor
+/// definido" (o detalhe continua aberto) e não entra no checklist "Paguei os marcados".
+fn sem_valor(l: &LinhaDoHub) -> bool {
+    l.previsto.is_none() && l.informado == 0 && l.conciliado == 0
+}
+
 /// O que se pagou da linha: o maior entre o informado e o conciliado.
 fn pago_da_linha(l: &LinhaDoHub) -> i64 {
     l.informado.max(l.conciliado)
@@ -286,6 +292,10 @@ fn reais(centavos: i64) -> f64 {
 
 fn subtitulo(l: &LinhaDoHub, secao: Secao) -> String {
     let mut partes = vec![format!("vence {}", dia_mes(l.vencimento))];
+    if secao != Secao::Pagas && sem_valor(l) {
+        partes.push("sem valor definido".to_owned());
+        return cortar(&partes.join(" · "), 200);
+    }
     match l.previsto {
         Some(p) => partes.push(format!("previsto {}", brl(p))),
         None => partes.push("valor a confirmar".to_owned()),
@@ -539,7 +549,8 @@ fn secao_do_grupo(nome: &str, linhas: &[&LinhaDoHub], hoje: Data, truncou: &mut 
     }
     fechar(&mut trecho, &mut n_listas, &mut filhos, truncou);
 
-    for (i, parte) in abertas.chunks(MARCADOS_POR_CHECKLIST).enumerate() {
+    let marcaveis: Vec<&LinhaDoHub> = abertas.iter().copied().filter(|l| !sem_valor(l)).collect();
+    for (i, parte) in marcaveis.chunks(MARCADOS_POR_CHECKLIST).enumerate() {
         filhos.push(checklist_dos_marcados(
             &format!("c-{chave}-{i}"),
             nome,
@@ -1926,8 +1937,39 @@ mod testes {
             item["subtitle"]
                 .as_str()
                 .unwrap()
-                .contains("valor a confirmar")
+                .contains("sem valor definido")
         );
+        // Sem valor não entra no checklist, mas o detalhe segue acessível pela lista.
+        assert!(item.get("screenId").is_some());
+        let grupo = secao_do_grupo_de(&tela, "Essencial");
+        assert!(
+            grupo["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c["type"] != "checklist"),
+            "sem checklist quando só há linha sem valor"
+        );
+    }
+
+    #[test]
+    fn a_linha_sem_valor_fica_fora_do_checklist_e_as_demais_continuam_nele() {
+        let mut sem = linha_de_teste("e1", "Cartão", d("2026-12-15"), 0);
+        sem.previsto = None;
+        sem.sem_valor_confirmado = true;
+        sem.falta = 0;
+        let com = linha_de_teste("e2", "Luz", d("2026-12-10"), 12_000);
+        let tela = card(&visao(vec![sem, com]), d("2026-12-01"));
+        let grupo = secao_do_grupo_de(&tela, "Essencial");
+        let checklist = grupo["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "checklist")
+            .unwrap();
+        let itens = checklist["groups"][0]["items"].as_array().unwrap();
+        assert_eq!(itens.len(), 1);
+        assert_eq!(itens[0]["title"], "Luz");
     }
 
     #[test]
