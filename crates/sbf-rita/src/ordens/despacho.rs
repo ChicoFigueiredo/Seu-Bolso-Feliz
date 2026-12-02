@@ -12,14 +12,21 @@ use std::collections::BTreeMap;
 use sbf_planejamento::{Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, ProvaDoHub};
 use sbf_regras::definicao::normalizar;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::ordens::ferramentas::{
-    CandidatoDeMovimento, CompromissoAchado, EscopoDoCentro, FERRAMENTAS_DA_ORDEM,
-    FerramentasDaOrdem, NovoAvulso, PERGUNTAR,
+    AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, EscopoDoCentro, FERRAMENTAS_DA_ORDEM,
+    FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PistaDoDocumento,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
-use crate::ordens::tipos::{Aplicada, Opcao, Ordem, Pergunta, PropostaDaOrdem};
+use crate::ordens::tipos::{Aplicada, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem};
+
+/// Quantos achados de cada lista a busca "para trás" mostra ao modelo.
+const MAXIMO_DE_EXATAS: usize = 40;
+const MAXIMO_DE_AMBIGUAS: usize = 20;
+/// Quantos débitos uma chamada de `propor_conciliacoes` aceita.
+const MAXIMO_DE_DEBITOS_POR_CHAMADA: usize = 30;
 
 /// O que uma chamada devolveu ao modelo.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +156,9 @@ pub(crate) struct Despacho<'a> {
     hoje: Data,
     texto_normalizado: String,
     movimentos: BTreeMap<String, String>,
+    /// Os débitos da última busca "para trás", por apelido estável (`m` + hexadecimal), com
+    /// "é exata?". O modelo só vê o apelido.
+    achados: BTreeMap<String, (AchadoParaTras, bool)>,
     pub aplicadas: Vec<Aplicada>,
     pub propostas: Vec<PropostaDaOrdem>,
     pub perguntas: Vec<Pergunta>,
@@ -162,6 +172,7 @@ impl<'a> Despacho<'a> {
             hoje: ordem.dia_do_envio,
             texto_normalizado: normalizar(&ordem.texto),
             movimentos: BTreeMap::new(),
+            achados: BTreeMap::new(),
             aplicadas: Vec::new(),
             propostas: Vec::new(),
             perguntas: Vec::new(),
@@ -186,9 +197,11 @@ impl<'a> Despacho<'a> {
             "buscar_compromisso" => self.buscar_compromisso(args),
             "listar_centros" => self.listar_centros(),
             "candidatos_de_conciliacao" => self.candidatos(args),
+            "procurar_para_tras" => self.procurar_para_tras(args),
             "informar_pagamento" => self.informar_pagamento(args),
             "vincular_documento" => self.vincular_documento(args),
             "propor_conciliacao" => self.propor_conciliacao(args),
+            "propor_conciliacoes" => self.propor_conciliacoes(args),
             "propor_compromisso_avulso" => self.propor_avulso(args),
             "propor_mudanca_de_centro" => self.propor_centro(args),
             "propor_padrao" => self.propor_padrao(args),
@@ -360,7 +373,17 @@ impl<'a> Despacho<'a> {
             .ferramentas
             .ocorrencia(&id, self.hoje)?
             .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
-        let valor = match centavos_do(args, "valor_centavos")? {
+        // O valor: o da chamada; senão o que o padrão tirou do comprovante da ordem (não a
+        // leitura da imagem pela Rita); senão o que falta pagar.
+        let do_documento = self
+            .ordem
+            .documento
+            .as_ref()
+            .and_then(|d| d.campos.get("valor_centavos"))
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .filter(|v| (1..=100_000_000_000).contains(v))
+            .map(Centavos);
+        let valor = match centavos_do(args, "valor_centavos")?.or(do_documento) {
             Some(v) => v,
             None if atual.falta.0 > 0 => atual.falta,
             None => {
@@ -374,9 +397,20 @@ impl<'a> Despacho<'a> {
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());
         }
-        let a =
-            self.ferramentas
-                .informar_pagamento(&self.ordem.id, &id, valor, quando, self.hoje)?;
+        let id_do_pix = self
+            .ordem
+            .documento
+            .as_ref()
+            .and_then(|d| d.campos.get("id_transacao"))
+            .map(String::as_str);
+        let a = self.ferramentas.informar_pagamento(
+            &self.ordem.id,
+            &id,
+            valor,
+            quando,
+            self.hoje,
+            id_do_pix,
+        )?;
         if let Some(alteracao_id) = &a.alteracao_id
             && !self
                 .aplicadas
@@ -410,9 +444,14 @@ impl<'a> Despacho<'a> {
             .cloned()
             .unwrap_or_else(|| "Comprovante enviado pelo celular".to_owned());
         let quando = doc.campos.get("data").and_then(|d| Data::de_iso(d));
-        let a =
-            self.ferramentas
-                .vincular_documento(&self.ordem.id, &id, &doc.sha256, &nome, quando)?;
+        let a = self.ferramentas.vincular_documento(
+            &self.ordem.id,
+            &id,
+            &doc.sha256,
+            &nome,
+            quando,
+            doc.campos.get("id_transacao").map(String::as_str),
+        )?;
         if let Some(alteracao_id) = &a.alteracao_id
             && !self
                 .aplicadas
@@ -432,6 +471,26 @@ impl<'a> Despacho<'a> {
 
     // ------------------------------------------------------------------ propõe
 
+    fn guardar_proposta(
+        &mut self,
+        proposta_id: String,
+        descricao: String,
+        sugeridos: Vec<String>,
+        natureza: NaturezaDaProposta,
+    ) {
+        // A mesma proposta (mesma chave, mesmo id) chamada de novo na ordem não aparece duas
+        // vezes na resposta.
+        if self.propostas.iter().any(|p| p.proposta_id == proposta_id) {
+            return;
+        }
+        self.propostas.push(PropostaDaOrdem {
+            proposta_id,
+            descricao,
+            sugeridos,
+            natureza,
+        });
+    }
+
     fn registrar_proposta(
         &mut self,
         proposta_id: String,
@@ -444,11 +503,12 @@ impl<'a> Despacho<'a> {
             "sugeridos": sugeridos,
             "aviso": "nada vale até o usuário aprovar na Tela de propostas",
         }));
-        self.propostas.push(PropostaDaOrdem {
+        self.guardar_proposta(
             proposta_id,
             descricao,
             sugeridos,
-        });
+            NaturezaDaProposta::Individual,
+        );
         saida
     }
 
@@ -563,13 +623,178 @@ impl<'a> Despacho<'a> {
     fn propor_padrao(&mut self, args: &Value) -> Result<Saida, String> {
         let nome = texto_do(args, "nome")?;
         let descricao = texto_do(args, "descricao")?;
-        let p = self.ferramentas.propor_padrao(
-            &self.ordem.id,
-            &nome,
-            &descricao,
-            args.get("definicao"),
-        )?;
-        Ok(self.registrar_proposta(p.proposta_id, p.descricao, Vec::new()))
+        let compromisso = args
+            .get("compromisso")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty());
+        let pistas = self.pistas_do_documento();
+        let p = self.ferramentas.propor_padrao(&PedidoDePadrao {
+            ordem_id: &self.ordem.id,
+            motivo: &self.ordem.texto,
+            nome: &nome,
+            descricao: &descricao,
+            definicao: args.get("definicao"),
+            compromisso,
+            hoje: self.hoje,
+            pistas: &pistas,
+        })?;
+        // Um rascunho não se aprova no celular: só quem ativa é o usuário, na janela.
+        let saida = ok(&json!({
+            "rascunho": "criado",
+            "descricao": p.descricao,
+            "aviso": "é só um rascunho: o usuário o ativa na janela. Nada vale ainda.",
+        }));
+        self.guardar_proposta(
+            p.proposta_id,
+            p.descricao,
+            Vec::new(),
+            NaturezaDaProposta::RascunhoDePadrao,
+        );
+        Ok(saida)
+    }
+
+    /// O que o documento da ordem diz do favorecido (nome e documento mascarado), para achar o
+    /// CPF inteiro nos débitos. Só local: nada disto sai.
+    fn pistas_do_documento(&self) -> Vec<PistaDoDocumento> {
+        let Some(d) = &self.ordem.documento else {
+            return Vec::new();
+        };
+        let campo = |nome: &str| {
+            d.campos
+                .get(nome)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+        };
+        let pista = PistaDoDocumento {
+            favorecido: campo("favorecido"),
+            documento_mascarado: campo("documento_favorecido"),
+        };
+        if pista.documento_mascarado.is_some() {
+            vec![pista]
+        } else {
+            Vec::new()
+        }
+    }
+
+    // ------------------------------------------------------------------ para trás
+
+    /// O apelido de um débito: estável entre ordens (a resposta a uma pergunta, que é outra
+    /// ordem, o reencontra), sem revelar o id do extrato.
+    fn apelido(achado: &AchadoParaTras) -> String {
+        let h = Sha256::digest(format!("{}|{}", achado.movimento, achado.ocorrencia).as_bytes());
+        let hex: String = h.iter().take(3).map(|b| format!("{b:02x}")).collect();
+        format!("m{hex}")
+    }
+
+    fn achado_json(alias: &str, a: &AchadoParaTras) -> Value {
+        json!({
+            "id": alias,
+            "ocorrencia": a.ocorrencia,
+            "competencia": a.competencia,
+            "vencimento": a.vencimento.to_string(),
+            "previsto_centavos": a.previsto.map(|p| p.0),
+            "data": a.data.to_string(),
+            "valor_centavos": a.valor.0,
+            "favorecido": a.favorecido,
+            "debitos_do_conjunto": a.debitos_do_conjunto,
+            "motivo": a.motivo,
+            "diferenca_centavos": a.diferenca.map(|d| d.0),
+        })
+    }
+
+    fn procurar_para_tras(&mut self, args: &Value) -> Result<Saida, String> {
+        let alvo = texto_do(args, "alvo")?;
+        let pistas = self.pistas_do_documento();
+        let busca = self
+            .ferramentas
+            .procurar_para_tras(&alvo, &pistas, self.hoje)?;
+        self.achados.clear();
+        let mut lista = |achados: &[AchadoParaTras], exata: bool, maximo: usize| {
+            let mut saida = Vec::new();
+            for a in achados.iter().take(maximo) {
+                let alias = Self::apelido(a);
+                saida.push(Self::achado_json(&alias, a));
+                self.achados.insert(alias, (a.clone(), exata));
+            }
+            saida
+        };
+        let exatas = lista(&busca.exatas, true, MAXIMO_DE_EXATAS);
+        let ambiguas = lista(&busca.ambiguas, false, MAXIMO_DE_AMBIGUAS);
+        let omitidas = busca.exatas.len().saturating_sub(MAXIMO_DE_EXATAS)
+            + busca.ambiguas.len().saturating_sub(MAXIMO_DE_AMBIGUAS);
+        let mut v = json!({
+            "compromisso": busca.compromisso,
+            "ja_ligadas": busca.ja_ligadas,
+            "exatas": exatas,
+            "ambiguas": ambiguas,
+            "omitidas": omitidas,
+            "valores": "em centavos",
+        });
+        if busca.exatas.is_empty() && busca.ambiguas.is_empty() {
+            v["aviso"] = json!(
+                "não achei outros Pix desse favorecido para propor (ou o favorecido ainda não foi identificado: ele sai dos Pix já conciliados ao compromisso ou do comprovante)"
+            );
+        } else if !busca.ambiguas.is_empty() {
+            v["ambiguidade"] = json!(
+                "as `ambiguas` só entram em `propor_conciliacoes` depois que o usuário escolher: chame `perguntar` com uma opção por débito (id = o `id` curto, rótulo = data e valor)"
+            );
+        }
+        Ok(ok(&v))
+    }
+
+    fn propor_conciliacoes(&mut self, args: &Value) -> Result<Saida, String> {
+        let brutos = args
+            .get("debitos")
+            .and_then(Value::as_array)
+            .ok_or("faltam os `debitos`")?;
+        if brutos.is_empty() || brutos.len() > MAXIMO_DE_DEBITOS_POR_CHAMADA {
+            return Err(format!(
+                "`debitos` leva de 1 a {MAXIMO_DE_DEBITOS_POR_CHAMADA} ids"
+            ));
+        }
+        if self.achados.is_empty() {
+            return Err("chame `procurar_para_tras` antes: não há débitos para propor".to_owned());
+        }
+        let mut propostos: Vec<String> = Vec::new();
+        let mut recusados: Vec<Value> = Vec::new();
+        for bruto in brutos {
+            let Some(alias) = bruto.as_str().map(str::trim) else {
+                return Err("`debitos` é uma lista de ids em texto".to_owned());
+            };
+            let Some((achado, exata)) = self.achados.get(alias).cloned() else {
+                recusados.push(json!({"id": alias, "erro": "id desconhecido: use os `id` de `procurar_para_tras`"}));
+                continue;
+            };
+            if !exata && self.escolha() != Some(alias) {
+                recusados.push(json!({
+                    "id": alias,
+                    "erro": "ambígua: o usuário ainda não a escolheu. Chame `perguntar` com uma opção por débito (id = este `id`)"
+                }));
+                continue;
+            }
+            match self
+                .ferramentas
+                .propor_conciliacao_de_debito(&self.ordem.id, &achado)
+            {
+                Ok(p) => {
+                    let natureza = if exata {
+                        NaturezaDaProposta::EmLote
+                    } else {
+                        NaturezaDaProposta::Individual
+                    };
+                    propostos.push(p.descricao.clone());
+                    self.guardar_proposta(p.proposta_id, p.descricao, Vec::new(), natureza);
+                }
+                Err(e) => recusados.push(json!({"id": alias, "erro": e})),
+            }
+        }
+        Ok(ok(&json!({
+            "propostas_gravadas": propostos.len(),
+            "propostas": propostos,
+            "recusadas": recusados,
+            "aviso": "nada vale até o usuário aprovar na Tela de propostas: as exatas, juntas; as ambíguas, uma a uma",
+        })))
     }
 
     // ------------------------------------------------------------------ pergunta

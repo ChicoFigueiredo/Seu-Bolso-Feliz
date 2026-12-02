@@ -31,6 +31,8 @@ pub mod caixa_de_entrada;
 pub mod cofre;
 pub mod descontos;
 pub mod favorecido;
+pub mod para_tras;
+pub mod pix;
 pub mod regras;
 pub mod salario;
 

@@ -20,7 +20,8 @@ use crate::ordens::mascara::mascarar;
 use crate::ordens::prompt::{TETO_DE_CHAMADAS, instrucoes, mensagem_da_ordem};
 use crate::ordens::provedores::CadeiaDeProvedores;
 use crate::ordens::tipos::{
-    Aplicada, CustoDaOrdem, ErroDaOrdem, Opcao, Ordem, Pergunta, PropostaDaOrdem, RespostaDaOrdem,
+    Aplicada, CustoDaOrdem, ErroDaOrdem, NaturezaDaProposta, Opcao, Ordem, Pergunta,
+    PropostaDaOrdem, RespostaDaOrdem,
 };
 use crate::prompt::saida_de_ferramenta;
 use crate::registro::erro_de_registro;
@@ -284,6 +285,7 @@ pub fn processar(
             proposta_id: p.proposta_id.clone(),
             descricao: mascarar(&p.descricao),
             sugeridos: p.sugeridos.clone(),
+            natureza: p.natureza,
         })
         .collect();
     let perguntas: Vec<Pergunta> = despacho
@@ -355,15 +357,23 @@ fn montar_mensagem(
             itens.join("\n")
         ));
     }
-    if !propostas.is_empty() {
-        let itens: Vec<String> = propostas
+    let (rascunhos, a_aprovar): (Vec<&PropostaDaOrdem>, Vec<&PropostaDaOrdem>) = propostas
+        .iter()
+        .partition(|p| p.natureza == NaturezaDaProposta::RascunhoDePadrao);
+    if !a_aprovar.is_empty() {
+        let itens: Vec<String> = a_aprovar
             .iter()
             .map(|p| {
+                let lote = if p.natureza == NaturezaDaProposta::EmLote {
+                    " (exata: aprova junto das outras)"
+                } else {
+                    ""
+                };
                 if p.sugeridos.is_empty() {
-                    format!("- {}", p.descricao)
+                    format!("- {}{lote}", p.descricao)
                 } else {
                     format!(
-                        "- {} (sugerido por mim: {})",
+                        "- {}{lote} (sugerido por mim: {})",
                         p.descricao,
                         p.sugeridos.join(", ")
                     )
@@ -371,6 +381,16 @@ fn montar_mensagem(
             })
             .collect();
         partes.push(format!("Esperando sua aprovação:\n{}", itens.join("\n")));
+    }
+    if !rascunhos.is_empty() {
+        // Um rascunho não se aprova no celular: a descrição diz só que foi criado.
+        partes.push(
+            rascunhos
+                .iter()
+                .map(|p| p.descricao.clone())
+                .collect::<Vec<_>>()
+                .join("\n"),
+        );
     }
     for p in perguntas {
         let opcoes: Vec<String> = p.opcoes.iter().map(|o| format!("- {}", o.rotulo)).collect();

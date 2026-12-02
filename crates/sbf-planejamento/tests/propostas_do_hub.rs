@@ -404,3 +404,117 @@ fn as_ordens_recentes_trazem_todos_os_estados_da_mais_nova_para_a_mais_velha() {
         Some(r#"{"mensagem":"feito"}"#)
     );
 }
+
+/// Duas propostas de centro sobre compromissos diferentes, as duas registradas.
+fn com_duas_propostas() -> (PlanejamentoSqlite, [(String, String); 2]) {
+    let mut s = servico();
+    let a = criar(&mut s, "Diarista");
+    let b = criar(&mut s, "Jardineiro");
+    let mut ids = Vec::new();
+    for (rec, chave) in [(&a, "rita:o1:a"), (&b, "rita:o1:b")] {
+        let p = s.propor(centro(rec, "LG"), "rita", chave).expect("propor");
+        s.registrar_proposta_do_hub(&p.id, Some("busca:o1"), HOJE)
+            .expect("registrar");
+        ids.push((rec.clone(), p.id));
+    }
+    let b = ids.pop().expect("b");
+    let a = ids.pop().expect("a");
+    (s, [a, b])
+}
+
+#[test]
+fn aprovar_varias_aplica_todas_na_mesma_operacao_e_o_mesmo_id_nao_repete() {
+    let (mut s, [(_, pa), (_, pb)]) = com_duas_propostas();
+    let ids = [pa.clone(), pb.clone()];
+    let r = s
+        .aprovar_propostas_do_hub("lote-1", &ids, HOJE)
+        .expect("aprovar");
+    assert!(
+        matches!(&r, ResultadoDoHub::Aplicada { mensagem, .. } if mensagem.starts_with("2 ")),
+        "{r:?}"
+    );
+    assert!(
+        s.propostas(false)
+            .expect("p")
+            .iter()
+            .all(|p| p.estado == EstadoDaProposta::Confirmada)
+    );
+    let autores = s.historico(None, 100).expect("h");
+    assert!(autores.iter().filter(|e| e.autor == Autor::Hub).count() >= 2);
+    let antes = autores.len();
+    let de_novo = s
+        .aprovar_propostas_do_hub("lote-1", &ids, HOJE)
+        .expect("de novo");
+    assert!(
+        matches!(de_novo, ResultadoDoHub::JaAplicada { .. }),
+        "{de_novo:?}"
+    );
+    assert_eq!(s.historico(None, 100).expect("h").len(), antes);
+}
+
+#[test]
+fn aprovar_varias_deixa_de_fora_a_que_mudou_e_diz_quantas() {
+    let (mut s, [(ra, pa), (_, pb)]) = com_duas_propostas();
+    // O usuário pagou a primeira depois de a proposta nascer: ela precisa de nova revisão.
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id_oc(&ra),
+            valor: Centavos(10_000),
+            data: HOJE,
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pagar");
+    let r = s
+        .aprovar_propostas_do_hub("lote-1", &[pa.clone(), pb.clone()], HOJE)
+        .expect("aprovar");
+    let ResultadoDoHub::Aplicada { mensagem, .. } = r else {
+        panic!("esperava aplicada: {r:?}");
+    };
+    assert!(mensagem.starts_with("1 "), "{mensagem}");
+    assert!(mensagem.contains("precisa"), "{mensagem}");
+    let pendentes = s.propostas(true).expect("pendentes");
+    assert_eq!(pendentes.len(), 1);
+    assert_eq!(pendentes[0].id, pa, "a desatualizada segue pendente");
+}
+
+#[test]
+fn aprovar_varias_sem_nenhuma_valida_recusa_e_nao_guarda_o_id() {
+    let (mut s, [(ra, pa), (rb, pb)]) = com_duas_propostas();
+    for rec in [&ra, &rb] {
+        s.aplicar(
+            Alteracao::InformarPagamento {
+                ocorrencia: id_oc(rec),
+                valor: Centavos(10_000),
+                data: HOJE,
+                prova: None,
+                ordem: None,
+                origem: OrigemDoPagamento::Manual,
+            },
+            Autor::Usuario,
+        )
+        .expect("pagar");
+    }
+    let r = s
+        .aprovar_propostas_do_hub("lote-1", &[pa, pb], HOJE)
+        .expect("aprovar");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::PropostaDesatualizada
+        }
+    );
+    let c: i64 = s
+        .banco
+        .conexao()
+        .query_row(
+            "SELECT count(*) FROM hub_acao WHERE id = 'lote-1'",
+            [],
+            |l| l.get(0),
+        )
+        .expect("n");
+    assert_eq!(c, 0);
+}

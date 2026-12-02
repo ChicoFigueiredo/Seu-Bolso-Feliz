@@ -12,8 +12,8 @@ use sbf_livro::Data;
 
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
-    EstadoDaLinha, LinhaDoHub, PagamentoDoHub, PainelDaRita, ProvaDoHub, SituacaoDaOrdem,
-    VisaoDoCiclo,
+    EstadoDaLinha, LinhaDoHub, PagamentoDoHub, PainelDaRita, PropostaDoHub, ProvaDoHub,
+    SituacaoDaOrdem, VisaoDoCiclo,
 };
 use crate::privacidade::mascarar_texto;
 
@@ -27,6 +27,8 @@ pub const PLACEHOLDER_DA_ORDEM: &str = "Diga o que pagou ou pergunte";
 pub const MAXIMO_DE_PROPOSTAS: usize = 12;
 /// Quantas alterações da Rita a Tela lista para desfazer.
 pub const MAXIMO_DE_APLICADAS: usize = 10;
+/// Quantos rascunhos de padrão recentes a Tela mostra.
+pub const MAXIMO_DE_RASCUNHOS: usize = 5;
 /// Quantas perguntas abertas a Tela mostra.
 pub const MAXIMO_DE_PERGUNTAS: usize = 5;
 /// Quantas ordens recentes a Tela mostra.
@@ -750,43 +752,102 @@ fn secao_das_perguntas(painel: &PainelDaRita) -> Option<Value> {
     )
 }
 
+/// O que a Tela diz de um rascunho de padrão: só que foi criado (sem botão de aprovar).
+pub const TEXTO_DO_RASCUNHO: &str = "Rascunho de padrão criado; ative na janela";
+
+/// Um item de proposta: o texto, o Aprovar (se não precisa revisar) e o Descartar.
+fn itens_da_proposta(p: &PropostaDoHub, filhos: &mut Vec<Value>) {
+    let chave = hash16(&p.id);
+    let mut texto = texto_seguro(&p.descricao, 300);
+    if !p.sugeridos.is_empty() {
+        texto.push_str(&format!(
+            " · sugerido pela Rita: {}",
+            texto_seguro(&p.sugeridos.join(", "), 60)
+        ));
+    }
+    if p.precisa_revisar {
+        texto.push_str(" · precisa revisar: a ocorrência mudou, peça de novo à Rita");
+    }
+    if let Some(o) = &p.ordem {
+        texto.push_str(&format!(" · ordem: {}", texto_seguro(o, 80)));
+    }
+    filhos.push(texto_do_componente(
+        &format!("pt-{chave}"),
+        &cortar(&texto, 1000),
+        None,
+    ));
+    if !p.precisa_revisar {
+        filhos.push(json!({
+            "type": "action", "id": format!("ap-{chave}"), "actionId": "aprovar",
+            "label": "Aprovar", "style": "primary", "durable": true,
+            "params": {"proposta": p.id},
+        }));
+    }
+    filhos.push(json!({
+        "type": "action", "id": format!("ds-{chave}"), "actionId": "descartar",
+        "label": "Descartar", "style": "secondary", "durable": true,
+        "params": {"proposta": p.id},
+    }));
+}
+
+/// O cabeçalho de um conjunto de conciliações exatas, com UMA action que aprova as que ainda
+/// valem (as que a ocorrência mudou ficam de fora e a Tela as marca). `a_aprovar` conta o
+/// conjunto inteiro, também o que passou do limite da Tela.
+fn cabecalho_do_lote(lote: &str, a_aprovar: usize, filhos: &mut Vec<Value>) {
+    let chave = hash16(lote);
+    let exatas = plural(a_aprovar, "conciliação exata", "conciliações exatas");
+    filhos.push(texto_do_componente(
+        &format!("lt-{chave}"),
+        &format!("{exatas} da busca para trás (o mesmo ID do Pix): aprove juntas ou uma a uma"),
+        Some("caption"),
+    ));
+    if a_aprovar >= 2 {
+        filhos.push(json!({
+            "type": "action", "id": format!("al-{chave}"), "actionId": "aprovar-lote",
+            "label": format!("Aprovar as {a_aprovar} exatas"), "style": "primary", "durable": true,
+            "confirm": format!("Aprovar as {a_aprovar} conciliações exatas de uma vez?"),
+            "params": {"lote": lote},
+        }));
+    }
+}
+
 fn secao_das_propostas(painel: &PainelDaRita) -> Option<Value> {
     if painel.propostas.is_empty() {
         return None;
     }
+    // Os conjuntos de exatas primeiro (cada um junto), depois as que se aprovam sozinhas.
+    let mut lotes: Vec<&str> = Vec::new();
+    for l in painel.propostas.iter().filter_map(|p| p.lote.as_deref()) {
+        if !lotes.contains(&l) {
+            lotes.push(l);
+        }
+    }
+    let mut ordenadas: Vec<&PropostaDoHub> = Vec::new();
+    for l in &lotes {
+        ordenadas.extend(
+            painel
+                .propostas
+                .iter()
+                .filter(|p| p.lote.as_deref() == Some(*l)),
+        );
+    }
+    ordenadas.extend(painel.propostas.iter().filter(|p| p.lote.is_none()));
+
     let mut filhos: Vec<Value> = Vec::new();
-    for p in painel.propostas.iter().take(MAXIMO_DE_PROPOSTAS) {
-        let chave = hash16(&p.id);
-        let mut texto = texto_seguro(&p.descricao, 300);
-        if !p.sugeridos.is_empty() {
-            texto.push_str(&format!(
-                " · sugerido pela Rita: {}",
-                texto_seguro(&p.sugeridos.join(", "), 60)
-            ));
+    let mut lote_aberto: Option<&str> = None;
+    for p in ordenadas.iter().take(MAXIMO_DE_PROPOSTAS) {
+        if p.lote.as_deref() != lote_aberto {
+            lote_aberto = p.lote.as_deref();
+            if let Some(l) = lote_aberto {
+                let a_aprovar = painel
+                    .propostas
+                    .iter()
+                    .filter(|x| x.lote.as_deref() == Some(l) && !x.precisa_revisar)
+                    .count();
+                cabecalho_do_lote(l, a_aprovar, &mut filhos);
+            }
         }
-        if p.precisa_revisar {
-            texto.push_str(" · precisa revisar: a ocorrência mudou, peça de novo à Rita");
-        }
-        if let Some(o) = &p.ordem {
-            texto.push_str(&format!(" · ordem: {}", texto_seguro(o, 80)));
-        }
-        filhos.push(texto_do_componente(
-            &format!("pt-{chave}"),
-            &cortar(&texto, 1000),
-            None,
-        ));
-        if !p.precisa_revisar {
-            filhos.push(json!({
-                "type": "action", "id": format!("ap-{chave}"), "actionId": "aprovar",
-                "label": "Aprovar", "style": "primary", "durable": true,
-                "params": {"proposta": p.id},
-            }));
-        }
-        filhos.push(json!({
-            "type": "action", "id": format!("ds-{chave}"), "actionId": "descartar",
-            "label": "Descartar", "style": "secondary", "durable": true,
-            "params": {"proposta": p.id},
-        }));
+        itens_da_proposta(p, &mut filhos);
     }
     if painel.propostas.len() > MAXIMO_DE_PROPOSTAS {
         filhos.push(texto_do_componente(
@@ -799,6 +860,36 @@ fn secao_das_propostas(painel: &PainelDaRita) -> Option<Value> {
         ));
     }
     Some(json!({"type": "section", "id": "propostas", "title": "Propostas", "children": filhos}))
+}
+
+/// Os rascunhos de padrão: só texto, nunca um botão de aprovar (quem ativa é o usuário, na
+/// janela).
+fn secao_dos_rascunhos(painel: &PainelDaRita) -> Option<Value> {
+    if painel.rascunhos.is_empty() {
+        return None;
+    }
+    let filhos: Vec<Value> = painel
+        .rascunhos
+        .iter()
+        .take(MAXIMO_DE_RASCUNHOS)
+        .enumerate()
+        .map(|(i, r)| {
+            texto_do_componente(
+                &format!("rp-{i}"),
+                &cortar(
+                    &format!(
+                        "{TEXTO_DO_RASCUNHO} · ordem: {}",
+                        texto_seguro(&r.ordem, 80)
+                    ),
+                    300,
+                ),
+                None,
+            )
+        })
+        .collect();
+    Some(json!({
+        "type": "section", "id": "rascunhos", "title": "Rascunhos de padrão", "children": filhos,
+    }))
 }
 
 fn secao_das_aplicadas(painel: &PainelDaRita) -> Option<Value> {
@@ -835,6 +926,7 @@ pub fn tela_propostas(painel: &PainelDaRita, c: Carimbo) -> Value {
         secao_das_ordens(painel),
         secao_das_perguntas(painel),
         secao_das_propostas(painel),
+        secao_dos_rascunhos(painel),
         secao_das_aplicadas(painel),
     ];
     let vazia = secoes.iter().all(Option::is_none);
@@ -1338,7 +1430,7 @@ mod testes {
             r"\(\d{2}\) ?\d{4,5}-?\d{4}",
             r"[\w.+-]+@[\w-]+\.[a-z]{2,}",
             r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
-            r"\b[ED][A-Za-z0-9]{31}\b",
+            r"\b[ED][A-Za-z0-9]{31,32}\b",
         ];
         let hoje = d("2026-12-01");
         let mut l = com_pagamento(
@@ -1400,7 +1492,7 @@ mod testes {
             r"\d{5}-?\d{4}",
             r"@",
             r"(?i)[0-9a-f]{8}-[0-9a-f]{4}",
-            r"\b[ED][A-Za-z0-9]{31}\b",
+            r"\b[ED][A-Za-z0-9]{31,32}\b",
             r"\d{3}\.\d{3}",
             r"\d{2}\.\d{3}\.",
         ];
@@ -1436,7 +1528,7 @@ mod testes {
     // ------------------------------------------------------------ a Rita (F2)
 
     use crate::plano::{
-        AplicadaDoHub, OpcaoDoHub, OrdemRecenteDoHub, PerguntaDoHub, PropostaDoHub,
+        AplicadaDoHub, OpcaoDoHub, OrdemRecenteDoHub, PerguntaDoHub, PropostaDoHub, RascunhoDoHub,
     };
 
     fn proposta(id: &str, desc: &str) -> PropostaDoHub {
@@ -1446,6 +1538,7 @@ mod testes {
             sugeridos: vec![],
             precisa_revisar: false,
             ordem: None,
+            lote: None,
         }
     }
 
@@ -1477,6 +1570,7 @@ mod testes {
                     ..proposta("prop_b", "Conciliar com o movimento de 05/12")
                 },
             ],
+            rascunhos: vec![],
             aplicadas: vec![AplicadaDoHub {
                 alteracao: "alt_1".to_owned(),
                 descricao: "Pagamento informado em DigitalOcean: R$ 120,00".to_owned(),
@@ -1659,6 +1753,7 @@ mod testes {
                 ordem: Some(sujo.to_owned()),
                 ..proposta("p1", sujo)
             }],
+            rascunhos: vec![],
             aplicadas: vec![AplicadaDoHub {
                 alteracao: "a1".to_owned(),
                 descricao: sujo.to_owned(),
@@ -1676,10 +1771,124 @@ mod testes {
         for (_, tela) in telas_do_hub(&v, &painel, d("2026-12-01"), C) {
             let mut texto = String::new();
             textos_livres(&tela, &mut texto);
-            for p in [r"\d{9,}", r"@", r"\b[ED][A-Za-z0-9]{31}\b"] {
+            for p in [r"\d{9,}", r"@", r"\b[ED][A-Za-z0-9]{31,32}\b"] {
                 let re = regex::Regex::new(p).unwrap();
                 assert!(!re.is_match(&texto), "{p} casou em {texto}");
             }
+        }
+    }
+
+    fn exata(id: &str, revisar: bool) -> PropostaDoHub {
+        PropostaDoHub {
+            lote: Some("busca:o9".to_owned()),
+            precisa_revisar: revisar,
+            ordem: Some("procura para trás os outros Pix da Josi".to_owned()),
+            ..proposta(id, "Conciliar o Pix de 05/12 com Diarista: R$ 150,00")
+        }
+    }
+
+    #[test]
+    fn as_exatas_do_para_tras_vem_juntas_com_uma_action_de_lote_alem_das_individuais() {
+        let painel = PainelDaRita {
+            propostas: vec![
+                proposta("avulsa", "Mudar o centro para LG"),
+                exata("e1", false),
+                exata("e2", false),
+                exata("e3", true),
+            ],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        let lotes = acoes_de(&tela, "aprovar-lote");
+        assert_eq!(lotes.len(), 1, "uma action só para o conjunto");
+        assert_eq!(lotes[0]["label"], "Aprovar as 2 exatas");
+        assert_eq!(lotes[0]["durable"], true);
+        assert_eq!(lotes[0]["params"], json!({"lote": "busca:o9"}));
+        // As individuais seguem: duas exatas válidas e a avulsa; a que mudou só tem Descartar.
+        let aprovar = acoes_de(&tela, "aprovar");
+        let ids: Vec<&Value> = aprovar.iter().map(|a| &a["params"]["proposta"]).collect();
+        assert_eq!(ids, [&json!("e1"), &json!("e2"), &json!("avulsa")]);
+        assert_eq!(acoes_de(&tela, "descartar").len(), 4);
+        // O conjunto vem antes da avulsa, e o texto da que mudou pede revisão.
+        let todas = serde_json::to_string(&tela).unwrap();
+        assert!(todas.find("aprovar-lote").unwrap() < todas.find("\"avulsa\"").unwrap());
+        assert!(todas.contains("precisa revisar"));
+        // Os ids de componente não se repetem.
+        let mut ids_de_componente: Vec<String> = Vec::new();
+        for tipo in ["action", "text"] {
+            for c in componentes_de(&tela, tipo) {
+                ids_de_componente.push(c["id"].as_str().unwrap().to_owned());
+            }
+        }
+        let total = ids_de_componente.len();
+        ids_de_componente.sort();
+        ids_de_componente.dedup();
+        assert_eq!(ids_de_componente.len(), total);
+    }
+
+    #[test]
+    fn com_uma_exata_so_nao_ha_action_de_lote() {
+        let painel = PainelDaRita {
+            propostas: vec![exata("e1", false), exata("e2", true)],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        assert!(acoes_de(&tela, "aprovar-lote").is_empty());
+        assert_eq!(acoes_de(&tela, "aprovar").len(), 1);
+    }
+
+    #[test]
+    fn rascunho_de_padrao_e_so_texto_sem_botao_de_aprovar() {
+        let painel = PainelDaRita {
+            rascunhos: vec![RascunhoDoHub {
+                ordem: "procura para trás os outros Pix da Josi".to_owned(),
+            }],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        let s = secao(&tela, "rascunhos").expect("seção dos rascunhos");
+        let texto = s.to_string();
+        assert!(texto.contains("Rascunho de padrão criado; ative na janela"));
+        assert!(!texto.contains("\"type\":\"action\""), "sem botão: {texto}");
+        assert!(componentes_de(&tela, "action").is_empty());
+        // Só o rascunho: o item da Tela inicial leva às respostas, sem contar como proposta.
+        let inicial = tela_falta_pagar_com(&visao(vec![], vec![]), &painel, d("2026-12-01"), C);
+        assert_eq!(
+            inicial
+                .to_string()
+                .matches("\"screenId\":\"propostas\"")
+                .count(),
+            1
+        );
+        assert!(inicial.to_string().contains("Respostas da Rita"));
+    }
+
+    #[test]
+    fn lote_e_rascunho_saem_mascarados_com_id_do_pix_de_32_e_33_caracteres() {
+        let sujo = "Josi 123.456.789-01 E18236120202612011234abcdef0123x \
+                    E18236120202612011234abcdef0123xZ josi@exemplo.com";
+        let painel = PainelDaRita {
+            propostas: vec![
+                PropostaDoHub {
+                    ordem: Some(sujo.to_owned()),
+                    ..exata("e1", false)
+                },
+                PropostaDoHub {
+                    descricao: sujo.to_owned(),
+                    ..exata("e2", false)
+                },
+            ],
+            rascunhos: vec![RascunhoDoHub {
+                ordem: sujo.to_owned(),
+            }],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        let mut texto = String::new();
+        textos_livres(&tela, &mut texto);
+        for p in [r"\d{9,}", r"@", r"\b[ED][A-Za-z0-9]{31,32}\b"] {
+            let re = regex::Regex::new(p).unwrap();
+            assert!(!re.is_match(&texto), "{p} casou em {texto}");
         }
     }
 

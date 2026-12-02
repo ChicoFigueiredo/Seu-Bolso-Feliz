@@ -11,12 +11,18 @@ use sbf_planejamento::{
     OcorrenciaDoHub, OrigemDoPagamento, Planejamento, PlanejamentoSqlite, Prazo, TipoDeDocumento,
     Versao, VisaoDoPlano, versao_vigente,
 };
-use sbf_regras::definicao::normalizar;
+use sbf_reconhecimento::para_tras::{self, Achado, Alvo, FOLGA_DE_DIAS, documentos_do_compromisso};
+use sbf_reconhecimento::pix::{IdsDoPix, mesma_prova_do_pix};
+use sbf_regras::TipoDeEntrada;
+use sbf_regras::definicao::{
+    Condicao, Definicao, Extracao, FonteDaExtracao, Formato, ModeloDeProposta, normalizar,
+};
 use serde_json::Value;
 
 use crate::ordens::ferramentas::{
-    Aplicacao, CandidatoDeMovimento, CatalogoDaOrdem, CompromissoAchado, EscopoDoCentro,
-    FerramentasDaOrdem, NovoAvulso, Proposto,
+    AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
+    CompromissoAchado, EscopoDoCentro, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao,
+    PistaDoDocumento, Proposto,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
@@ -27,7 +33,9 @@ pub const ORIGEM_DA_PROPOSTA: &str = "rita";
 /// Onde um rascunho de padrão é gravado (o catálogo de padrões de reconhecimento). A ligação
 /// com o catálogo real é de quem monta as ferramentas; sem ela, a ferramenta recusa.
 pub trait GravadorDePadroes {
-    /// Grava o rascunho e devolve `(id, descrição para o usuário)`.
+    /// Grava o rascunho (autor `ia`, nunca ativo) e devolve `(id, descrição para o usuário)`.
+    /// `motivo` é o texto da ordem; `definicao` é a [`Definicao`] em JSON, já montada (o CPF
+    /// que ela carrega, se houver, nunca passou pelo modelo).
     ///
     /// # Errors
     /// Texto para o modelo: o rascunho não vale ou não foi possível gravar.
@@ -35,8 +43,8 @@ pub trait GravadorDePadroes {
         &mut self,
         ordem_id: &str,
         nome: &str,
-        descricao: &str,
-        definicao: Option<&Value>,
+        motivo: &str,
+        definicao: &Value,
     ) -> Result<(String, String), String>;
 }
 
@@ -44,6 +52,7 @@ pub struct FerramentasSqlite<'a> {
     plano: &'a mut PlanejamentoSqlite,
     centros: Vec<String>,
     padroes: Option<&'a mut dyn GravadorDePadroes>,
+    ids_do_pix: Option<&'a dyn IdsDoPix>,
 }
 
 impl std::fmt::Debug for FerramentasSqlite<'_> {
@@ -61,7 +70,16 @@ impl<'a> FerramentasSqlite<'a> {
             plano,
             centros,
             padroes: None,
+            ids_do_pix: None,
         }
+    }
+
+    /// Liga de onde vem o ID do Pix dos documentos já ligados (o catálogo de regras): com ele,
+    /// `vincular_documento` não liga de novo o comprovante do mesmo Pix (D5).
+    #[must_use]
+    pub fn com_ids_do_pix(mut self, ids: &'a dyn IdsDoPix) -> Self {
+        self.ids_do_pix = Some(ids);
+        self
     }
 
     /// Liga o catálogo de padrões: `propor_padrao` passa a gravar rascunhos.
@@ -231,6 +249,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         valor: Centavos,
         data: Data,
         hoje: Data,
+        id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String> {
         if valor.0 <= 0 {
             return Err("o valor deve ser maior que zero".to_owned());
@@ -245,9 +264,14 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                 "essa ocorrência já está conciliada: o banco já provou o pagamento".to_owned(),
             );
         }
-        // A chave da ordem: a mesma ordem na mesma ocorrência não soma de novo, nem por outro
-        // provedor, nem depois de o usuário desfazer o pagamento.
-        let prova = format!("ordem:{ordem_id}:{ocorrencia}");
+        // A chave da prova: a mesma ordem na mesma ocorrência não soma de novo, nem por outro
+        // provedor, nem depois de o usuário desfazer o pagamento. Com o ID do Pix do
+        // comprovante, a chave é o próprio Pix: outra ordem com o mesmo Pix (ou o mesmo
+        // comprovante em outro arquivo) devolve o pagamento que já existe (D5).
+        let prova = match id_do_pix.and_then(sbf_reconhecimento::pix::id_valido) {
+            Some(pix) => format!("pix:{pix}:{ocorrencia}"),
+            None => format!("ordem:{ordem_id}:{ocorrencia}"),
+        };
         let recibo = self
             .plano
             .aplicar(
@@ -255,7 +279,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                     ocorrencia: id.clone(),
                     valor,
                     data,
-                    prova: Some(prova),
+                    prova: Some(prova.clone()),
                     ordem: Some(ordem_id.to_owned()),
                     origem: OrigemDoPagamento::Ordem,
                 },
@@ -281,7 +305,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             .pagamentos_informados(&id)
             .map_err(|e| e.to_string())?
             .into_iter()
-            .any(|p| p.ordem.as_deref() == Some(ordem_id));
+            .any(|p| p.prova.as_deref() == Some(prova.as_str()));
         let anterior = vivo
             .then(|| {
                 self.plano
@@ -292,7 +316,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                         e.autor == Autor::Rita
                             && matches!(
                                 serde_json::from_str::<Alteracao>(&e.alteracao),
-                                Ok(Alteracao::InformarPagamento { ordem: Some(o), .. }) if o == ordem_id
+                                Ok(Alteracao::InformarPagamento { prova: Some(p), .. }) if p == prova
                             )
                     })
                     .map(|e| e.id)
@@ -300,10 +324,9 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             .flatten();
         Ok(Aplicacao {
             descricao: if vivo {
-                format!("{texto} (já estava registrado por esta ordem)")
+                format!("{texto} (já estava registrado)")
             } else {
-                "O pagamento desta ordem já foi informado e desfeito: nada foi regravado."
-                    .to_owned()
+                "Esse pagamento já foi informado e desfeito: nada foi regravado.".to_owned()
             },
             alteracao_id: anterior,
         })
@@ -316,8 +339,22 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         sha256: &str,
         nome: &str,
         data: Option<Data>,
+        id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String> {
         let id = Self::id_de(ocorrencia)?;
+        // O mesmo Pix, outro arquivo (um print, uma segunda via): é a mesma prova (D5).
+        if let Some(ids) = self.ids_do_pix {
+            let alvo = AlvoDoDocumento::Ocorrencia { id: id.clone() };
+            if mesma_prova_do_pix(&*self.plano, ids, &alvo, sha256, id_do_pix)
+                .map_err(|e| e.to_string())?
+                .is_some()
+            {
+                return Ok(Aplicacao {
+                    alteracao_id: None,
+                    descricao: "O mesmo Pix (mesmo ID do Pix) já estava ligado a essa ocorrência por outro comprovante: é a mesma prova, nada foi ligado de novo.".to_owned(),
+                });
+            }
+        }
         let recibo = self
             .plano
             .aplicar(
@@ -508,20 +545,233 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         )
     }
 
-    fn propor_padrao(
-        &mut self,
-        ordem_id: &str,
-        nome: &str,
-        descricao: &str,
-        definicao: Option<&Value>,
-    ) -> Result<Proposto, String> {
+    fn propor_padrao(&mut self, pedido: &PedidoDePadrao<'_>) -> Result<Proposto, String> {
+        if self.padroes.is_none() {
+            return Err("rascunho de padrão não está disponível nesta instalação".to_owned());
+        }
+        let definicao = match (pedido.compromisso, pedido.definicao) {
+            (Some(compromisso), _) => self.definicao_do_favorecido(compromisso, pedido)?,
+            (None, Some(d)) => d.clone(),
+            (None, None) => {
+                return Err(
+                    "informe o `compromisso` a que os Pix do favorecido levam (ou uma `definicao`)"
+                        .to_owned(),
+                );
+            }
+        };
         let Some(g) = self.padroes.as_deref_mut() else {
             return Err("rascunho de padrão não está disponível nesta instalação".to_owned());
         };
-        let (proposta_id, descricao) = g.gravar(ordem_id, nome, descricao, definicao)?;
+        let nome = if pedido.nome.trim().is_empty() {
+            pedido.descricao
+        } else {
+            pedido.nome
+        };
+        let (proposta_id, descricao) =
+            g.gravar(pedido.ordem_id, nome, pedido.motivo, &definicao)?;
         Ok(Proposto {
             proposta_id,
             descricao,
         })
+    }
+
+    fn procurar_para_tras(
+        &mut self,
+        alvo: &str,
+        pistas: &[PistaDoDocumento],
+        hoje: Data,
+    ) -> Result<BuscaParaTras, String> {
+        let alvo = self.alvo_do_compromisso(alvo, hoje)?;
+        let r = para_tras::procurar_para_tras_com_pistas(
+            &*self.plano,
+            self.plano.movimentos.as_ref(),
+            &alvo,
+            pistas,
+            hoje,
+        )?;
+        let compromisso = self.nome_do_compromisso(&alvo)?;
+        Ok(BuscaParaTras {
+            compromisso,
+            exatas: r.exatas.into_iter().map(sem_dado_sensivel).collect(),
+            ambiguas: r.ambiguas.into_iter().map(sem_dado_sensivel).collect(),
+            ja_ligadas: r.ja_ligadas,
+        })
+    }
+
+    fn propor_conciliacao_de_debito(
+        &mut self,
+        ordem_id: &str,
+        achado: &AchadoParaTras,
+    ) -> Result<Proposto, String> {
+        let id = Self::id_de(&achado.ocorrencia)?;
+        self.plano
+            .recorrente(&id.recorrente)
+            .map_err(|e| e.to_string())?
+            .ok_or("não achei o compromisso dessa ocorrência")?;
+        // O débito é revalidado no extrato: nada de id que veio de fora do que a busca achou.
+        let movimento = self
+            .plano
+            .movimentos
+            .movimentos(achado.data, achado.data)
+            .into_iter()
+            .find(|m| {
+                m.movimento == achado.movimento
+                    && m.valor.0 < 0
+                    && m.valor.0.abs() == achado.valor.0
+            })
+            .ok_or("esse débito não está mais no extrato")?;
+        if !self
+            .plano
+            .conciliacoes_do_movimento(&movimento.movimento)
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Err("esse débito já está ligado a uma ocorrência".to_owned());
+        }
+        if self
+            .plano
+            .conciliacao_desfeita(&id, &movimento.movimento)
+            .map_err(|e| e.to_string())?
+        {
+            return Err("o usuário já desfez essa ligação: não se propõe de novo".to_owned());
+        }
+        let descricao = format!(
+            "Conciliar {} de {} com o Pix de {}, {}.",
+            achado.nome,
+            achado.competencia,
+            dia(achado.data),
+            reais(achado.valor)
+        );
+        // Aprovar a proposta É a confirmação do usuário: a conciliação vale confirmada.
+        let alt = Alteracao::Conciliar {
+            conciliacao: Conciliacao {
+                ocorrencia: id,
+                movimento: movimento.movimento.clone(),
+                valor: achado.valor,
+                data: achado.data,
+                confirmada: true,
+            },
+        };
+        self.proposta(
+            alt,
+            &format!(
+                "{ORIGEM_DA_PROPOSTA}:{ordem_id}:conciliar:{}:{}",
+                achado.ocorrencia, movimento.movimento
+            ),
+            descricao,
+        )
+    }
+}
+
+/// O achado sem o que não pode chegar ao modelo: some o documento da contraparte e a conta
+/// do extrato; fica o id do movimento, que o laço troca por um apelido.
+fn sem_dado_sensivel(a: Achado) -> AchadoParaTras {
+    AchadoParaTras {
+        ocorrencia: a.ocorrencia.to_string(),
+        nome: a.nome,
+        competencia: a.ocorrencia.competencia.to_string(),
+        vencimento: a.vencimento,
+        previsto: a.previsto,
+        movimento: a.movimento.movimento,
+        data: a.movimento.data,
+        valor: Centavos(a.movimento.valor.0.abs()),
+        favorecido: a.movimento.contraparte.filter(|c| !c.trim().is_empty()),
+        debitos_do_conjunto: a.debitos_do_conjunto,
+        motivo: a.motivo,
+        diferenca: a.diferenca,
+    }
+}
+
+impl FerramentasSqlite<'_> {
+    /// O alvo da busca: o id de uma ocorrência, o id de um compromisso ou o nome dele.
+    fn alvo_do_compromisso(&mut self, texto: &str, hoje: Data) -> Result<Alvo, String> {
+        let texto = texto.trim();
+        if let Some(id) = IdOcorrencia::de_texto(texto)
+            && self
+                .plano
+                .recorrente(&id.recorrente)
+                .map_err(|e| e.to_string())?
+                .is_some()
+        {
+            return Ok(Alvo::Ocorrencia(id));
+        }
+        if self
+            .plano
+            .recorrente(texto)
+            .map_err(|e| e.to_string())?
+            .is_some()
+        {
+            return Ok(Alvo::Compromisso(texto.to_owned()));
+        }
+        let achados = self.buscar_compromisso(texto, hoje)?;
+        match achados.as_slice() {
+            [] => Err("não achei um compromisso com esse nome".to_owned()),
+            [unico] if unico.similaridade >= 70 => Ok(Alvo::Compromisso(unico.recorrente.clone())),
+            [primeiro, segundo, ..]
+                if primeiro.similaridade >= 70 && primeiro.similaridade > segundo.similaridade =>
+            {
+                Ok(Alvo::Compromisso(primeiro.recorrente.clone()))
+            }
+            varios => Err(format!(
+                "mais de um compromisso parecido ({}): use o id de um deles, de `buscar_compromisso`",
+                varios
+                    .iter()
+                    .map(|a| a.nome.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+        }
+    }
+
+    fn nome_do_compromisso(&self, alvo: &Alvo) -> Result<String, String> {
+        let id = match alvo {
+            Alvo::Compromisso(id) => id.as_str(),
+            Alvo::Ocorrencia(o) => o.recorrente.as_str(),
+        };
+        Ok(self
+            .plano
+            .recorrente(id)
+            .map_err(|e| e.to_string())?
+            .map(|r| r.nome)
+            .unwrap_or_default())
+    }
+
+    /// A definição "Pix para o favorecido deste compromisso → este compromisso": o documento
+    /// do favorecido é resolvido localmente (os débitos já conciliados ao compromisso, ou o
+    /// comprovante da ordem) e só vai para o rascunho no cofre.
+    fn definicao_do_favorecido(
+        &mut self,
+        compromisso: &str,
+        pedido: &PedidoDePadrao<'_>,
+    ) -> Result<Value, String> {
+        let alvo = self.alvo_do_compromisso(compromisso, pedido.hoje)?;
+        let nome = self.nome_do_compromisso(&alvo)?;
+        let documentos = documentos_do_compromisso(
+            &*self.plano,
+            self.plano.movimentos.as_ref(),
+            &alvo,
+            pedido.pistas,
+            pedido.hoje,
+        )?;
+        if documentos.is_empty() {
+            return Err("não consegui identificar o favorecido desse compromisso: faltam Pix já conciliados a ele (ou um comprovante com o favorecido)".to_owned());
+        }
+        let mut d = Definicao::simples("pix-do-favorecido", "x");
+        d.aplica_a = vec![TipoDeEntrada::Registro];
+        d.detectar.todos = vec![Condicao::ContraparteDoc(documentos.into_iter().collect())];
+        d.extrair.insert(
+            "favorecido".into(),
+            Extracao {
+                regex: "(.+)".into(),
+                grupo: 1,
+                formato: Formato::Texto,
+                fonte: FonteDaExtracao::Contraparte,
+            },
+        );
+        d.propor = vec![ModeloDeProposta::ConciliarOcorrencia {
+            janela_dias: u32::try_from(FOLGA_DE_DIAS).unwrap_or(5),
+            compromisso: Some(nome),
+        }];
+        serde_json::to_value(d).map_err(|e| e.to_string())
     }
 }

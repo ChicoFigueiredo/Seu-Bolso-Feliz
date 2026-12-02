@@ -342,11 +342,11 @@ onde veio; a mesma prova chegando de novo não conta duas vezes.
 _Avoid_: evidência, comprovação, origem (origem é onde o arquivo foi achado), anexo
 
 **ID do Pix**:
-O identificador único que o Banco Central dá a cada Pix e que aparece tanto no comprovante
-quanto na transação trazida pelo banco. Duas provas com o mesmo ID do Pix descrevem o mesmo
-pagamento, sem margem de dúvida; sem ele, a ligação por favorecido, valor e data é só
-sugestão. O código de autenticação do comprovante é outro número, do banco, e não serve
-para isso.
+O identificador único que o Banco Central dá a cada Pix. Aparece no comprovante; a transação
+que o Pluggy traz não o entrega. Dois comprovantes com o mesmo ID do Pix descrevem o mesmo
+pagamento, sem margem de dúvida, e contam como uma prova só; a ligação entre o comprovante e o
+débito do extrato é por favorecido, valor e data, e é só sugestão. O código de autenticação do
+comprovante é outro número, do banco, e não serve para isso.
 _Avoid_: endToEndId, E2E, id da transação
 
 ## Reconhecimento

@@ -11,9 +11,9 @@ use sbf_livro::Data;
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeOrdem,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote, AcaoDeOrdem,
     AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa, PagamentoDoHub,
-    PainelDaRita, PlanoDoHub, ResultadoDaAcao, VisaoDoCiclo,
+    PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, VisaoDoCiclo,
 };
 
 /// A revisão de uma linha: hash do previsto, vencimento, estado, soma informada e conciliado.
@@ -367,6 +367,42 @@ impl PlanoDoHub for PlanoFalso {
                 ResultadoDaAcao::Aplicada {
                     mensagem: String::new(),
                 }
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.aplicadas.insert(a.acao_id, resultado.clone());
+        }
+        Ok(resultado)
+    }
+
+    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let do_lote = |p: &PropostaDoHub| p.lote.as_deref() == Some(a.lote.as_str());
+        let total = d.painel.propostas.iter().filter(|p| do_lote(p)).count();
+        let a_revisar = d
+            .painel
+            .propostas
+            .iter()
+            .filter(|p| do_lote(p) && p.precisa_revisar)
+            .count();
+        let aprovadas = total - a_revisar;
+        let resultado = if total == 0 {
+            recusa(MotivoDaRecusa::PropostaNaoEncontrada)
+        } else if aprovadas == 0 {
+            recusa(MotivoDaRecusa::PropostaDesatualizada)
+        } else {
+            d.painel
+                .propostas
+                .retain(|p| !(do_lote(p) && !p.precisa_revisar));
+            d.efeitos_da_rita += aprovadas;
+            ResultadoDaAcao::Aplicada {
+                mensagem: format!("{aprovadas} aprovadas; {a_revisar} precisam de nova revisão"),
             }
         };
         if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {

@@ -4,6 +4,7 @@ pub mod ferramentas;
 pub mod formato;
 pub mod laco;
 pub mod mascara;
+pub mod padroes;
 pub mod prompt;
 pub mod provedores;
 pub(crate) mod similar;
@@ -13,10 +14,12 @@ pub mod tipos;
 pub use tipos::*;
 
 pub use ferramentas::{
-    Aplicacao, CandidatoDeMovimento, CatalogoDaOrdem, CompromissoAchado, EscopoDoCentro,
-    FERRAMENTAS_DA_ORDEM, FerramentasDaOrdem, NovoAvulso, Proposto, definicoes,
+    AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
+    CompromissoAchado, EscopoDoCentro, FERRAMENTAS_DA_ORDEM, FerramentasDaOrdem, NovoAvulso,
+    PedidoDePadrao, PistaDoDocumento, Proposto, definicoes,
 };
 pub use laco::{DESTINATARIO_DAS_ORDENS, RegistroDeSaida, processar};
+pub use padroes::PadroesDoCofre;
 pub use prompt::TETO_DE_CHAMADAS;
 pub use provedores::{CadeiaDeProvedores, ConfiguracaoDasOrdens};
 pub use sqlite::{FerramentasSqlite, GravadorDePadroes};

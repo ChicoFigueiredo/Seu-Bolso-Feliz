@@ -12,7 +12,7 @@
 //! primeira escrita e o que a Rita aplica ou propõe é gravado de verdade no planejamento do
 //! cofre. Nunca imprime chave nem o conteúdo de documento.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -23,9 +23,12 @@ use sbf_ia::{
 };
 use sbf_mcp::backup::{Backups, Qual};
 use sbf_planejamento::{Banco, Data, PlanejamentoSqlite};
+use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
+use sbf_regras::catalogo::Catalogo;
 use sbf_rita::GuardaDeProvedores;
 use sbf_rita::ordens::{
-    CadeiaDeProvedores, ConfiguracaoDasOrdens, FerramentasSqlite, Ordem, RespostaDaOrdem, processar,
+    CadeiaDeProvedores, ConfiguracaoDasOrdens, FerramentasSqlite, Ordem, PadroesDoCofre,
+    RespostaDaOrdem, processar,
 };
 use sha2::{Digest, Sha256};
 
@@ -245,7 +248,7 @@ fn executar(l: &Linha) -> Result<(), String> {
     };
 
     if !l.seco {
-        Backups::novo(&cofre).antes_de_escrever(Qual::Planejamento)?;
+        backup_antes_de_escrever(&cofre, Qual::Planejamento, "planejamento.sqlite")?;
     }
     let banco = Banco::abrir(&arquivo).map_err(|e| e.to_string())?;
     let mut plano = crate::script::com_calculo(
@@ -259,12 +262,38 @@ fn executar(l: &Linha) -> Result<(), String> {
         if l.seco { " · a seco" } else { "" }
     );
     let mut ferramentas = FerramentasSqlite::novo(&mut plano, centros);
+    // O catálogo de padrões do cofre: de onde sai o ID do Pix dos comprovantes já ligados e
+    // onde o rascunho de padrão da Rita é gravado (só rascunho: quem ativa é o usuário, na
+    // janela). A seco não escreve nada, então não abre nem cria o catálogo.
+    let mut padroes;
+    let ids_do_pix;
+    if !l.seco {
+        backup_antes_de_escrever(&cofre, Qual::Regras, ARQUIVO_DAS_REGRAS)?;
+        padroes = PadroesDoCofre::abrir(&cofre)?;
+        ids_do_pix = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).map_err(|e| e.to_string())?;
+        ferramentas = ferramentas
+            .com_padroes(&mut padroes)
+            .com_ids_do_pix(&ids_do_pix);
+    }
     // `processar` pede `&mut dyn Registro`: o Box vira essa referência.
     let mut registro = registro;
     let resposta = processar(&ordem, &mut ferramentas, &cadeia, registro.as_mut())
         .map_err(|e| e.to_string())?;
     imprimir(&resposta);
     Ok(())
+}
+
+/// Copia `arquivo` do cofre antes da primeira escrita. O `Backups` só copia o que lhe foi
+/// registrado, então o caminho entra aqui (sem ele o pedido não faz nada); um banco que ainda não
+/// existe não tem o que copiar.
+fn backup_antes_de_escrever(cofre: &Path, qual: Qual, arquivo: &str) -> Result<(), String> {
+    let caminho = cofre.join(arquivo);
+    if !caminho.is_file() {
+        return Ok(());
+    }
+    let backups = Backups::novo(cofre);
+    backups.registrar(qual, caminho);
+    backups.antes_de_escrever(qual)
 }
 
 // ---------------------------------------------------------------------------------------

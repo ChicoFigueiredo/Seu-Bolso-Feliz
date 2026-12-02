@@ -194,6 +194,15 @@ pub struct AcaoDeProposta {
     pub proposta: String,
 }
 
+/// Aprovar de uma vez as conciliações exatas de uma busca "para trás".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeLote {
+    /// O id da ação do Gateway: a chave de idempotência do conjunto inteiro.
+    pub acao_id: String,
+    /// O id do conjunto (o `lote` da proposta).
+    pub lote: String,
+}
+
 /// Desfazer uma alteração que a Rita aplicou.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcaoDeDesfazerDaRita {
@@ -238,6 +247,18 @@ pub struct PropostaDoHub {
     pub precisa_revisar: bool,
     /// A ordem de onde veio.
     pub ordem: Option<String>,
+    /// O id do conjunto das conciliações exatas do "para trás" a que ela pertence (o id da ordem
+    /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-lote`).
+    /// `None` = proposta que se aprova sozinha.
+    pub lote: Option<String>,
+}
+
+/// Um rascunho de padrão que a Rita criou. Não se aprova no celular: só a janela o ativa. A Tela
+/// diz só que ele foi criado (o padrão pode carregar CPF, que nunca sai do computador).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RascunhoDoHub {
+    /// A ordem de onde veio.
+    pub ordem: String,
 }
 
 /// Uma alteração que a Rita aplicou e que ainda dá para desfazer.
@@ -278,6 +299,8 @@ pub struct PainelDaRita {
     pub perguntas: Vec<PerguntaDoHub>,
     /// As propostas pendentes de origem Rita (todas; a Tela mostra até 12).
     pub propostas: Vec<PropostaDoHub>,
+    /// Os rascunhos de padrão que a Rita criou nas ordens recentes (só texto, sem botão).
+    pub rascunhos: Vec<RascunhoDoHub>,
     /// As últimas alterações que a Rita aplicou (até 10).
     pub aplicadas: Vec<AplicadaDoHub>,
     /// As últimas ordens, da mais nova para a mais velha.
@@ -296,6 +319,7 @@ impl PainelDaRita {
     pub fn vazio(&self) -> bool {
         self.perguntas.is_empty()
             && self.propostas.is_empty()
+            && self.rascunhos.is_empty()
             && self.aplicadas.is_empty()
             && self.ordens.is_empty()
     }
@@ -389,6 +413,17 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(nao_suportada())
+    }
+
+    /// Aprova as propostas do conjunto `lote` (as conciliações exatas do "para trás") na mesma
+    /// operação idempotente: cada uma como em [`Self::aprovar_proposta`]; as cuja ocorrência
+    /// mudou ficam "precisa revisar" e a mensagem diz quantas.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let _ = a;
         Ok(nao_suportada())
     }

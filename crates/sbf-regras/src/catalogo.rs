@@ -1303,16 +1303,25 @@ impl Catalogo {
     /// # Errors
     /// [`ErroDasRegras::Banco`].
     pub fn propostas(&self, estado: Option<EstadoDaProposta>) -> Resultado<Vec<PropostaGravada>> {
+        self.propostas_filtradas(estado, None)
+    }
+
+    fn propostas_filtradas(
+        &self,
+        estado: Option<EstadoDaProposta>,
+        entrada: Option<&str>,
+    ) -> Resultado<Vec<PropostaGravada>> {
         let mut st = self
             .conn
             .prepare(
                 "SELECT chave, entrada, regra, versao, conteudo, estado, criada_em, decidida_em
-                 FROM proposta WHERE (?1 IS NULL OR estado = ?1) ORDER BY id",
+                 FROM proposta WHERE (?1 IS NULL OR estado = ?1) AND (?2 IS NULL OR entrada = ?2)
+                 ORDER BY id",
             )
             .map_err(banco)?;
         let filtro = estado.map(|e| para_texto(&e));
         let linhas = st
-            .query_map(params![filtro], |r| {
+            .query_map(params![filtro, entrada], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -1344,6 +1353,16 @@ impl Catalogo {
                 },
             )
             .collect()
+    }
+
+    /// As propostas gravadas para uma entrada (o sha256 de um documento, ou `pluggy:txn_...`),
+    /// da mais antiga à mais nova. O conteúdo traz os campos que o padrão extraiu (o ID da
+    /// transação de um comprovante, por exemplo), sem o CPF/CNPJ da contraparte.
+    ///
+    /// # Errors
+    /// [`ErroDasRegras::Banco`].
+    pub fn propostas_da_entrada(&self, entrada: &str) -> Resultado<Vec<PropostaGravada>> {
+        self.propostas_filtradas(None, Some(entrada))
     }
 
     /// O que o usuário fez com a proposta de `chave`. `Aceito` soma uma aceita seguida;

@@ -23,10 +23,10 @@ use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeOrdem,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote, AcaoDeOrdem,
     AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
     OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub,
-    PropostaDoHub, ProvaDoHub, ResultadoDaAcao, SituacaoDaOrdem, VisaoDoCiclo,
+    PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_livro::Data;
 use sbf_planejamento::{
@@ -34,6 +34,7 @@ use sbf_planejamento::{
     MotivoDaRecusa as MotivoDoPlano, OcorrenciaDoHub, OrigemDaOrdem, OrigemDoPagamento,
     Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano, ResultadoDoHub, TipoDeDocumento,
 };
+use sbf_rita::ordens::NaturezaDaProposta;
 use sbf_worker::config::Config;
 use sbf_worker::estado::{EstadoDoWorker, agora};
 use sbf_worker::laco::PreparoDoHub;
@@ -325,6 +326,9 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                 .iter()
                 .flat_map(|(o, r)| r.propostas.iter().map(move |x| (*o, x)))
                 .find(|(_, x)| x.id == prop.id);
+            let lote = achada
+                .filter(|(_, x)| x.natureza == NaturezaDaProposta::EmLote)
+                .map(|(o, _)| o.id.clone());
             propostas.push(PropostaDoHub {
                 id: prop.id.clone(),
                 descricao: achada.map_or_else(
@@ -336,10 +340,27 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                     .proposta_precisa_revisar(&prop.id, hoje)
                     .map_err(erro_do_plano)?,
                 ordem: achada.map(|(o, _)| o.texto.clone()),
+                lote,
             });
         }
         // A mais nova primeiro.
         propostas.reverse();
+
+        // Os rascunhos de padrão das ordens recentes: só o aviso, sem botão (quem ativa é o
+        // usuário, na janela).
+        let rascunhos = guardadas
+            .iter()
+            .filter(|(o, _)| o.estado == "respondida")
+            .flat_map(|(o, r)| {
+                r.propostas
+                    .iter()
+                    .filter(|x| x.natureza == NaturezaDaProposta::RascunhoDePadrao)
+                    .map(move |_| RascunhoDoHub {
+                        ordem: o.texto.clone(),
+                    })
+            })
+            .take(sbf_hub::telas::MAXIMO_DE_RASCUNHOS)
+            .collect();
 
         let aplicadas = p
             .alteracoes_desfaziveis_de(&Autor::Rita, 10)
@@ -367,6 +388,7 @@ impl PlanoDoHub for PlanoDoHubSqlite {
         Ok(PainelDaRita {
             perguntas,
             propostas,
+            rascunhos,
             aplicadas,
             ordens: ordens_recentes,
         })
@@ -442,6 +464,36 @@ impl PlanoDoHub for PlanoDoHubSqlite {
         let hoje = (self.hoje)();
         self.abrir()?
             .aprovar_proposta_do_hub(&a.acao_id, &a.proposta, hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let hoje = (self.hoje)();
+        let mut plano = self.abrir()?;
+        // O lote é o conjunto de exatas que a Rita deixou nesta ordem: só o que a resposta
+        // guardada marcou como `em_lote` entra (nunca um id vindo do celular).
+        let propostas: Vec<String> = plano
+            .ordem_do_hub(&a.lote)
+            .map_err(erro_do_plano)?
+            .and_then(|o| o.resposta)
+            .map(|r| crate::hub_ordens::ler_resposta(&r))
+            .map(|r| {
+                r.propostas
+                    .into_iter()
+                    .filter(|x| x.natureza == NaturezaDaProposta::EmLote)
+                    .map(|x| x.id)
+                    .collect()
+            })
+            .unwrap_or_default();
+        if propostas.is_empty() {
+            return Ok(ResultadoDaAcao::Recusada {
+                motivo: MotivoDaRecusa::PropostaNaoEncontrada,
+                mensagem: String::new(),
+            });
+        }
+        plano
+            .aprovar_propostas_do_hub(&a.acao_id, &propostas, hoje)
             .map(resultado_da_acao)
             .map_err(erro_do_plano)
     }

@@ -12,7 +12,7 @@ use sbf_hub::falso::{linha_de_teste, revisao_de};
 use sbf_hub::manifesto::{MANIFESTO, corpo_do_icone};
 use sbf_hub::plano::{
     AplicadaDoHub, EstadoDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita,
-    PerguntaDoHub, PropostaDoHub, ProvaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    PerguntaDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_hub::resumo::evento;
 use sbf_hub::telas::{
@@ -249,6 +249,7 @@ fn painel_cheio() -> PainelDaRita {
         },
         precisa_revisar: revisar,
         ordem: Some("paguei a digitalocean, coloca no centro LG".to_owned()),
+        lote: None,
     };
     PainelDaRita {
         perguntas: vec![PerguntaDoHub {
@@ -268,14 +269,22 @@ fn painel_cheio() -> PainelDaRita {
         }],
         propostas: (0..15)
             .map(|i| {
-                proposta(
+                let mut p = proposta(
                     &format!("prop_{i}"),
                     "Mudar o centro para LG",
                     i == 0,
                     i == 1,
-                )
+                );
+                // Quatro conciliações exatas do "para trás": juntas, com um toque.
+                if (2..6).contains(&i) {
+                    p.lote = Some("busca:acao-2".to_owned());
+                }
+                p
             })
             .collect(),
+        rascunhos: vec![RascunhoDoHub {
+            ordem: "procura para trás os outros Pix da Josi".to_owned(),
+        }],
         aplicadas: (0..12)
             .map(|i| AplicadaDoHub {
                 alteracao: format!("alt_{i}"),

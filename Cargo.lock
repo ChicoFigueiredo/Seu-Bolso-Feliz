@@ -6172,6 +6172,7 @@ dependencies = [
  "sbf-inventario",
  "sbf-mcp",
  "sbf-planejamento",
+ "sbf-reconhecimento",
  "sbf-regras",
  "sbf-script",
  "serde",
