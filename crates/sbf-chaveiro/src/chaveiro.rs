@@ -28,9 +28,10 @@ pub const PREFIXO_DE_IA: &str = "ia:";
 pub const PREFIXO_DE_SITE: &str = "site:";
 /// Prefixo das chaves de sessão dos mensageiros (a chave que cifra a sessão do WhatsApp).
 pub const PREFIXO_DE_MENSAGEIRO: &str = "mensageiro:";
-/// Prefixo das chaves das conexões de e-mail (refresh token, client id e secret do aplicativo):
-/// `conexao:email/<id>/refresh_token`. Fica separado de `mensageiro:` para o contrato de cada
-/// namespace valer só para o seu crate.
+/// Prefixo das chaves das conexões (e-mail e Chico Hub). E-mail: refresh token, client id e secret
+/// do aplicativo, `conexao:email/<id>/refresh_token`. Chico Hub (spec 18): a credencial M2M do
+/// plugin, `conexao:hub/client_id` e `conexao:hub/client_secret`. Fica separado de `mensageiro:`
+/// para o contrato de cada namespace valer só para o seu crate.
 pub const PREFIXO_DE_CONEXAO: &str = "conexao:";
 
 /// O que a importação trouxe, sem nenhum valor.
@@ -324,7 +325,7 @@ impl Chaveiro {
         }
     }
 
-    // ---------------- Segredos de conexões (e-mail) ----------------
+    // ---------------- Segredos de conexões (e-mail e Chico Hub) ----------------
 
     fn chave_de_conexao(nome: &str) -> Result<String, ErroDoChaveiro> {
         if nome.is_empty()
@@ -336,8 +337,8 @@ impl Chaveiro {
         Ok(format!("{PREFIXO_DE_CONEXAO}{nome}"))
     }
 
-    /// Guarda (ou troca) um segredo de conexão (`email/gmail/refresh_token`). Só o crate do
-    /// e-mail chama isto.
+    /// Guarda (ou troca) um segredo de conexão (`email/gmail/refresh_token`,
+    /// `hub/client_secret`). Só o crate do e-mail e o `sbf hub credencial` chamam isto.
     pub fn guardar_segredo_de_conexao(
         &self,
         nome: &str,
@@ -348,7 +349,8 @@ impl Chaveiro {
             .gravar(&Self::chave_de_conexao(nome)?, segredo)?)
     }
 
-    /// O segredo da conexão, em claro. Só o crate do e-mail chama isto.
+    /// O segredo da conexão, em claro. Só o crate do e-mail e a ponte com o Hub (via `sbf`)
+    /// chamam isto.
     pub fn segredo_de_conexao(&self, nome: &str) -> Result<Segredo, ErroDoChaveiro> {
         Ok(self.guarda.ler(&Self::chave_de_conexao(nome)?)?)
     }

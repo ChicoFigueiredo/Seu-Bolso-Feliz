@@ -167,6 +167,11 @@ pub enum Evento<'a> {
         /// Quantas ligações novas.
         n: usize,
     },
+    /// Um evento da ponte com o Chico Hub (rótulo fixo: nunca valor, nome nem texto de resposta).
+    Hub {
+        /// O rótulo (`tela_publicada`, `acao_aplicada`, `sem_conexao`...).
+        evento: &'static str,
+    },
     /// Um passo falhou.
     Falhou {
         /// O passo (`vigia`, `reconciliacao`, `nuvem`, `mensageiros`, `telegram`, `triagem`,
@@ -257,6 +262,7 @@ impl fmt::Display for Evento<'_> {
             ),
             Self::Padroes { feitos, total } => write!(f, "padroes: {feitos} de {total}"),
             Self::Vinculou { n } => write!(f, "vinculou automaticamente n={n}"),
+            Self::Hub { evento } => write!(f, "hub evento={evento}"),
             Self::Falhou { passo, falha } => write!(f, "falhou passo={passo} causa={falha}"),
             Self::FalhouConta {
                 passo,

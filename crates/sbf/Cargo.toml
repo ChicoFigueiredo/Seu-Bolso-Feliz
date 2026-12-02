@@ -36,6 +36,7 @@ sbf-mcp = { path = "../sbf-mcp" }
 sbf-planejamento = { path = "../sbf-planejamento" }
 sbf-coleta = { path = "../sbf-coleta" }
 sbf-worker = { path = "../sbf-worker" }
+sbf-hub = { path = "../sbf-hub" }
 sbf-mensageiros = { path = "../sbf-mensageiros" }
 sbf-gmail = { path = "../sbf-gmail" }
 sbf-telegram = { path = "../sbf-telegram" }
