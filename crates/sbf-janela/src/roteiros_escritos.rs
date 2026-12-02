@@ -1810,14 +1810,7 @@ impl Escritos {
                     .color(p.tinta_suave),
             );
             if let Some(susp) = &r.suspensa {
-                componentes::aviso(
-                    ui,
-                    "error",
-                    &texto_da_suspensao(susp),
-                    p.perigo_sutil,
-                    p.borda,
-                    p.perigo,
-                );
+                componentes::aviso(ui, "error", &texto_da_suspensao(susp), Tom::Perigo);
                 if ui
                     .add_enabled(banco.is_some(), egui::Button::new("Retomar agenda"))
                     .on_hover_text(
