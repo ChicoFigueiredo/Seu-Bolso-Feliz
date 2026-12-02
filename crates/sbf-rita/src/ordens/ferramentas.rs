@@ -1,10 +1,12 @@
 //! As ferramentas da Rita nas ordens (spec 18, D4 e D15): uma lista **fechada**.
 //!
 //! - **Lê**: ocorrências do ciclo e atrasadas, uma ocorrência com pagamentos e provas (sem
-//!   número sensível), compromisso por nome aproximado, centros, candidatos de conciliação.
+//!   número sensível), compromisso por nome aproximado, centros, candidatos de conciliação e a
+//!   busca "para trás" (os outros Pix do favorecido no histórico todo, F4).
 //! - **Aplica** (autor `rita`, com Desfazer): informar pagamento (soma) e vincular documento.
-//! - **Propõe** (grava proposta no planejamento, nada vale até o usuário aprovar): conciliação,
-//!   compromisso avulso, mudança de centro, rascunho de padrão.
+//! - **Propõe** (grava proposta no planejamento, nada vale até o usuário aprovar): conciliação
+//!   (uma ou várias, as retroativas da busca "para trás"), compromisso avulso, mudança de
+//!   centro, rascunho de padrão.
 //! - **Pergunta**: não grava nada; encerra a ordem com as opções.
 //!
 //! Qualquer outro nome é recusado sem executar. O que muda o planejamento passa pelo trait
@@ -17,15 +19,17 @@ use serde_json::{Value, json};
 
 /// Os nomes das ferramentas que o provedor recebe, e só estes. É a tabela "Operações da Rita
 /// no Hub" (spec 18, D15); a ordem aqui é a ordem em que aparecem para o modelo.
-pub const FERRAMENTAS_DA_ORDEM: [&str; 11] = [
+pub const FERRAMENTAS_DA_ORDEM: [&str; 13] = [
     "listar_ocorrencias",
     "ver_ocorrencia",
     "buscar_compromisso",
     "listar_centros",
     "candidatos_de_conciliacao",
+    "procurar_para_tras",
     "informar_pagamento",
     "vincular_documento",
     "propor_conciliacao",
+    "propor_conciliacoes",
     "propor_compromisso_avulso",
     "propor_mudanca_de_centro",
     "propor_padrao",
@@ -81,6 +85,66 @@ pub struct CandidatoDeMovimento {
     pub descricao: String,
     pub contraparte: Option<String>,
     pub diferenca: Option<Centavos>,
+}
+
+pub use sbf_reconhecimento::para_tras::Pista as PistaDoDocumento;
+
+/// Um débito do histórico que a busca "para trás" achou para uma ocorrência. **Sem** CPF,
+/// CNPJ, conta nem ID do Pix: é o que a Rita pode ver (nível Parcial). O `movimento` é o id
+/// real do extrato; o laço o troca por um apelido antes de mostrar ao modelo.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AchadoParaTras {
+    /// O id da ocorrência a que o débito pertence.
+    pub ocorrencia: String,
+    /// O nome do compromisso.
+    pub nome: String,
+    /// `AAAA-MM`.
+    pub competencia: String,
+    pub vencimento: Data,
+    pub previsto: Option<Centavos>,
+    /// O id real do movimento do extrato.
+    pub movimento: String,
+    /// A data do débito.
+    pub data: Data,
+    /// Em módulo.
+    pub valor: Centavos,
+    /// O nome que o banco informa para o favorecido.
+    pub favorecido: Option<String>,
+    /// Quantos débitos formam o conjunto que fecha o valor (1: o débito sozinho).
+    pub debitos_do_conjunto: usize,
+    /// Só nas ambíguas: por que não é exata.
+    pub motivo: Option<String>,
+    pub diferenca: Option<Centavos>,
+}
+
+/// O que a busca "para trás" devolve: as exatas (aprováveis juntas), as ambíguas (uma a uma)
+/// e quantos débitos do favorecido já estavam ligados ao compromisso.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BuscaParaTras {
+    /// O nome do compromisso.
+    pub compromisso: String,
+    pub exatas: Vec<AchadoParaTras>,
+    pub ambiguas: Vec<AchadoParaTras>,
+    pub ja_ligadas: usize,
+}
+
+/// O que uma ordem pede de rascunho de padrão. Com `compromisso`, o padrão é "Pix para o
+/// favorecido deste compromisso → este compromisso", e o CPF/CNPJ do favorecido é resolvido
+/// aqui dentro, nunca pelo modelo.
+#[derive(Debug, Clone, Copy)]
+pub struct PedidoDePadrao<'a> {
+    pub ordem_id: &'a str,
+    /// O texto da ordem: o motivo gravado no rascunho.
+    pub motivo: &'a str,
+    pub nome: &'a str,
+    pub descricao: &'a str,
+    /// Uma definição montada pelo modelo (sem `compromisso`).
+    pub definicao: Option<&'a Value>,
+    /// O compromisso (id ou nome) cujo favorecido o padrão reconhece.
+    pub compromisso: Option<&'a str>,
+    pub hoje: Data,
+    /// O que o documento da ordem diz do favorecido.
+    pub pistas: &'a [PistaDoDocumento],
 }
 
 /// Onde a mudança de centro vale (R11 da spec 18: o padrão é só a ocorrência).
@@ -156,7 +220,9 @@ pub trait FerramentasDaOrdem {
         hoje: Data,
     ) -> Result<Aplicacao, String>;
 
-    /// APLICA: vincula o documento à ocorrência (autor `rita`, com Desfazer).
+    /// APLICA: vincula o documento à ocorrência (autor `rita`, com Desfazer). Se outro
+    /// documento já ligado à MESMA ocorrência tem o mesmo ID do Pix (`id_do_pix`, o que o
+    /// padrão extraiu do comprovante), é a mesma prova: nada é ligado de novo.
     ///
     /// # Errors
     /// Ocorrência inexistente.
@@ -167,6 +233,7 @@ pub trait FerramentasDaOrdem {
         sha256: &str,
         nome: &str,
         data: Option<Data>,
+        id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String>;
 
     /// PROPÕE: conciliar a ocorrência com um movimento candidato.
@@ -203,20 +270,45 @@ pub trait FerramentasDaOrdem {
         escopo: EscopoDoCentro,
     ) -> Result<Proposto, String>;
 
-    /// PROPÕE: um rascunho de padrão de reconhecimento. Quem não tem catálogo de padrões
-    /// recusa.
+    /// PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa). Quem não tem catálogo
+    /// de padrões recusa.
     ///
     /// # Errors
     /// Sem catálogo de padrões, ou o rascunho não vale.
-    fn propor_padrao(
+    fn propor_padrao(&mut self, pedido: &PedidoDePadrao<'_>) -> Result<Proposto, String> {
+        let _ = pedido;
+        Err("rascunho de padrão não está disponível nesta instalação".to_owned())
+    }
+
+    /// LÊ: procura, no histórico todo do extrato, os outros Pix do favorecido de um compromisso
+    /// e a ocorrência a que cada um pertence. `alvo` é o id do compromisso ou da ocorrência,
+    /// ou o nome do compromisso. O CPF/CNPJ do favorecido é resolvido aqui dentro; o resultado
+    /// não o leva. Nada é gravado.
+    ///
+    /// # Errors
+    /// Compromisso que não existe ou ambíguo, ou falha do planejamento.
+    fn procurar_para_tras(
+        &mut self,
+        alvo: &str,
+        pistas: &[PistaDoDocumento],
+        hoje: Data,
+    ) -> Result<BuscaParaTras, String> {
+        let _ = (alvo, pistas, hoje);
+        Err("a busca no histórico não está disponível nesta instalação".to_owned())
+    }
+
+    /// PROPÕE: conciliar a ocorrência com um débito achado por [`Self::procurar_para_tras`]
+    /// (um par ocorrência/débito, chave da ordem: repetir não grava outra).
+    ///
+    /// # Errors
+    /// O débito não está mais livre no extrato, ou a ocorrência não existe.
+    fn propor_conciliacao_de_debito(
         &mut self,
         ordem_id: &str,
-        nome: &str,
-        descricao: &str,
-        definicao: Option<&Value>,
+        achado: &AchadoParaTras,
     ) -> Result<Proposto, String> {
-        let _ = (ordem_id, nome, descricao, definicao);
-        Err("rascunho de padrão não está disponível nesta instalação".to_owned())
+        let _ = (ordem_id, achado);
+        Err("a busca no histórico não está disponível nesta instalação".to_owned())
     }
 }
 
@@ -274,6 +366,14 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
             objeto(&json!({"ocorrencia": ocorrencia}), &["ocorrencia"]),
         ),
         ferramenta(
+            "procurar_para_tras",
+            "Procura no histórico TODO do extrato (não só no ciclo) os outros Pix para o mesmo favorecido de um compromisso e diz a que ocorrência cada um pertence. O favorecido é resolvido localmente: você nunca vê CPF, conta nem ID do Pix. Devolve `exatas` (o valor fecha com o que falta provar; o usuário as aprova juntas), `ambiguas` (mais de um candidato ou valor que não fecha; uma a uma) e quantas já estão ligadas. Cada débito tem um `id` curto. Só lê: nada é gravado.",
+            objeto(
+                &json!({"alvo": {"type": "string", "description": "O nome do compromisso, ou o id dele ou de uma ocorrência dele (de `buscar_compromisso`)."}}),
+                &["alvo"],
+            ),
+        ),
+        ferramenta(
             "informar_pagamento",
             "APLICA: soma um pagamento informado à ocorrência (fica a conferir até o banco provar; o usuário pode desfazer). Sem `valor_centavos`, usa o que falta pagar da ocorrência; se ela não tem valor previsto, a ferramenta recusa e você pergunta o valor. A data é o dia do envio da ordem, salvo `data` anterior. Repetir a mesma ordem não soma duas vezes.",
             objeto(
@@ -299,6 +399,20 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
                     "movimento": {"type": "string", "description": "O `id` curto do candidato."}
                 }),
                 &["ocorrencia", "movimento"],
+            ),
+        ),
+        ferramenta(
+            "propor_conciliacoes",
+            "PROPÕE (nada vale até o usuário aprovar): conciliar cada débito de `procurar_para_tras` com a ocorrência dele (uma proposta por par). As exatas o usuário aprova juntas, com um toque. Uma ambígua só entra se o usuário a escolheu (resposta a uma pergunta); senão, pergunte antes.",
+            objeto(
+                &json!({"debitos": {
+                    "type": "array",
+                    "minItems": 1,
+                    "maxItems": 30,
+                    "items": {"type": "string"},
+                    "description": "Os `id` curtos dos débitos de `procurar_para_tras`."
+                }}),
+                &["debitos"],
             ),
         ),
         ferramenta(
@@ -328,12 +442,13 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
         ),
         ferramenta(
             "propor_padrao",
-            "PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa). Use só se o usuário pediu um padrão.",
+            "PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa; o usuário ativa na janela). Use só se o usuário pediu um padrão. Para \"os Pix deste favorecido vão para este compromisso\", informe só o `compromisso`: a ferramenta resolve o CPF localmente e monta o padrão; você não monta `definicao` nem pergunta o CPF.",
             objeto(
                 &json!({
                     "nome": {"type": "string"},
                     "descricao": {"type": "string", "description": "O que o padrão reconhece e a que compromisso leva."},
-                    "definicao": {"type": "object", "description": "A definição do padrão, se você a montou."}
+                    "compromisso": {"type": "string", "description": "O compromisso (nome ou id) a que os Pix do favorecido levam."},
+                    "definicao": {"type": "object", "description": "A definição do padrão, só se você a montou e não há `compromisso`."}
                 }),
                 &["nome", "descricao"],
             ),
@@ -387,6 +502,7 @@ mod testes {
                     | "buscar_compromisso"
                     | "listar_centros"
                     | "candidatos_de_conciliacao"
+                    | "procurar_para_tras"
             );
             assert!(aplica || propoe || le, "{n} não está na tabela da D15");
         }

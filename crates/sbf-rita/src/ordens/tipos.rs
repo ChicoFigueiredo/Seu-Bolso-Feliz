@@ -71,15 +71,30 @@ pub struct Aplicada {
     pub descricao: String,
 }
 
+/// Como a Tela de propostas mostra uma proposta (spec 18, F4-CA-08 e F4-CA-09).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum NaturezaDaProposta {
+    /// Uma proposta do planejamento, aprovada sozinha.
+    #[default]
+    Individual,
+    /// Uma das conciliações exatas de uma busca "para trás": o celular as mostra num
+    /// `checklist` que se aprova junto, com um toque.
+    EmLote,
+    /// Um rascunho de padrão de reconhecimento. Não se aprova no celular: só quem ativa é o
+    /// usuário, na janela. O celular mostra "rascunho criado; ative na janela".
+    RascunhoDePadrao,
+}
+
 /// Uma proposta que a Rita gravou e que espera a aprovação do usuário.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PropostaDaOrdem {
-    /// O id da proposta gravada no planejamento.
+    /// O id da proposta gravada no planejamento (ou o id do padrão, num rascunho).
     pub proposta_id: String,
     pub descricao: String,
     /// Os campos que a Rita sugeriu por conta própria (não estavam na ordem): `centro`,
     /// `grupo`. A Tela os marca "sugerido".
     pub sugeridos: Vec<String>,
+    pub natureza: NaturezaDaProposta,
 }
 
 /// Uma pergunta da Rita, com um botão por opção.
