@@ -554,3 +554,185 @@ fn duas_propostas_de_centro_na_mesma_ocorrencia_a_segunda_precisa_revisar() {
         }
     );
 }
+
+// ------------------------------------------------------------------ pausa e retomada
+
+fn pausar_de(rec: &str, base: i64) -> Alteracao {
+    Alteracao::Pausar {
+        recorrente: rec.into(),
+        desde: comp(2026, 12),
+        ate: None,
+        motivo: "agora quem paga é a esposa".into(),
+        versao_base: base,
+    }
+}
+
+fn base_de(s: &PlanejamentoSqlite, rec: &str) -> i64 {
+    s.recorrente(rec)
+        .expect("ler")
+        .expect("existe")
+        .versao_do_registro
+}
+
+fn ocorrencia_de_dezembro(
+    s: &PlanejamentoSqlite,
+    rec: &str,
+) -> Option<sbf_planejamento::OcorrenciaDoHub> {
+    let ciclo = sbf_planejamento::Ciclo::da_data(
+        Data {
+            ano: 2026,
+            mes: 12,
+            dia: 10,
+        },
+        sbf_planejamento::DiaDeCorte::PADRAO,
+    );
+    let v = s.visao_do_ciclo(ciclo, HOJE).expect("visão");
+    v.saidas.into_iter().find(|o| o.id.starts_with(rec))
+}
+
+#[test]
+fn aprovar_pausa_aplica_com_autor_hub_tira_do_falta_pagar_e_o_mesmo_id_nao_repete() {
+    let mut s = servico();
+    let rec = criar(&mut s, "Diarista");
+    assert!(ocorrencia_de_dezembro(&s, &rec).is_some());
+    let base = base_de(&s, &rec);
+    let p = s
+        .propor(pausar_de(&rec, base), "rita", "rita:o1:pausar")
+        .expect("propor");
+    // Não há ocorrência alvo: a proposta não é presa à revisão, e nunca "precisa revisar".
+    assert!(
+        s.registrar_proposta_do_hub(&p.id, Some("busca:o1"), HOJE)
+            .expect("registrar")
+            .is_none()
+    );
+    assert!(!s.proposta_precisa_revisar(&p.id, HOJE).expect("revisar"));
+
+    let r = s
+        .aprovar_proposta_do_hub("acao-1", &p.id, HOJE)
+        .expect("aprovar");
+    assert!(aplicada(&r), "{r:?}");
+    assert!(
+        ocorrencia_de_dezembro(&s, &rec).is_none(),
+        "saiu do falta pagar"
+    );
+    let historico = s.historico(Some(&rec), 10).expect("historico");
+    assert!(historico.iter().any(|e| e.autor == Autor::Hub));
+    let antes = s.historico(None, 100).expect("h").len();
+
+    // O mesmo id: um efeito só. Outro id, a mesma proposta: já decidida, nada duplica.
+    let de_novo = s
+        .aprovar_proposta_do_hub("acao-1", &p.id, HOJE)
+        .expect("de novo");
+    assert!(
+        matches!(de_novo, ResultadoDoHub::JaAplicada { .. }),
+        "{de_novo:?}"
+    );
+    let outra = s
+        .aprovar_proposta_do_hub("acao-2", &p.id, HOJE)
+        .expect("outra");
+    assert_eq!(
+        outra,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::PropostaJaDecidida
+        }
+    );
+    assert_eq!(s.historico(None, 100).expect("h").len(), antes);
+    assert_eq!(
+        s.recorrente(&rec).unwrap().unwrap().pausas.len(),
+        1,
+        "uma pausa só"
+    );
+}
+
+#[test]
+fn descartar_a_pausa_nao_grava_nada() {
+    let mut s = servico();
+    let rec = criar(&mut s, "Diarista");
+    let base = base_de(&s, &rec);
+    let p = s
+        .propor(pausar_de(&rec, base), "rita", "rita:o1:pausar")
+        .expect("propor");
+    let antes = s.historico(None, 100).expect("h").len();
+    let r = s
+        .descartar_proposta_do_hub("acao-1", &p.id)
+        .expect("descartar");
+    assert!(aplicada(&r), "{r:?}");
+    assert!(s.recorrente(&rec).unwrap().unwrap().pausas.is_empty());
+    assert!(ocorrencia_de_dezembro(&s, &rec).is_some());
+    assert_eq!(s.historico(None, 100).expect("h").len(), antes);
+    assert_eq!(base_de(&s, &rec), base);
+}
+
+#[test]
+fn pausa_de_compromisso_que_mudou_e_recusada_sem_gravar_e_segue_pendente() {
+    let mut s = servico();
+    let rec = criar(&mut s, "Diarista");
+    let base = base_de(&s, &rec);
+    let p = s
+        .propor(pausar_de(&rec, base), "rita", "rita:o1:pausar")
+        .expect("propor");
+    // O usuário edita o compromisso no computador: a versão de base já é outra.
+    s.aplicar(
+        Alteracao::Renomear {
+            recorrente: rec.clone(),
+            nome: "Diarista da casa".into(),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("renomear");
+    let antes = s.historico(None, 100).expect("h").len();
+    let r = s
+        .aprovar_proposta_do_hub("acao-1", &p.id, HOJE)
+        .expect("aprovar");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::CompromissoMudou
+        }
+    );
+    assert!(s.recorrente(&rec).unwrap().unwrap().pausas.is_empty());
+    assert_eq!(s.historico(None, 100).expect("h").len(), antes);
+    assert_eq!(
+        s.propostas(true).expect("pendentes").len(),
+        1,
+        "segue pendente"
+    );
+}
+
+#[test]
+fn aprovar_retomada_volta_a_gerar_a_ocorrencia() {
+    let mut s = servico();
+    let rec = criar(&mut s, "Diarista");
+    s.aplicar(pausar_de(&rec, base_de(&s, &rec)), Autor::Usuario)
+        .expect("pausar");
+    assert!(ocorrencia_de_dezembro(&s, &rec).is_none());
+    // A retomada precisa ser DEPOIS do começo da pausa (a pausa começa em 12/2026).
+    let retomar = Alteracao::Retomar {
+        recorrente: rec.clone(),
+        desde: comp(2027, 1),
+        versao_base: base_de(&s, &rec),
+    };
+    let p = s
+        .propor(retomar, "rita", "rita:o2:retomar")
+        .expect("propor");
+    let r = s
+        .aprovar_proposta_do_hub("acao-1", &p.id, HOJE)
+        .expect("aprovar");
+    assert!(aplicada(&r), "{r:?}");
+    // Dezembro segue pausado; a partir de janeiro volta a gerar.
+    assert!(ocorrencia_de_dezembro(&s, &rec).is_none());
+    let ciclo = sbf_planejamento::Ciclo::da_data(
+        Data {
+            ano: 2027,
+            mes: 1,
+            dia: 10,
+        },
+        sbf_planejamento::DiaDeCorte::PADRAO,
+    );
+    let v = s.visao_do_ciclo(ciclo, HOJE).expect("visão");
+    assert!(
+        v.saidas.iter().any(|o| o.id.starts_with(&rec)),
+        "voltou a gerar"
+    );
+}

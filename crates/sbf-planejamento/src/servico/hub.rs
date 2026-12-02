@@ -50,8 +50,11 @@ pub enum MotivoDaRecusa {
     PropostaJaDecidida,
     /// Não há alteração da Rita com esse id (ou já foi desfeita).
     AlteracaoNaoEncontrada,
-    /// O plano não conseguiu aplicar (versão de base velha, alteração que já não vale).
+    /// O plano não conseguiu aplicar (alteração que já não vale).
     NaoAplicavel,
+    /// A proposta age sobre um compromisso (pausa, retomada) e ele mudou desde que ela nasceu:
+    /// a versão de base já não é a atual. Nada foi gravado; precisa de nova revisão.
+    CompromissoMudou,
 }
 
 /// O resultado de uma operação do Hub.
@@ -159,13 +162,31 @@ pub struct EntradasDoCiclo {
     pub outras_recebido: Centavos,
 }
 
-/// A visão de um ciclo para o card do Hub: as saídas na ordem de prioridade (grupo → subgrupo →
-/// linha), o que não é saída de caixa e o resumo das entradas. Sem "em atraso de antes".
+/// Uma ocorrência de saída suprimida por pausa: fica o previsto, a pagar zero, e a pausa que a
+/// suprime (de quando e por quê).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PausadaDoHub {
+    /// A ocorrência (estado [`EstadoDaOcorrencia::SuprimidaPorPausa`], `falta` 0, previsto mantido).
+    pub ocorrencia: OcorrenciaDoHub,
+    /// Quando a pausa que a suprime começou.
+    pub desde: Competencia,
+    /// Quando ela termina (exclusivo); `None` = até retomar.
+    pub ate: Option<Competencia>,
+    /// O motivo gravado na pausa.
+    pub motivo: String,
+}
+
+/// A visão de UM ciclo para o card do Hub: as saídas na ordem de prioridade (grupo → subgrupo →
+/// linha), as pausadas à parte, o que não é saída de caixa e o resumo das entradas. Sem "em atraso
+/// de antes".
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VisaoDoCicloDoPlano {
     pub ciclo: Ciclo,
     /// As saídas (`Natureza::Saida`), na ordem de prioridade da janela.
     pub saidas: Vec<OcorrenciaDoHub>,
+    /// As saídas do ciclo suprimidas por pausa e sem pagamento, na mesma ordem de prioridade. Uma
+    /// pausada que já tem pagamento fica nas `saidas` (paga). Cancelada fica fora.
+    pub pausadas: Vec<PausadaDoHub>,
     /// Desconto em folha, passagem e compra dentro da fatura, por vencimento.
     pub outras: Vec<OcorrenciaDoHub>,
     pub entradas: EntradasDoCiclo,
@@ -522,6 +543,25 @@ impl PlanejamentoSqlite {
             .into_iter()
             .filter(|o| !o.suprimida() && o.estado != EstadoDaOcorrencia::Dispensada)
             .collect();
+        // As suprimidas só se projetam de novo se o plano tem alguma pausa.
+        let pausadas_cruas: Vec<Ocorrencia> =
+            if banco::existe(c, "SELECT 1 FROM pausas LIMIT 1", [])? {
+                self.controle(
+                    &Periodo::Ciclo(ciclo),
+                    Filtro::PausadosECancelados,
+                    None,
+                    hoje,
+                )?
+                .linhas
+                .into_iter()
+                .filter(|o| {
+                    o.estado == EstadoDaOcorrencia::SuprimidaPorPausa
+                        && matches!(o.natureza, Natureza::Saida)
+                })
+                .collect()
+            } else {
+                Vec::new()
+            };
         let saidas_cruas: Vec<Ocorrencia> = visiveis
             .iter()
             .filter(|o| matches!(o.natureza, Natureza::Saida))
@@ -531,6 +571,38 @@ impl PlanejamentoSqlite {
         for g in crate::agrupar_por_prioridade(&controle.grupos, &saidas_cruas) {
             for o in g.linhas() {
                 saidas.push(ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?);
+            }
+        }
+        let mut pausadas = Vec::new();
+        let mut recorrentes_lidos: std::collections::HashMap<String, Option<crate::Recorrente>> =
+            std::collections::HashMap::new();
+        for g in crate::agrupar_por_prioridade(&controle.grupos, &pausadas_cruas) {
+            for o in g.linhas() {
+                let dono = &o.id.recorrente;
+                if !recorrentes_lidos.contains_key(dono) {
+                    let lido = banco::ler_recorrentes(c, Some(dono), true)?
+                        .into_iter()
+                        .next();
+                    recorrentes_lidos.insert(dono.clone(), lido);
+                }
+                let Some(pausa) = recorrentes_lidos
+                    .get(dono)
+                    .and_then(Option::as_ref)
+                    .and_then(|r| {
+                        r.pausas.iter().find(|p| {
+                            p.desde <= o.id.competencia
+                                && p.ate.is_none_or(|ate| o.id.competencia < ate)
+                        })
+                    })
+                else {
+                    continue;
+                };
+                pausadas.push(PausadaDoHub {
+                    ocorrencia: ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?,
+                    desde: pausa.desde,
+                    ate: pausa.ate,
+                    motivo: pausa.motivo.clone(),
+                });
             }
         }
         let mut outras_cruas: Vec<&Ocorrencia> = visiveis
@@ -575,6 +647,7 @@ impl PlanejamentoSqlite {
         Ok(VisaoDoCicloDoPlano {
             ciclo,
             saidas,
+            pausadas,
             outras,
             entradas,
         })

@@ -273,6 +273,7 @@ fn motivo_da_recusa(m: MotivoDoPlano) -> MotivoDaRecusa {
         MotivoDoPlano::PropostaJaDecidida => MotivoDaRecusa::PropostaJaDecidida,
         MotivoDoPlano::AlteracaoNaoEncontrada => MotivoDaRecusa::AlteracaoNaoEncontrada,
         MotivoDoPlano::NaoAplicavel => MotivoDaRecusa::NaoAplicavel,
+        MotivoDoPlano::CompromissoMudou => MotivoDaRecusa::CompromissoMudou,
     }
 }
 

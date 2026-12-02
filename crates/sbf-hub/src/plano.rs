@@ -227,6 +227,8 @@ pub enum MotivoDaRecusa {
     AlteracaoNaoEncontrada,
     /// O plano não conseguiu aplicar.
     NaoAplicavel,
+    /// A proposta é sobre um compromisso (pausa, retomada) e ele mudou desde que ela nasceu.
+    CompromissoMudou,
     /// Este plano não sabe fazer isso.
     NaoSuportada,
 }

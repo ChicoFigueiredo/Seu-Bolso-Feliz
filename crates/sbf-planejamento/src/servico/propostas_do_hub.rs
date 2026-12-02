@@ -109,6 +109,11 @@ fn aprovar_uma(
             savepoint.commit()?;
         }
         Err(ErroDoPlanejamento::Banco(m)) => return Err(ErroDoPlanejamento::Banco(m)),
+        // Pausa e retomada levam a versão de base do compromisso: se ele mudou, nada se grava.
+        Err(ErroDoPlanejamento::VersaoVelha { .. }) => {
+            drop(savepoint);
+            return Ok(Some(MotivoDaRecusa::CompromissoMudou));
+        }
         Err(_) => {
             drop(savepoint);
             return Ok(Some(MotivoDaRecusa::NaoAplicavel));

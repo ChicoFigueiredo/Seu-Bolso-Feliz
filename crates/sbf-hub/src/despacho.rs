@@ -111,6 +111,9 @@ fn frase_do_motivo(m: MotivoDaRecusa) -> &'static str {
             "Esta alteração não existe mais ou já foi desfeita"
         }
         MotivoDaRecusa::NaoAplicavel => "O computador não conseguiu aplicar; confira na janela",
+        MotivoDaRecusa::CompromissoMudou => {
+            "O compromisso mudou; a proposta precisa de nova revisão"
+        }
         MotivoDaRecusa::NaoSuportada => "O computador ainda não sabe fazer isso",
     }
 }

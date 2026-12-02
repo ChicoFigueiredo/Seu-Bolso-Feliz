@@ -578,3 +578,194 @@ fn a_entrada_de_nome_salarial_conta_como_salario() {
     assert_eq!(v.entradas.salario_previsto, Centavos(200_000));
     assert_eq!(v.entradas.outras_previsto, Centavos(30_000));
 }
+
+fn pausar(s: &mut PlanejamentoSqlite, rec: &str, desde: Competencia, ate: Option<Competencia>) {
+    let base = s
+        .recorrente(rec)
+        .expect("ler")
+        .expect("existe")
+        .versao_do_registro;
+    s.aplicar(
+        Alteracao::Pausar {
+            recorrente: rec.into(),
+            desde,
+            ate,
+            motivo: "agora quem paga é a esposa".into(),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("pausar");
+}
+
+#[test]
+fn a_pausada_do_ciclo_vem_separada_com_o_previsto_a_pagar_zero_e_o_motivo() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+
+    let v = visao(&s, "2026-10");
+    assert_eq!(nomes(&v.saidas), ["Aluguel"], "a pausada não é saída");
+    assert_eq!(v.pausadas.len(), 1);
+    let p = &v.pausadas[0];
+    assert_eq!(p.ocorrencia.nome, "Psicóloga");
+    assert_eq!(p.ocorrencia.estado, EstadoDaOcorrencia::SuprimidaPorPausa);
+    assert_eq!(
+        p.ocorrencia.previsto,
+        Some(Centavos(40_000)),
+        "fica o previsto"
+    );
+    assert_eq!(p.ocorrencia.falta, Centavos(0), "a pagar zero");
+    assert_eq!(p.desde, comp(2026, 11));
+    assert_eq!(p.ate, None);
+    assert_eq!(p.motivo, "agora quem paga é a esposa");
+
+    // O ciclo anterior à pausa não traz pausada, e a saída dele segue como era.
+    assert!(visao(&s, "2026-09").pausadas.is_empty());
+    assert_eq!(
+        nomes(&visao(&s, "2026-09").saidas),
+        ["Psicóloga", "Aluguel"]
+    );
+}
+
+#[test]
+fn pausa_com_fim_so_suprime_o_intervalo_e_a_retomada_devolve_a_saida() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), Some(comp(2027, 1)));
+    let v = visao(&s, "2026-10");
+    assert_eq!(v.pausadas.len(), 1);
+    assert_eq!(v.pausadas[0].ate, Some(comp(2027, 1)));
+    // Janeiro já não é pausa.
+    assert!(
+        visao(&s, "2026-12")
+            .pausadas
+            .iter()
+            .all(|p| p.ocorrencia.id.ends_with("2026-12"))
+    );
+    assert_eq!(nomes(&visao(&s, "2026-12").saidas), ["Psicóloga"]);
+
+    let base = s.recorrente(&psi).unwrap().unwrap().versao_do_registro;
+    s.aplicar(
+        Alteracao::Retomar {
+            recorrente: psi.clone(),
+            desde: comp(2026, 12),
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("retomar");
+    assert_eq!(nomes(&visao(&s, "2026-11").saidas), ["Psicóloga"]);
+    assert_eq!(
+        visao(&s, "2026-10").pausadas.len(),
+        1,
+        "novembro segue pausado"
+    );
+}
+
+#[test]
+fn pausada_com_pagamento_continua_como_saida_paga_e_cancelada_fica_fora() {
+    let mut s = servico();
+    let psi = criar(
+        &mut s,
+        "Psicóloga",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        40_000,
+        5,
+    );
+    let cancelada = criar(
+        &mut s,
+        "Revista",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        3_000,
+        6,
+    );
+    pausar(&mut s, &psi, comp(2026, 11), None);
+    let base = s
+        .recorrente(&cancelada)
+        .unwrap()
+        .unwrap()
+        .versao_do_registro;
+    s.aplicar(
+        Alteracao::Cancelar {
+            recorrente: cancelada,
+            desde: comp(2026, 11),
+            motivo: "não quero mais".into(),
+            comprovado: false,
+            versao_base: base,
+        },
+        Autor::Usuario,
+    )
+    .expect("cancelar");
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id(&psi, comp(2026, 11)),
+            valor: Centavos(40_000),
+            data: data(2026, 11, 5),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("pagar");
+    let v = visao(&s, "2026-10");
+    assert!(
+        v.pausadas.is_empty(),
+        "paga, ela continua onde aparece hoje: {:?}",
+        v.pausadas
+    );
+    assert_eq!(nomes(&v.saidas), ["Psicóloga"]);
+    assert_eq!(v.saidas[0].falta, Centavos(0));
+}
+
+#[test]
+fn so_saida_entra_nas_pausadas() {
+    let mut s = servico();
+    let renda = criar(
+        &mut s,
+        "Aluguel recebido",
+        "Renda",
+        None,
+        1,
+        Natureza::Entrada,
+        200_000,
+        8,
+    );
+    pausar(&mut s, &renda, comp(2026, 11), None);
+    assert!(visao(&s, "2026-10").pausadas.is_empty());
+}
