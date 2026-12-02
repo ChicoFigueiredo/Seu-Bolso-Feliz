@@ -302,7 +302,7 @@ fn acoes_e_envios_andam_juntos_sem_um_esperar_o_outro() {
     let rev = c.plano.linha("oc1").unwrap().revisao;
     c.g.enfileirar(
         "acao1",
-        "ocorrencia-oc1",
+        &sbf_hub::telas::id_da_tela_da_linha(&c.plano.linha("oc1").unwrap()),
         "paguei",
         &json!({"ocorrencia": "oc1", "revisao": rev, "valor": 60_000, "data": "2026-12-01"}),
     );

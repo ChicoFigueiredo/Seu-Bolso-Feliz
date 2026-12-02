@@ -18,9 +18,8 @@ use sbf_hub::plano::{
 };
 use sbf_hub::resumo::evento;
 use sbf_hub::telas::{
-    Borda, Carimbo, LugarNoCarrossel, TELA_PROPOSTAS, id_da_tela_da_ocorrencia,
-    id_da_tela_do_ciclo, tela_do_ciclo, tela_do_ciclo_com, tela_ocorrencia, tela_ocorrencia_com,
-    tela_propostas, totais,
+    Borda, Carimbo, LugarNoCarrossel, TELA_PROPOSTAS, id_da_tela_da_linha, id_da_tela_do_ciclo,
+    tela_do_ciclo, tela_do_ciclo_com, tela_ocorrencia, tela_ocorrencia_com, tela_propostas, totais,
 };
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 use serde_json::{Value, json};
@@ -201,10 +200,10 @@ fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
         C,
     ))
     .unwrap();
-    assert!(card.contains("\"screenId\":\"ocorrencia-"), "list.screenId");
+    assert!(card.contains("\"screenId\":\"oc-"), "list.screenId");
     for l in &visao.linhas {
         let tela = tela_ocorrencia(l, d("2026-12-01"), C);
-        assert_eq!(tela["screenId"], id_da_tela_da_ocorrencia(&l.id));
+        assert_eq!(tela["screenId"], id_da_tela_da_linha(l));
         conferir(&v, &tela, &format!("detalhe de {}", l.nome));
     }
     let tela =

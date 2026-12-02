@@ -258,19 +258,41 @@ pub fn id_de_componente(id: &str) -> String {
     }
 }
 
-/// O `screenId` da Tela de detalhe de uma ocorrência (`^[a-z][a-z0-9-]{0,63}$`).
+/// O `screenId` da Tela de detalhe de uma ocorrência: `oc-AAAAMM-<hash>` (`^[a-z][a-z0-9-]{0,63}$`).
+/// O ciclo vai no id para o `abrir-tela` achar a ocorrência lendo só aquele ciclo, sem depender de
+/// nada em memória.
 #[must_use]
-pub fn id_da_tela_da_ocorrencia(id: &str) -> String {
-    let minusculo = !id.is_empty()
-        && id.len() <= 50
-        && id
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-');
-    if minusculo {
-        format!("ocorrencia-{id}")
-    } else {
-        format!("ocorrencia-{}", hash16(id))
+pub fn id_da_tela_da_ocorrencia(ciclo: &Ciclo, id: &str) -> String {
+    format!(
+        "oc-{:04}{:02}-{}",
+        ciclo.inicio.ano,
+        ciclo.inicio.mes,
+        hash16(id)
+    )
+}
+
+/// O `screenId` do detalhe de uma linha: o ciclo é o do vencimento (a visão de um ciclo traz as
+/// ocorrências que vencem nele).
+#[must_use]
+pub fn id_da_tela_da_linha(l: &LinhaDoHub) -> String {
+    id_da_tela_da_ocorrencia(&Ciclo::da_data(l.vencimento, DiaDeCorte::PADRAO), &l.id)
+}
+
+/// O ciclo de um `screenId` de detalhe `oc-AAAAMM-<16 hexadecimais>`; qualquer outro formato
+/// (inclusive o antigo `ocorrencia-...`) dá `None`.
+#[must_use]
+pub fn ciclo_da_tela_da_ocorrencia(id: &str) -> Option<Ciclo> {
+    let resto = id.strip_prefix("oc-")?;
+    let (ano_mes, hash) = resto.split_once('-')?;
+    let numeros = ano_mes.len() == 6 && ano_mes.bytes().all(|b| b.is_ascii_digit());
+    let hex = hash.len() == 16 && hash.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    if !numeros || !hex {
+        return None;
     }
+    let ano: i32 = ano_mes[..4].parse().ok()?;
+    let mes: u8 = ano_mes[4..].parse().ok()?;
+    ((1..=9999).contains(&ano) && (1..=12).contains(&mes))
+        .then(|| Ciclo::do_mes(ano, mes, DiaDeCorte::PADRAO))
 }
 
 fn rotulo_do_estado(e: EstadoDaLinha) -> &'static str {
@@ -321,7 +343,7 @@ fn item_da_lista(l: &LinhaDoHub, secao: Secao) -> Value {
         "subtitle": subtitulo(l, secao),
         "status": secao.status(),
         "trailing": cortar(&if secao == Secao::Pagas { "pago".to_owned() } else { brl(l.falta) }, 40),
-        "screenId": id_da_tela_da_ocorrencia(&l.id),
+        "screenId": id_da_tela_da_linha(l),
     })
 }
 
@@ -840,13 +862,13 @@ fn curto(id: &str) -> String {
     }
 }
 
-/// A Tela de detalhe de uma ocorrência, `ocorrencia-<id>`, sem nada da Rita para mostrar.
+/// A Tela de detalhe de uma ocorrência, `oc-AAAAMM-<hash>`, sem nada da Rita para mostrar.
 #[must_use]
 pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
     tela_ocorrencia_com(l, &PainelDaRita::default(), hoje, c)
 }
 
-/// A Tela de detalhe de uma ocorrência, `ocorrencia-<id>`, com o campo de ordem (a Rita recebe a
+/// A Tela de detalhe de uma ocorrência, `oc-AAAAMM-<hash>`, com o campo de ordem (a Rita recebe a
 /// ocorrência) e o item que abre a Tela de propostas, se há algo.
 #[must_use]
 pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c: Carimbo) -> Value {
@@ -943,7 +965,7 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
         "text": format!("lida às {}", hora_minuto(c.agora_ms)),
     }));
     let mut tela = cabecalho(&l.nome, c);
-    tela.insert("screenId".into(), json!(id_da_tela_da_ocorrencia(&l.id)));
+    tela.insert("screenId".into(), json!(id_da_tela_da_linha(l)));
     tela.insert("components".into(), Value::Array(componentes));
     Value::Object(tela)
 }
@@ -975,7 +997,7 @@ pub fn telas_da_janela(
         if ciclo == corrente {
             for l in v.linhas.iter().take(MAXIMO_DE_DETALHES) {
                 detalhes.push((
-                    id_da_tela_da_ocorrencia(&l.id),
+                    id_da_tela_da_linha(l),
                     tela_ocorrencia_com(l, painel, hoje, c),
                 ));
             }
@@ -1345,7 +1367,7 @@ mod testes {
             .iter()
             .map(|l| {
                 (
-                    id_da_tela_da_ocorrencia(&l.id),
+                    id_da_tela_da_linha(l),
                     tela_ocorrencia_com(l, painel, hoje, C),
                 )
             })
@@ -1392,6 +1414,11 @@ mod testes {
             None
         }
         achar(tela["components"].as_array()?, id)
+    }
+
+    /// O `screenId` do detalhe de uma ocorrência do ciclo 2026-11 (as de teste vencem em dezembro).
+    fn det(id: &str) -> String {
+        id_da_tela_da_ocorrencia(&Ciclo::do_mes(2026, 11, DiaDeCorte::PADRAO), id)
     }
 
     fn secao<'a>(tela: &'a Value, id: &str) -> Option<&'a Value> {
@@ -1553,12 +1580,12 @@ mod testes {
         );
         let telas = telas_da_janela(&plano, &PainelDaRita::default(), d("2026-12-01"), C).unwrap();
         let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids[0], "ocorrencia-a1");
+        assert_eq!(ids[0], det("a1"));
         assert_eq!(ids[1], "propostas");
         assert_eq!(ids.len(), 1 + 1 + 13);
         assert_eq!(*ids.last().unwrap(), "ciclo-2026-11");
         assert!(
-            !ids.contains(&"ocorrencia-v1"),
+            !ids.contains(&det("v1").as_str()),
             "detalhe de ciclo antigo é sob demanda"
         );
         assert!(ids.contains(&"ciclo-2026-08"), "a Antiga mora no card dela");
@@ -1657,7 +1684,7 @@ mod testes {
         let lista = &essencial["children"][0];
         let item = &lista["items"][0];
         assert_eq!(item["id"], "a1");
-        assert_eq!(item["screenId"], "ocorrencia-a1");
+        assert_eq!(item["screenId"], det("a1"));
         assert_eq!(item["status"], "critical");
         assert_eq!(item["trailing"], "R$ 120,00");
         assert_eq!(
@@ -1907,8 +1934,8 @@ mod testes {
             .unwrap()
             .clone();
         assert_eq!(itens.len(), 2);
-        assert_eq!(itens[0]["screenId"], "ocorrencia-oc-1");
-        assert_eq!(itens[1]["screenId"], "ocorrencia-oc-2");
+        assert_eq!(itens[0]["screenId"], det("oc-1"));
+        assert_eq!(itens[1]["screenId"], det("oc-2"));
         assert_ne!(itens[0]["subtitle"], itens[1]["subtitle"]);
     }
 
@@ -2064,7 +2091,7 @@ mod testes {
             "2026-11-27",
         );
         let tela = tela_ocorrencia(&l, hoje, C);
-        assert_eq!(tela["screenId"], "ocorrencia-oc9");
+        assert_eq!(tela["screenId"], det("oc9"));
         assert_eq!(tela["title"], "Diarista");
         let forms = componentes_de(&tela, "form");
         assert_eq!(forms.len(), 1);
@@ -2201,10 +2228,25 @@ mod testes {
     }
 
     #[test]
-    fn ids_fora_do_padrao_do_sdk_viram_hash() {
-        assert_eq!(id_da_tela_da_ocorrencia("abc-12"), "ocorrencia-abc-12");
-        let t = id_da_tela_da_ocorrencia("Oc_Maiuscula");
-        assert!(t.starts_with("ocorrencia-") && t.len() == 11 + 16, "{t}");
+    fn o_id_do_detalhe_leva_o_ciclo_e_cabe_no_padrao_do_sdk() {
+        let ciclo = Ciclo::do_mes(2026, 11, DiaDeCorte::PADRAO);
+        let t = id_da_tela_da_ocorrencia(&ciclo, "Oc_Maiuscula:2026-12");
+        assert!(t.starts_with("oc-202611-") && t.len() == 10 + 16, "{t}");
+        assert!(
+            t.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        );
+        assert_eq!(ciclo_da_tela_da_ocorrencia(&t), Some(ciclo));
+        // Formatos que não são os de agora (o antigo, mês 13, hash curto, ano zero).
+        for torto in [
+            "ocorrencia-oc1",
+            "oc-202613-0123456789abcdef",
+            "oc-202611-0123",
+            "oc-000001-0123456789abcdef",
+            "oc-202611-0123456789ABCDEF",
+        ] {
+            assert_eq!(ciclo_da_tela_da_ocorrencia(torto), None, "{torto}");
+        }
         assert_eq!(id_de_componente("a b"), format!("x{}", hash16("a b")));
         assert_eq!(id_de_componente("ok_1"), "ok_1");
     }
@@ -2234,7 +2276,7 @@ mod testes {
         let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
         let telas = todas_as_telas(&v, &PainelDaRita::default(), d("2026-12-01"));
         let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids, ["ocorrencia-p1", "propostas", "ciclo-2026-11"]);
+        assert_eq!(ids, [&det("p1"), "propostas", "ciclo-2026-11"]);
         // Virar `home` muda o conteúdo (o card tem de ser republicado).
         let hoje = d("2026-12-01");
         let casa = tela_do_ciclo(
@@ -2370,10 +2412,7 @@ mod testes {
             100,
         );
         let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
-        assert_eq!(
-            tela["screenId"],
-            id_da_tela_da_ocorrencia("oc1234567890123")
-        );
+        assert_eq!(tela["screenId"], id_da_tela_da_linha(&l));
         assert_eq!(
             id_de_componente("oc1234567890123"),
             id_de_componente("oc1234567890123")

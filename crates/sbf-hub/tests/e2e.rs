@@ -11,7 +11,7 @@ use std::thread::JoinHandle;
 use comum::{CLIENT_ID, GatewayFalso, SEGREDO, ciclos_em};
 use sbf_hub::falso::{PlanoFalso, RelogioFalso, linha_de_teste};
 use sbf_hub::plano::{EstadoDaLinha, PlanoDoHub};
-use sbf_hub::telas::{ciclo_a, id_da_tela_da_ocorrencia, id_da_tela_do_ciclo, ordem_do_ciclo};
+use sbf_hub::telas::{ciclo_a, id_da_tela_da_linha, id_da_tela_do_ciclo, ordem_do_ciclo};
 use sbf_hub::{Config, Credenciais, EstadoDaPonte, Ponte};
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 use serde_json::{Value, json};
@@ -28,6 +28,14 @@ fn d(t: &str) -> Data {
 /// O ciclo de 2026-12-01: o 2026-11 (20/11 a 19/12).
 fn corrente() -> Ciclo {
     Ciclo::da_data(d("2026-12-01"), DiaDeCorte::PADRAO)
+}
+
+/// O `screenId` do detalhe da ocorrência `id` do plano de teste (`velhaN` vence em 10/09).
+fn det(id: &str) -> String {
+    match plano_de_teste().linha(id) {
+        Some(l) => id_da_tela_da_linha(&l),
+        None => id_da_tela_da_linha(&linha_de_teste(id, "x", d("2026-09-10"), 1)),
+    }
 }
 
 fn card_de(c: &Ciclo) -> String {
@@ -135,7 +143,7 @@ impl Cenario {
         let rev = self.plano.linha(oc).unwrap().revisao;
         self.g.enfileirar(
             id,
-            &format!("ocorrencia-{oc}"),
+            &det(oc),
             "paguei",
             &json!({"ocorrencia": oc, "revisao": rev, "valor": valor, "data": data}),
         );
@@ -184,11 +192,11 @@ fn publica_o_icone_13_cards_e_so_os_detalhes_do_ciclo_corrente() {
     assert!(atual["version"].as_i64().unwrap() >= MEIO_DIA);
     assert_eq!(texto_do_rodape(&atual), "lida às 12:30");
     // Detalhes: só os do corrente. As ocorrências de ciclos antigos esperam o `abrir-tela`.
-    for id in ["ocorrencia-oc1", "ocorrencia-oc2", "ocorrencia-oc3"] {
-        assert!(c.g.tela(id).is_some(), "{id}");
+    for id in [det("oc1"), det("oc2"), det("oc3")] {
+        assert!(c.g.tela(&id).is_some(), "{id}");
     }
-    assert!(c.g.tela("ocorrencia-antiga").is_none());
-    assert!(c.g.tela("ocorrencia-aluguel").is_none());
+    assert!(c.g.tela(&det("antiga")).is_none());
+    assert!(c.g.tela(&det("aluguel")).is_none());
     // A Tela inicial antiga já não existe.
     assert!(c.g.tela("falta-pagar").is_none());
     assert_eq!(c.g.estado().icones["bolso"]["format"], "svg");
@@ -202,9 +210,9 @@ fn publica_o_icone_13_cards_e_so_os_detalhes_do_ciclo_corrente() {
 fn na_primeira_passada_apaga_a_falta_pagar_e_os_detalhes_fora_do_cache() {
     // O Gateway ainda guarda o que a versão anterior publicou.
     let mut c = Cenario::novo(MEIO_DIA);
-    for id in ["falta-pagar", "ocorrencia-antiga", "ocorrencia-aluguel"] {
+    for id in ["falta-pagar".to_owned(), det("antiga"), det("aluguel")] {
         c.g.estado().telas.insert(
-            id.to_owned(),
+            id.clone(),
             json!({"screenId": id, "version": 1, "title": "velha"}),
         );
     }
@@ -212,16 +220,16 @@ fn na_primeira_passada_apaga_a_falta_pagar_e_os_detalhes_fora_do_cache() {
     c.esperar_tudo();
     assert!(
         c.g.esperar(3000, |e| {
-            ["falta-pagar", "ocorrencia-antiga", "ocorrencia-aluguel"]
+            ["falta-pagar".to_owned(), det("antiga"), det("aluguel")]
                 .iter()
-                .all(|id| e.apagadas.contains(&(*id).to_owned()))
+                .all(|id| e.apagadas.contains(id))
         }),
         "apagadas: {:?}",
         c.g.estado().apagadas
     );
     assert!(c.g.tela("falta-pagar").is_none());
     // O que está no cache (o corrente) continua.
-    assert!(c.g.tela("ocorrencia-oc1").is_some());
+    assert!(c.g.tela(&det("oc1")).is_some());
 }
 
 #[test]
@@ -276,7 +284,7 @@ fn consome_paguei_republica_e_responde() {
     let depois = c.g.tela("ciclo-2026-11").unwrap();
     assert!(depois["version"].as_i64() > antes["version"].as_i64());
     // O detalhe já mostra o pagamento e o formulário sugere o que falta.
-    let detalhe = c.g.tela("ocorrencia-oc1").unwrap();
+    let detalhe = c.g.tela(&det("oc1")).unwrap();
     let form = detalhe["components"]
         .as_array()
         .unwrap()
@@ -319,7 +327,7 @@ fn ocorrencia_que_mudou_nao_grava_e_a_tela_e_republicada() {
     c.plano.conciliar("oc1", 60_000);
     c.g.enfileirar(
         "acao-velha",
-        "ocorrencia-oc1",
+        &det("oc1"),
         "paguei",
         &json!({"ocorrencia": "oc1", "revisao": rev, "valor": 100, "data": "2026-12-01"}),
     );
@@ -329,7 +337,7 @@ fn ocorrencia_que_mudou_nao_grava_e_a_tela_e_republicada() {
         json!({"ok": false, "message": "A ocorrência mudou; confira e envie de novo"})
     );
     assert_eq!(c.plano.efeitos(), 0);
-    let detalhe = c.g.tela("ocorrencia-oc1").unwrap();
+    let detalhe = c.g.tela(&det("oc1")).unwrap();
     assert!(detalhe.to_string().contains("conciliada"));
 }
 
@@ -340,12 +348,12 @@ fn nao_paguei_de_conciliada_responde_o_banco_diz_que_pagou() {
     c.plano.conciliar("oc1", 60_000);
     c.relogio.avancar(1_000);
     assert!(c.g.esperar(3000, |e| {
-        e.telas["ocorrencia-oc1"].to_string().contains("nao-paguei")
+        e.telas[&det("oc1")].to_string().contains("nao-paguei")
     }));
     let rev = c.plano.linha("oc1").unwrap().revisao;
     c.g.enfileirar(
         "acao-np",
-        "ocorrencia-oc1",
+        &det("oc1"),
         "nao-paguei",
         &json!({"ocorrencia": "oc1", "revisao": rev}),
     );
@@ -473,10 +481,10 @@ fn a_ocorrencia_que_sai_do_ciclo_tem_o_detalhe_apagado() {
     c.relogio.avancar(1_000);
     c.plano.remover("oc3");
     assert!(
-        c.g.esperar(3000, |e| e.apagadas.contains(&"ocorrencia-oc3".to_owned())),
+        c.g.esperar(3000, |e| e.apagadas.contains(&det("oc3"))),
         "o detalhe devia ser apagado"
     );
-    assert!(c.g.tela("ocorrencia-oc3").is_none());
+    assert!(c.g.tela(&det("oc3")).is_none());
 }
 
 #[test]
@@ -710,17 +718,17 @@ fn na_virada_do_dia_20_o_home_muda_para_o_ciclo_novo() {
 fn abrir_tela_publica_o_detalhe_de_uma_ocorrencia_de_outro_ciclo() {
     let c = Cenario::iniciar(MEIO_DIA);
     c.esperar_tudo();
-    assert!(c.g.tela("ocorrencia-aluguel").is_none());
+    assert!(c.g.tela(&det("aluguel")).is_none());
     c.g.enfileirar(
         "abrir-1",
         "ciclo-2026-09",
         "abrir-tela",
-        &json!({"screenId": id_da_tela_da_ocorrencia("aluguel")}),
+        &json!({"screenId": det("aluguel")}),
     );
     assert!(c.g.esperar(3000, |e| e.resultados.contains_key("abrir-1")));
     assert_eq!(c.g.resultado("abrir-1").unwrap()["ok"], true);
     let detalhe =
-        c.g.tela("ocorrencia-aluguel")
+        c.g.tela(&det("aluguel"))
             .expect("o detalhe devia estar publicado");
     assert_eq!(detalhe["title"], "Aluguel");
     // O app repete o pedido a cada abertura: republica e responde ok de novo.
@@ -728,7 +736,7 @@ fn abrir_tela_publica_o_detalhe_de_uma_ocorrencia_de_outro_ciclo() {
         "abrir-1b",
         "ciclo-2026-09",
         "abrir-tela",
-        &json!({"screenId": id_da_tela_da_ocorrencia("aluguel")}),
+        &json!({"screenId": det("aluguel")}),
     );
     assert!(c.g.esperar(3000, |e| e.resultados.contains_key("abrir-1b")));
     assert_eq!(c.g.resultado("abrir-1b").unwrap()["ok"], true);
@@ -793,7 +801,7 @@ fn o_cache_de_detalhes_nunca_passa_de_150_e_apaga_os_mais_antigos() {
             &format!("ab{i}"),
             "ciclo-2026-08",
             "abrir-tela",
-            &json!({"screenId": id_da_tela_da_ocorrencia(&format!("velha{i}"))}),
+            &json!({"screenId": det(&format!("velha{i}"))}),
         );
         // O app pede uma de cada vez: espera o resultado antes da próxima.
         assert!(c.g.esperar(3000, |e| e.resultados.contains_key(&format!("ab{i}"))));
@@ -805,17 +813,10 @@ fn o_cache_de_detalhes_nunca_passa_de_150_e_apaga_os_mais_antigos() {
     }
     // Ficaram os 150 de uso mais recente (os do corrente não se apagam).
     assert_eq!(c.g.detalhes_publicados(), 150);
-    assert!(c.g.tela("ocorrencia-velha199").is_some());
-    assert!(
-        c.g.tela("ocorrencia-velha0").is_none(),
-        "o mais antigo saiu"
-    );
-    assert!(c.g.tela("ocorrencia-oc1").is_some(), "o corrente é fixo");
-    assert!(
-        c.g.estado()
-            .apagadas
-            .contains(&"ocorrencia-velha0".to_owned())
-    );
+    assert!(c.g.tela(&det("velha199")).is_some());
+    assert!(c.g.tela(&det("velha0")).is_none(), "o mais antigo saiu");
+    assert!(c.g.tela(&det("oc1")).is_some(), "o corrente é fixo");
+    assert!(c.g.estado().apagadas.contains(&det("velha0")));
 }
 
 #[test]
@@ -1013,4 +1014,102 @@ fn nenhum_card_leva_dado_sensivel_nem_mesmo_com_nomes_sujos() {
 #[allow(dead_code)]
 fn _o_plano_e_send(p: Box<dyn PlanoDoHub>) -> Box<dyn PlanoDoHub + Send> {
     p
+}
+
+// ------------------------------------------------ cards e detalhes fora da janela
+
+/// Uma ocorrência de abril (o ciclo 2026-03, 8 ciclos antes do corrente: fora da janela de ±6).
+fn linha_longe() -> sbf_hub::plano::LinhaDoHub {
+    linha_de_teste("longe", "Conta de abril", d("2026-04-05"), 7_000)
+}
+
+fn cenario_com_ocorrencia_longe() -> Cenario {
+    let mut c = Cenario::novo(MEIO_DIA);
+    c.plano.acrescentar(linha_longe());
+    c.ligar(SEGREDO);
+    c.esperar_tudo();
+    c
+}
+
+#[test]
+fn abrir_tela_acha_a_ocorrencia_de_qualquer_ciclo_so_pelo_id_sem_indice_em_memoria() {
+    let c = cenario_com_ocorrencia_longe();
+    let tela_id = id_da_tela_da_linha(&linha_longe());
+    assert!(tela_id.starts_with("oc-202603-"), "{tela_id}");
+    assert!(c.g.tela(&tela_id).is_none());
+    c.g.enfileirar(
+        "longe-1",
+        "ciclo-2026-11",
+        "abrir-tela",
+        &json!({"screenId": tela_id}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("longe-1")));
+    assert_eq!(c.g.resultado("longe-1").unwrap()["ok"], true);
+    assert_eq!(c.g.tela(&tela_id).unwrap()["title"], "Conta de abril");
+    // O id no formato antigo segue recusado com a mensagem de sempre.
+    c.g.enfileirar(
+        "longe-2",
+        "ciclo-2026-11",
+        "abrir-tela",
+        &json!({"screenId": "ocorrencia-longe"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("longe-2")));
+    assert_eq!(
+        c.g.resultado("longe-2").unwrap(),
+        json!({"ok": false, "message": "Não achei esta ocorrência; abra o ciclo de novo"})
+    );
+    // Um id do formato novo cuja ocorrência não existe: sai do ciclo.
+    let outra = id_da_tela_da_linha(&linha_de_teste("nao-existe", "x", d("2026-04-05"), 1));
+    c.g.enfileirar(
+        "longe-3",
+        "ciclo-2026-11",
+        "abrir-tela",
+        &json!({"screenId": outra}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("longe-3")));
+    assert_eq!(c.g.resultado("longe-3").unwrap()["ok"], false);
+}
+
+#[test]
+fn acao_de_um_card_fora_da_janela_republica_esse_card_depois_de_aplicar() {
+    let c = cenario_com_ocorrencia_longe();
+    let longe = ciclo_a(corrente(), -8);
+    let card = card_de(&longe);
+    assert_eq!(card, "ciclo-2026-03");
+    assert!(c.g.tela(&card).is_none(), "fora da janela");
+    // O Paguei do detalhe dessa ocorrência (o celular guardou a Tela antes de a ponte reiniciar).
+    let rev = c.plano.linha("longe").unwrap().revisao;
+    c.g.enfileirar(
+        "longe-paguei",
+        &id_da_tela_da_linha(&linha_longe()),
+        "paguei",
+        &json!({"ocorrencia": "longe", "revisao": rev, "valor": 7_000, "data": "2026-12-01"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("longe-paguei")));
+    assert_eq!(c.g.resultado("longe-paguei").unwrap()["ok"], true);
+    assert!(
+        c.g.esperar(3000, |e| e.telas.contains_key(&card)),
+        "o card do ciclo da ação devia ser republicado"
+    );
+    assert!(
+        c.g.tela(&card)
+            .unwrap()
+            .to_string()
+            .contains("Conta de abril")
+    );
+}
+
+#[test]
+fn apagar_e_so_arrumacao_um_403_no_delete_nao_impede_de_publicar_o_card() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    c.g.estado().delete_recusado = true;
+    c.relogio.avancar(1_000);
+    c.plano.remover("oc3");
+    assert!(
+        c.g.esperar(3000, |e| !e.telas["ciclo-2026-11"]
+            .to_string()
+            .contains("Internet")),
+        "o card sem a ocorrência que saiu devia ser publicado mesmo com o DELETE recusado"
+    );
 }

@@ -28,8 +28,8 @@ use crate::resumo::{EstadoDoResumo, Passo, decidir};
 use crate::telas::{
     ACAO_CARREGAR_CICLOS, Borda, CICLOS_POR_LADO, Carimbo, GRUPO_DOS_CICLOS, LugarNoCarrossel,
     MAXIMO_DE_DETALHES, TELA_PROPOSTAS, chave_de_conteudo, ciclo_a, ciclo_da_ordem, ciclo_da_tela,
-    ciclo_do_nome, id_da_tela_da_ocorrencia, id_da_tela_do_ciclo, ordem_do_ciclo,
-    tela_do_ciclo_com, tela_ocorrencia_com, tela_propostas,
+    ciclo_da_tela_da_ocorrencia, ciclo_do_nome, id_da_tela_da_linha, id_da_tela_do_ciclo,
+    ordem_do_ciclo, tela_do_ciclo_com, tela_ocorrencia_com, tela_propostas,
 };
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
@@ -754,6 +754,7 @@ impl Laco<'_> {
                 visao_corrente = Some(visao);
             }
         }
+        self.podar_janela();
         if completa {
             self.ultima_completa_ms = Some(agora);
             self.montar_limpeza();
@@ -779,7 +780,7 @@ impl Laco<'_> {
         let vivas: HashSet<String> = visao
             .linhas
             .iter()
-            .map(|l| id_da_tela_da_ocorrencia(&l.id))
+            .map(|l| id_da_tela_da_linha(l))
             .collect();
         let sumidas: Vec<String> = self
             .detalhes
@@ -795,7 +796,7 @@ impl Laco<'_> {
         // Detalhes: antes do card, para o toque num item nunca cair numa Tela que não existe.
         let mut protegidos: HashSet<String> = HashSet::new();
         for l in visao.linhas.iter().take(MAXIMO_DE_DETALHES) {
-            let tela_id = id_da_tela_da_ocorrencia(&l.id);
+            let tela_id = id_da_tela_da_linha(l);
             if e_corrente {
                 protegidos.insert(tela_id.clone());
             }
@@ -804,12 +805,18 @@ impl Laco<'_> {
             }
         }
         // O que estava no cache e já não existe neste ciclo sai.
+        // Apagar é só arrumação: um erro (inclusive 403/404) vai para o log e não impede de
+        // publicar o card.
         for t in sumidas {
-            self.apagar_do_cache(&t)?;
+            if self.apagar_do_cache(&t).is_err() {
+                self.ponte.evento("apagar_falhou");
+            }
         }
         if e_corrente {
             let atuais: HashSet<String> = self.protegidos_do_corrente(&protegidos);
-            self.aparar_detalhes(&atuais)?;
+            if self.aparar_detalhes(&atuais).is_err() {
+                self.ponte.evento("apagar_falhou");
+            }
         }
 
         let lugar = LugarNoCarrossel {
@@ -845,8 +852,9 @@ impl Laco<'_> {
             let mut tela = tela;
             tela["version"] = json!(self.proxima_versao());
             self.publicar_uma(&id, tela, &mut Some(chave))?;
+            // A âncora da poda do Gateway é a última página que ele ACEITOU.
+            self.ancora = ordem_do_ciclo(&ciclo);
         }
-        self.ancora = ordem_do_ciclo(&ciclo);
         Ok(())
     }
 
@@ -870,7 +878,7 @@ impl Laco<'_> {
         self.por_ocorrencia.retain(|_, c| *c != ciclo);
         for l in &visao.linhas {
             self.indice
-                .insert(id_da_tela_da_ocorrencia(&l.id), (l.id.clone(), ciclo));
+                .insert(id_da_tela_da_linha(l), (l.id.clone(), ciclo));
             self.por_ocorrencia.insert(l.id.clone(), ciclo);
         }
     }
@@ -884,7 +892,7 @@ impl Laco<'_> {
         tocar: bool,
     ) -> Result<(), ErroDoGateway> {
         let (agora, hoje) = self.agora_e_hoje();
-        let id = id_da_tela_da_ocorrencia(&l.id);
+        let id = id_da_tela_da_linha(l);
         let tela = tela_ocorrencia_com(
             l,
             painel,
@@ -1103,7 +1111,9 @@ impl Laco<'_> {
         if let Some(c) = ciclo_da_tela(&a.tela) {
             ciclos.push(c);
         }
-        if let Some((_, c)) = self.indice.get(&a.tela) {
+        if let Some(c) = ciclo_da_tela_da_ocorrencia(&a.tela) {
+            ciclos.push(c);
+        } else if let Some((_, c)) = self.indice.get(&a.tela) {
             ciclos.push(*c);
         }
         if let Some(c) = a
@@ -1125,6 +1135,14 @@ impl Laco<'_> {
         }
         for c in ciclos {
             let o = ordem_do_ciclo(&c);
+            // Um card fora da janela (depois de reiniciar a ponte, por exemplo) também é
+            // republicado depois da ação, se está dentro dos limites.
+            if self
+                .limites
+                .is_some_and(|l| c >= l.primeiro && c <= l.ultimo)
+            {
+                self.janela.entry(o).or_insert(c);
+            }
             self.sujos.insert(o);
             if e_ordem {
                 self.acompanhados.insert(o);
@@ -1269,17 +1287,29 @@ impl Laco<'_> {
                 mensagem: "Pronto".to_owned(),
             };
         }
-        let Some((ocorrencia, ciclo)) = self.indice.get(tela_id).cloned() else {
+        // O ciclo vem no próprio id: a ocorrência é achada lendo aquele ciclo, sem depender do
+        // que a ponte já publicou (o índice em memória some quando ela reinicia).
+        let Some(ciclo) = ciclo_da_tela_da_ocorrencia(tela_id) else {
             return Resposta {
                 ok: false,
                 mensagem: "Não achei esta ocorrência; abra o ciclo de novo".to_owned(),
             };
         };
+        if ciclo < limites.primeiro || ciclo > limites.ultimo {
+            return Resposta {
+                ok: false,
+                mensagem: "Este ciclo está fora do período".to_owned(),
+            };
+        }
         let Ok(visao) = self.plano.visao_do_ciclo(ciclo, hoje) else {
             return indisponivel();
         };
         self.indexar(&visao);
-        let Some(linha) = visao.linhas.iter().find(|l| l.id == ocorrencia) else {
+        let Some(linha) = visao
+            .linhas
+            .iter()
+            .find(|l| id_da_tela_da_linha(l) == tela_id)
+        else {
             return Resposta {
                 ok: false,
                 mensagem: "Esta ocorrência saiu do ciclo".to_owned(),
@@ -1290,7 +1320,7 @@ impl Laco<'_> {
         }
         let protegidos = self.protegidos_do_corrente(&HashSet::new());
         if self.aparar_detalhes(&protegidos).is_err() {
-            return falhou();
+            self.ponte.evento("apagar_falhou");
         }
         Resposta {
             ok: true,

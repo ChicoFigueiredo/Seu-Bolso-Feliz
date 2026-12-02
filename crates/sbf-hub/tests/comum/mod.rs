@@ -61,6 +61,8 @@ pub struct Estado {
     pub podadas: Vec<String>,
     /// Quantas páginas por grupo o Gateway guarda (0 = 60, o do contrato).
     pub maximo_por_grupo: usize,
+    /// O `DELETE` de Tela responde 403 (nada é apagado).
+    pub delete_recusado: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +245,9 @@ async fn apagar_tela(
     let mut e = s.lock().unwrap();
     if !autenticado(&mut e, &h) {
         return erro(401, "UNAUTHENTICATED", "token");
+    }
+    if e.delete_recusado {
+        return erro(403, "FORBIDDEN", "sem permissão");
     }
     if e.telas.remove(&tela_id).is_none() {
         return erro(404, "NOT_FOUND", "tela");
@@ -659,7 +664,7 @@ impl GatewayFalso {
         ciclos_em(&self.estado())
     }
 
-    /// Quantas Telas `ocorrencia-*` estão no Gateway.
+    /// Quantas Telas `oc-*` estão no Gateway.
     pub fn detalhes_publicados(&self) -> usize {
         detalhes_em(&self.estado())
     }
@@ -693,12 +698,9 @@ pub fn ciclos_em(e: &Estado) -> Vec<String> {
     v.into_iter().map(|(_, id)| id).collect()
 }
 
-/// Quantas Telas `ocorrencia-*` há em `e`.
+/// Quantas Telas `oc-*` há em `e`.
 pub fn detalhes_em(e: &Estado) -> usize {
-    e.telas
-        .keys()
-        .filter(|id| id.starts_with("ocorrencia-"))
-        .count()
+    e.telas.keys().filter(|id| id.starts_with("oc-")).count()
 }
 
 impl Drop for GatewayFalso {
