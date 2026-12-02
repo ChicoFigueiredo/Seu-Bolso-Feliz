@@ -1725,22 +1725,28 @@ fn ordem_de_um_ciclo_encerrado_paga_com_a_data_do_vencimento_e_o_prompt_diz_o_ci
 
 #[test]
 fn ordem_do_ciclo_de_hoje_ou_sem_ciclo_paga_com_o_dia_do_envio() {
-    let mut p = plano();
-    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
-    let oc = id_dez(&rec);
     let dia = Data {
         ano: 2027,
         mes: 1,
         dia: 10,
     };
-    // Sem ciclo: o ciclo de hoje (2026-12) e a de 05/12 entra como atrasada de antes.
-    let o = Ordem::nova("ordem-d", "Paguei a DigitalOcean", dia);
-    let prov = falso(vec![
-        chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
-        fim("pronto"),
-    ]);
-    rodar_no_ciclo(&mut p, &o, &prov).expect("resposta");
-    assert_eq!(pagamentos(&p, &oc)[0].data, dia);
+    // A de 25/12 é do ciclo 2026-12 (20/12 a 19/01), o de hoje.
+    for ciclo in [None, Some("2026-12")] {
+        let mut p = plano();
+        let rec = criar(&mut p, "DigitalOcean", Some(15_000), 25, Some("Casa"));
+        let oc = id_dez(&rec);
+        let mut o = Ordem::nova("ordem-d", "Paguei a DigitalOcean", dia);
+        o.ciclo = ciclo.and_then(|c| {
+            sbf_planejamento::Ciclo::do_nome(c, sbf_planejamento::DiaDeCorte::PADRAO)
+        });
+        let prov = falso(vec![
+            chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+            fim("pronto"),
+        ]);
+        let r = rodar_no_ciclo(&mut p, &o, &prov).expect("resposta");
+        assert_eq!(r.aplicadas.len(), 1, "{r:?}");
+        assert_eq!(pagamentos(&p, &oc)[0].data, dia, "{ciclo:?}");
+    }
 }
 
 #[test]

@@ -146,6 +146,9 @@ impl ProcessadorDoCofre {
     fn montar(&self, o: &OrdemDoHub) -> Ordem {
         let mut ordem = Ordem::nova(o.id.clone(), o.texto.clone(), o.dia_do_envio);
         ordem.ocorrencia.clone_from(&o.ocorrencia);
+        ordem.ciclo = o.ciclo.as_deref().and_then(|c| {
+            sbf_planejamento::Ciclo::do_nome(c, sbf_planejamento::DiaDeCorte::PADRAO)
+        });
         match &o.responde_a {
             // Resposta em texto livre: a pergunta vai como contexto, sem opção escolhida.
             Some((pergunta, opcao)) if opcao.is_empty() => {
@@ -454,6 +457,7 @@ impl ProcessadorDeOrdens for ProcessadorDoCofre {
         let centros = FerramentasSqlite::centros_em_uso(&plano).unwrap_or_default();
         let resultado = {
             let mut ferramentas = FerramentasSqlite::novo(&mut plano, centros)
+                .com_ciclo(ordem.ciclo)
                 .com_padroes(&mut padroes)
                 .com_ids_do_pix(&ids_do_pix);
             processar(&ordem, &mut ferramentas, &cadeia, &mut registro)
@@ -685,7 +689,7 @@ mod testes {
         fn ordem(&self, id: &str, texto: &str) -> Value {
             self.g.enfileirar_criada_em(
                 id,
-                "falta-pagar",
+                "ciclo-2026-11",
                 "ordem",
                 &json!({"query": texto}),
                 NOITE,
@@ -1238,6 +1242,7 @@ mod testes {
             texto: texto.to_owned(),
             dia_do_envio: DIA,
             ocorrencia: None,
+            ciclo: None,
         }
     }
 

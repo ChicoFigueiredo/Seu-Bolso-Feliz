@@ -11,6 +11,10 @@
 # chaveiro do SBF (`sbf hub credencial --stdin`), liga `hub.ativo` no worker.json, reinicia o
 # `sbf-worker.service` e mostra `sbf hub estado`.
 #
+# Cards por ciclo (2026-12-02): o manifesto pede Hub 0.14.0 e SDK 0.8.0 (`homeGroup`, `onDemand`); o
+# Gateway só o aceita depois de atualizado. Os escopos não mudam (`screens.publish` cobre o DELETE
+# de Tela de detalhe).
+#
 # Nenhum token, senha ou segredo é impresso nem vai a argv: o segredo anda por pipe até o chaveiro e
 # some da memória do script. Pode rodar de novo sem duplicar plugin nem credencial. Modelo:
 # ligar-hub-ia-monitor.sh. Para ver as Telas sem ligar nada: `sbf hub telas --inventario <cofre>`.

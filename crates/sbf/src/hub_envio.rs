@@ -464,13 +464,7 @@ mod testes {
         let ponte = Ponte::nova();
         let parar = Arc::new(AtomicBool::new(false));
         let d = |t: &str| Data::de_iso(t).expect("data");
-        let plano = PlanoFalso::novo(
-            d("2026-12-01"),
-            d("2026-11-20"),
-            d("2026-12-19"),
-            vec![],
-            vec![],
-        );
+        let plano = PlanoFalso::novo(d("2026-12-01"), vec![]);
         let recebedor = ajustar(RecebedorDoCofre::sem_chaveiro(cofre.clone()));
         let config = Config {
             base: g.url.clone(),
