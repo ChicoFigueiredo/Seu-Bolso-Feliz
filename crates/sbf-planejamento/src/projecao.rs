@@ -116,6 +116,7 @@ struct Decisoes {
     adiar: Option<Option<Data>>,
     dispensada: bool,
     valor_so_deste_mes: Option<crate::Centavos>,
+    centro_so_deste_mes: Option<String>,
 }
 
 fn decisoes(excecoes: &[&ExcecaoGravada]) -> Decisoes {
@@ -130,6 +131,7 @@ fn decisoes(excecoes: &[&ExcecaoGravada]) -> Decisoes {
             Excecao::PagoInformado { .. } => {}
             // Quem a usa é o Cálculo (a quantidade vai ao script); aqui não muda o estado.
             Excecao::QuantidadeSoDesteMes { .. } => {}
+            Excecao::CentroSoDesteMes { centro } => d.centro_so_deste_mes = Some(centro.clone()),
         }
     }
     d
@@ -329,7 +331,10 @@ fn ocorrencia_em(
         estado,
         parcela,
         conta: versao.conta.clone(),
-        centro: versao.centro.clone(),
+        centro: decisoes
+            .centro_so_deste_mes
+            .clone()
+            .or_else(|| versao.centro.clone()),
         fornecedor: versao.fornecedor.clone(),
         versao: versao.id.clone(),
         calculo: calculado.map(|k| CalculoDaOcorrencia {

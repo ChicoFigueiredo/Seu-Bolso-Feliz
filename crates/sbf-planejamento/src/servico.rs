@@ -289,6 +289,7 @@ fn recorrente_do_alvo(c: &Connection, alteracao: &Alteracao) -> Resultado<Option
             crate::AlvoDoDocumento::Ocorrencia { id } => id.recorrente.clone(),
         }),
         Alteracao::CriarRecorrente { .. }
+        | Alteracao::CriarComPagamento { .. }
         | Alteracao::CriarGrupo { .. }
         | Alteracao::DesvincularDocumento { .. }
         | Alteracao::MapearConta { .. }
@@ -316,7 +317,8 @@ fn inicio_da_simulacao(alteracao: &Alteracao, hoje: Data) -> Competencia {
             ocorrencia.competencia
         }
         Alteracao::Conciliar { conciliacao } => conciliacao.ocorrencia.competencia,
-        Alteracao::CriarRecorrente { recorrente, .. } => recorrente.primeira_versao.desde,
+        Alteracao::CriarRecorrente { recorrente, .. }
+        | Alteracao::CriarComPagamento { recorrente, .. } => recorrente.primeira_versao.desde,
         Alteracao::DefinirParametro { valor, .. } => valor.desde,
         Alteracao::AplicarModelo { valores, .. } => valores
             .iter()
@@ -698,7 +700,9 @@ impl Planejamento for PlanejamentoSqlite {
         )?;
         let recibo = aplicar_na(&tx, alteracao, &Autor::Usuario, &rfc3339(self.agora()))?;
         let alvo_depois = match alteracao {
-            Alteracao::CriarRecorrente { .. } => Some(recibo.alvo),
+            Alteracao::CriarRecorrente { .. } | Alteracao::CriarComPagamento { .. } => {
+                Some(recibo.alvo)
+            }
             _ => alvo,
         };
         let depois = fotografar(

@@ -914,6 +914,8 @@ impl PlanejamentoFicticio {
                 Excecao::PagoInformado { .. } => {}
                 // O conjunto fictício não tem modelos: não há cálculo a ajustar.
                 Excecao::QuantidadeSoDesteMes { .. } => {}
+                // O conjunto fictício não mostra o centro só de um mês.
+                Excecao::CentroSoDesteMes { .. } => {}
             }
         }
         let confirmadas: Vec<Centavos> = self
@@ -1585,6 +1587,7 @@ fn alvo_da(a: &Alteracao) -> Option<String> {
         Alteracao::Conciliar { conciliacao } => Some(conciliacao.ocorrencia.recorrente.clone()),
         Alteracao::Desconciliar { ocorrencia, .. } => Some(ocorrencia.recorrente.clone()),
         Alteracao::CriarRecorrente { .. }
+        | Alteracao::CriarComPagamento { .. }
         | Alteracao::DesfazerPagamento { .. }
         | Alteracao::DesfazerExcecao { .. }
         | Alteracao::CriarGrupo { .. }
@@ -1863,6 +1866,7 @@ impl PlanejamentoFicticio {
                     Excecao::ValorSoDesteMes { .. } => "Mudou o valor só deste mês de",
                     Excecao::PagoInformado { .. } => "Informou pagamento de",
                     Excecao::QuantidadeSoDesteMes { .. } => "Ajustou a quantidade de",
+                    Excecao::CentroSoDesteMes { .. } => "Mudou o centro só deste mês de",
                 };
                 Ok(self.registrar(
                     autor,
@@ -2178,6 +2182,9 @@ impl PlanejamentoFicticio {
                 assinatura,
                 versao_base,
             } => self.definir_assinatura(recorrente, assinatura, versao_base, autor, &alt),
+            Alteracao::CriarComPagamento { .. } => Err(ErroDoPlanejamento::Invalida(
+                "o conjunto fictício não cria compromisso avulso com pagamento".into(),
+            )),
             Alteracao::CriarModelo { .. }
             | Alteracao::NovaVersaoDoCalculo { .. }
             | Alteracao::AplicarModelo { .. }
