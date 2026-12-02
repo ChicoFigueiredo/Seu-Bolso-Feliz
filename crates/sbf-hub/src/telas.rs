@@ -1748,7 +1748,18 @@ mod testes {
         }
         assert_eq!(todos_os_ids.len(), 30, "a paga não entra no checklist");
         // O param `approve` de um checklist de 12 cabe nos 200 caracteres da ação.
-        assert!(12 * 14 + 11 <= 200);
+        let aprovados = checklists[0]
+            .get("groups")
+            .and_then(|g| g[0]["items"].as_array())
+            .map(|itens| {
+                itens
+                    .iter()
+                    .filter_map(|i| i["id"].as_str())
+                    .collect::<Vec<_>>()
+                    .join(",")
+            })
+            .unwrap();
+        assert!(aprovados.len() <= 200, "{}", aprovados.len());
         // O item volta com o prefixo do id e a revisão que a Tela mostrava.
         let l = &linhas[0];
         let item = id_do_item_marcavel(&l.id, &l.revisao);
