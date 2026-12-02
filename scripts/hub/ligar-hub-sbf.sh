@@ -4,8 +4,10 @@
 #   bash scripts/hub/ligar-hub-sbf.sh
 #
 # O que faz: lê na VPS (por SSH) o token de admin e a senha da Borda, entra no admin, publica o
-# manifesto do plugin (crates/sbf-hub/manifesto.json), fixa a gravidade máxima em "important", cria a
-# credencial M2M (só se a que está no chaveiro não valer), guarda o client_id e o segredo no
+# manifesto do plugin (crates/sbf-hub/manifesto.json), concede ao plugin as capacidades que o
+# manifesto pede (hoje `share.receive`, o comprovante compartilhado pelo celular), fixa a gravidade
+# máxima em "important", cria a credencial M2M (só se a que está no chaveiro não valer: uma
+# credencial sem `shares.consume` é trocada por uma nova), guarda o client_id e o segredo no
 # chaveiro do SBF (`sbf hub credencial --stdin`), liga `hub.ativo` no worker.json, reinicia o
 # `sbf-worker.service` e mostra `sbf hub estado`.
 #
@@ -21,11 +23,9 @@ HUB_SSH="${HUB_SSH:-root@ssh.chico-figueiredo.com.br}"
 UNIDADE="${UNIDADE:-sbf-worker.service}"
 RAIZ="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 MANIFESTO="${MANIFESTO:-$RAIZ/crates/sbf-hub/manifesto.json}"
-# Escopos da credencial M2M do plugin.
-#   F3 (ainda não): "shares.consume" no vetor abaixo e o grant "share.receive" do plugin, para o
-#   Envio de comprovantes pelo celular. Fica comentado até a fatia F3 chegar.
-SCOPES='["screens.publish","actions.consume","alerts.publish","alerts.resolve"]'
-# SCOPES='["screens.publish","actions.consume","alerts.publish","alerts.resolve","shares.consume"]'  # F3
+# Escopos da credencial M2M do plugin. `shares.consume` (F3) recebe o comprovante que o celular
+# compartilha e exige que o manifesto peça `share.receive` (o manifesto é publicado antes).
+SCOPES='["screens.publish","actions.consume","alerts.publish","alerts.resolve","shares.consume"]'
 
 passo() { printf '\n== %s\n' "$*"; }
 morrer() { printf '\nERRO: %s\n' "$*" >&2; exit 1; }
@@ -100,6 +100,13 @@ passo "Publicar o manifesto"
 api POST /admin/api/plugins -H 'content-type: application/json' --data-binary "@$MANIFESTO"
 exigir "manifesto" 200 201
 echo "ok: $PLUGIN $(campo .plugin.manifest.version) ($([[ $CODIGO == 201 ]] && echo criado || echo atualizado))"
+
+passo "Conceder as capacidades do manifesto (share.receive)"
+# Só o que o manifesto pede, e tudo concedido: o Gateway recusa capacidade que o manifesto não pediu.
+api PUT "/admin/api/plugins/$PLUGIN/grants" -H 'content-type: application/json' \
+  --data-binary "$(jq -c '{grants: ((.requestedCapabilities // []) | map({(.): "granted"}) | add // {})}' "$MANIFESTO")"
+exigir "grants" 200
+echo "ok: $(jq -r '(.requestedCapabilities // []) | join(" ")' "$MANIFESTO")"
 
 passo "Gravidade máxima: important"
 api POST "/admin/api/plugins/$PLUGIN/max-severity" -H 'content-type: application/json' --data-binary '{"maxSeverity":"important"}'
