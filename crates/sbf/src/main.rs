@@ -43,6 +43,7 @@ mod rag;
 mod reconhecer;
 mod regras;
 mod rita;
+mod rita_ordem;
 mod roteiros;
 mod script;
 mod servidor;

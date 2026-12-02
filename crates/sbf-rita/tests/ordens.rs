@@ -1223,3 +1223,32 @@ fn propor_padrao_sem_catalogo_recusa() {
     let (r, _) = rodar(&mut p, &ordem("cria um padrão"), &prov);
     assert!(r.expect("resposta").propostas.is_empty());
 }
+
+#[test]
+fn ca12_chave_pix_crua_no_nome_da_ocorrencia_nao_chega_ao_provedor() {
+    let mut p = plano();
+    let rec = criar(
+        &mut p,
+        "Fulano (PIX 12345678901)",
+        Some(15_000),
+        5,
+        Some("Centro 987654321"),
+    );
+    let oc = id_dez(&rec);
+    let prov = falso(vec![
+        chamadas(&[("buscar_compromisso", json!({"nome": "Fulano"}))]),
+        chamadas(&[("ver_ocorrencia", json!({"ocorrencia": oc}))]),
+        chamadas(&[("listar_ocorrencias", json!({}))]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &ordem("Paguei o Fulano, PIX 98765432100"), &prov);
+    r.expect("resposta");
+    let enviado = tudo_enviado(&prov.pedidos());
+    for numero in ["12345678901", "987654321", "98765432100"] {
+        assert!(!enviado.contains(numero), "vazou {numero}");
+    }
+    assert!(enviado.contains("Fulano"));
+    // O id da ocorrência (hexadecimal) e a data seguem inteiros, e o valor também.
+    assert!(enviado.contains(&oc), "o id da ocorrência foi mexido");
+    assert!(enviado.contains("2026-12-05") && enviado.contains("15000"));
+}

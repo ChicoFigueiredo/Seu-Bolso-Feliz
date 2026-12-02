@@ -39,6 +39,18 @@ static AGENCIA_CONTA: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{3,5}\s?/\s?\d
 /// Número de conta com dígito: `12345-6`.
 static CONTA_COM_DIGITO: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{5,12}-\d\b"));
 
+/// Datas (`2026-12-01`, `05/12/2026`): ficam, mesmo coladas a outros números.
+static DATA_ISO: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{4}-\d{2}-\d{2}\b"));
+static DATA_BR: LazyLock<Regex> = LazyLock::new(|| re(r"\b\d{1,2}/\d{1,2}/\d{2,4}\b"));
+/// Ids internos (`rec_0123456789abcdef`): hexadecimais podem ter nove dígitos seguidos por
+/// acaso e o modelo precisa devolvê-los inteiros.
+static ID_INTERNO: LazyLock<Regex> = LazyLock::new(|| re(r"\b[a-z]{2,5}_[0-9a-f]{16}\b"));
+/// Qualquer sequência de dígitos, com ou sem ponto, traço, barra ou espaço entre eles.
+static NUMERO_LONGO: LazyLock<Regex> = LazyLock::new(|| re(r"\d(?:[.\-/ ]?\d)*"));
+
+/// A partir de quantos dígitos um número é tratado como CPF, CNPJ, telefone ou conta.
+const DIGITOS_DO_NUMERO_LONGO: usize = 9;
+
 /// O que o provedor lê no lugar de cada dado.
 pub const CPF: &str = "[CPF]";
 pub const CNPJ_MASCARADO: &str = "[CNPJ]";
@@ -46,6 +58,53 @@ pub const CHAVE_PIX: &str = "[CHAVE-PIX]";
 pub const ID_PIX: &str = "[ID-PIX]";
 pub const CONTA_MASCARADA: &str = "[CONTA]";
 pub const AGENCIA_MASCARADA: &str = "[AGENCIA]";
+pub const NUMERO: &str = "[NUMERO]";
+
+const ABRE: char = '\u{E000}';
+const FECHA: char = '\u{E001}';
+
+/// Troca o que deve ficar por marcas que nenhuma outra regra toca; devolve o texto e o que foi
+/// guardado.
+fn proteger(texto: &str) -> (String, Vec<String>) {
+    let mut guardados: Vec<String> = Vec::new();
+    let mut t = texto.to_owned();
+    for padrao in [&*ID_INTERNO, &*DATA_ISO, &*DATA_BR] {
+        t = padrao
+            .replace_all(&t, |c: &Captures<'_>| {
+                guardados.push(c[0].to_owned());
+                format!("{ABRE}{}{FECHA}", guardados.len() - 1)
+            })
+            .into_owned();
+    }
+    (t, guardados)
+}
+
+fn restaurar(texto: &str, guardados: &[String]) -> String {
+    let mut t = texto.to_owned();
+    for (i, g) in guardados.iter().enumerate() {
+        t = t.replace(&format!("{ABRE}{i}{FECHA}"), g);
+    }
+    t
+}
+
+/// Qualquer número de nove dígitos ou mais, não importa a pontuação. Não toca em valores em
+/// reais (`1.234,56`: a vírgula com dois decimais denuncia) nem nos números curtos.
+fn trocar_numeros_longos(texto: &str) -> String {
+    let mut saida = String::with_capacity(texto.len());
+    let mut ultimo = 0;
+    for m in NUMERO_LONGO.find_iter(texto) {
+        saida.push_str(&texto[ultimo..m.start()]);
+        let digitos = m.as_str().chars().filter(char::is_ascii_digit).count();
+        if digitos >= DIGITOS_DO_NUMERO_LONGO && !eh_valor(texto, m.end()) {
+            saida.push_str(NUMERO);
+        } else {
+            saida.push_str(m.as_str());
+        }
+        ultimo = m.end();
+    }
+    saida.push_str(&texto[ultimo..]);
+    saida
+}
 
 /// Não troca o número que é um valor em reais ("conta 1.500,00"): a vírgula com dois dígitos
 /// logo depois o denuncia.
@@ -84,6 +143,12 @@ fn trocar(texto: &str, padrao: &Regex, mascara: &str) -> String {
 /// Mascara o texto livre (a ordem, o texto de um documento, a saída de uma ferramenta).
 #[must_use]
 pub fn mascarar(texto: &str) -> String {
+    let (protegido, guardados) = proteger(texto);
+    let t = mascarar_protegido(&protegido);
+    restaurar(&t, &guardados)
+}
+
+fn mascarar_protegido(texto: &str) -> String {
     // A ordem importa: o mais longo e o mais específico primeiro.
     let t = trocar(texto, &ID_DO_PIX, ID_PIX);
     let t = trocar(&t, &CHAVE_ALEATORIA, CHAVE_PIX);
@@ -95,7 +160,8 @@ pub fn mascarar(texto: &str) -> String {
     let t = trocar_com_rotulo(&t, &AGENCIA, AGENCIA_MASCARADA);
     let t = trocar_com_rotulo(&t, &CONTA, CONTA_MASCARADA);
     let t = trocar(&t, &AGENCIA_CONTA, CONTA_MASCARADA);
-    trocar(&t, &CONTA_COM_DIGITO, CONTA_MASCARADA)
+    let t = trocar(&t, &CONTA_COM_DIGITO, CONTA_MASCARADA);
+    trocar_numeros_longos(&t)
 }
 
 /// Mascara todo texto de um JSON (chaves ficam; só os valores de texto passam pela troca).
@@ -171,8 +237,33 @@ mod testes {
     }
 
     #[test]
+    fn numero_longo_sem_pontuacao_ou_com_qualquer_pontuacao() {
+        assert_eq!(mascarar("Fulano (PIX 12345678901)"), "Fulano (PIX [CPF])");
+        assert_eq!(mascarar("Beltrano 987654321"), "Beltrano [NUMERO]");
+        assert_eq!(mascarar("tel 31 98888 7777 ok"), "tel [NUMERO] ok");
+        assert_eq!(mascarar("ref 1234.5678/90"), "ref [NUMERO]");
+        assert_eq!(mascarar("pix 1234567890123456"), "pix [NUMERO]");
+    }
+
+    #[test]
+    fn valores_datas_ids_e_numeros_curtos_ficam() {
+        for t in [
+            "R$ 1.234,56",
+            "R$ 12.345.678,90",
+            "R$ 123.456.789,00",
+            "vence 2026-12-05 e 05/12/2026",
+            "2026-12-01 15000 centavos",
+            "rec_0123456789abcdef:2026-12",
+            "12345678",
+            "falta 15000 de 20000",
+        ] {
+            assert_eq!(mascarar(t), t, "{t}");
+        }
+    }
+
+    #[test]
     fn e_idempotente() {
-        let t = mascarar("cpf 123.456.789-09 e conta 56789-0, fulana@exemplo.com");
+        let t = mascarar("cpf 123.456.789-09 e conta 56789-0, fulana@exemplo.com, pix 12345678901");
         assert_eq!(mascarar(&t), t);
     }
 

@@ -145,3 +145,77 @@ impl CadeiaDeProvedores {
         Arc::clone(&self.cancelar)
     }
 }
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+    use crate::provedores::GuardaEmMemoria;
+
+    fn chaveiro() -> (tempfile::TempDir, Chaveiro) {
+        let pasta = tempfile::tempdir().expect("pasta");
+        let c = Chaveiro::abrir_com_chaveiro(
+            pasta.path(),
+            Arc::new(bancada_segredos::testes::ChaveiroEmMemoria::novo()),
+            bancada_segredos::ParametrosDeDerivacao::rapidos_para_testes(),
+        )
+        .expect("chaveiro");
+        (pasta, c)
+    }
+
+    #[test]
+    fn o_padrao_e_o_sonnet_da_anthropic() {
+        let c = ConfiguracaoDasOrdens::default();
+        assert_eq!(c.anthropic_modelo, "claude-sonnet-5-5");
+        assert!(!c.openrouter_modelo.is_empty());
+    }
+
+    #[test]
+    fn a_configuracao_das_ordens_fica_num_rotulo_proprio_do_chaveiro() {
+        let (_p, c) = chaveiro();
+        assert_eq!(
+            ConfiguracaoDasOrdens::ler(&c),
+            ConfiguracaoDasOrdens::default()
+        );
+        let nova = ConfiguracaoDasOrdens {
+            anthropic_modelo: "claude-sonnet-9".into(),
+            openrouter_modelo: "anthropic/outro".into(),
+        };
+        nova.gravar(&c).expect("gravar");
+        assert_eq!(ConfiguracaoDasOrdens::ler(&c), nova);
+        assert!(c.tem_chave_de_ia("rita-ordens-config"));
+        // A da Rita da janela não foi tocada.
+        assert!(!c.tem_chave_de_ia("rita-config"));
+        let vazio = ConfiguracaoDasOrdens {
+            anthropic_modelo: " ".into(),
+            ..ConfiguracaoDasOrdens::default()
+        };
+        assert!(vazio.gravar(&c).is_err());
+    }
+
+    #[test]
+    fn a_cadeia_so_tem_os_provedores_com_chave_e_anthropic_vem_primeiro() {
+        let guarda = Arc::new(GuardaEmMemoria::default());
+        let dyn_guarda: Arc<dyn GuardaDeProvedores> = guarda.clone();
+        let config = ConfiguracaoDasOrdens::default();
+        assert!(CadeiaDeProvedores::do_chaveiro(&dyn_guarda, &config).is_err());
+
+        guarda
+            .guardar_chave("openrouter", Segredo::novo("sk-or-ficticia"))
+            .expect("guardar");
+        let so_openrouter = CadeiaDeProvedores::do_chaveiro(&dyn_guarda, &config).expect("cadeia");
+        assert_eq!(so_openrouter.elos().len(), 1);
+        assert_eq!(
+            so_openrouter.elos()[0].endereco(),
+            "https://openrouter.ai/api/v1"
+        );
+
+        guarda
+            .guardar_chave("anthropic", Segredo::novo("sk-ant-ficticia"))
+            .expect("guardar");
+        let cadeia = CadeiaDeProvedores::do_chaveiro(&dyn_guarda, &config).expect("cadeia");
+        assert_eq!(cadeia.elos().len(), 2);
+        assert_eq!(cadeia.elos()[0].endereco(), "https://api.anthropic.com/v1");
+        assert_eq!(cadeia.elos()[0].modelo(), "claude-sonnet-5-5");
+        assert_eq!(cadeia.elos()[1].endereco(), "https://openrouter.ai/api/v1");
+    }
+}
