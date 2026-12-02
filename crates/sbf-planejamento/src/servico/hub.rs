@@ -580,26 +580,30 @@ impl PlanejamentoSqlite {
         })
     }
 
-    /// Até onde os ciclos têm o que mostrar: do primeiro (o início do acompanhamento ou a
-    /// primeira competência de algum compromisso) ao último do horizonte de projeção (360
+    /// Até onde os ciclos têm o que mostrar: do primeiro (o da menor data entre a primeira
+    /// competência de algum compromisso e o início do acompanhamento) ao último do horizonte de projeção (360
     /// meses a partir do ciclo de `hoje`).
     ///
     /// # Errors
     /// Falha do SQLite.
     pub fn limites_dos_ciclos(&self, hoje: Data) -> Resultado<LimitesDosCiclos> {
         let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
-        let primeira_data = match self.inicio_do_acompanhamento()? {
-            Some(d) => Some(d),
-            None => self
-                .recorrentes(false)?
-                .iter()
-                .filter_map(|r| r.versoes.first().map(|v| v.desde))
-                .min()
-                .map(|c| Data {
-                    ano: c.ano,
-                    mes: c.mes,
-                    dia: 1,
-                }),
+        let primeira_competencia = self
+            .recorrentes(false)?
+            .iter()
+            .filter_map(|r| r.versoes.first().map(|v| v.desde))
+            .min()
+            .map(|c| Data {
+                ano: c.ano,
+                mes: c.mes,
+                dia: 1,
+            });
+        // O início do acompanhamento só amplia a janela: antes dele os cards existem para
+        // reconstruir o passado (nada vira atrasada lá), então o primeiro ciclo é o da menor
+        // data entre a primeira competência e o início.
+        let primeira_data = match (primeira_competencia, self.inicio_do_acompanhamento()?) {
+            (Some(c), Some(i)) => Some(c.min(i)),
+            (c, i) => c.or(i),
         };
         let primeiro = primeira_data
             .map_or(corrente, |d| Ciclo::da_data(d, DiaDeCorte::PADRAO))
