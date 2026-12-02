@@ -288,7 +288,11 @@ impl PlanoDoHub for PlanoFalso {
                 de_fora += 1;
                 continue;
             }
-            let valor = l.falta;
+            let valor = crate::telas::valor_a_informar(l);
+            if valor <= 0 {
+                de_fora += 1;
+                continue;
+            }
             l.pagamentos.push(PagamentoDoHub {
                 id: format!("pg{numero}"),
                 valor,

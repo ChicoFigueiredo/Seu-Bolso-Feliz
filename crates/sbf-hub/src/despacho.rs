@@ -280,7 +280,9 @@ pub fn despachar(
             if itens.is_empty() {
                 return Resposta::nao("Marque o que foi pago");
             }
-            let hoje = dia_de(agora_ms);
+            // O "hoje" é o dia em que o celular criou a ação (nunca depois de agora): se o
+            // computador a atende depois da virada do ciclo, a data e o ciclo são os do toque.
+            let hoje = dia_de(a.criada_em_ms.map_or(agora_ms, |c| c.min(agora_ms)));
             let Ok(visao) = plano.visao_do_ciclo(ciclo, hoje) else {
                 return indisponivel();
             };
@@ -807,6 +809,32 @@ mod testes {
             r
         );
         assert_eq!(p.efeitos(), 1);
+    }
+
+    #[test]
+    fn paguei_marcados_usa_o_dia_em_que_a_acao_foi_criada_no_celular() {
+        let p = plano();
+        let mut usado = p.clone();
+        let item = item_de(&p, "oc1");
+        // Criada em 19/12 (último dia do ciclo 2026-11), atendida em 22/12, depois da virada.
+        let mut a = marcados(&p, "m5", &[&item]);
+        a.criada_em_ms = Some(1_797_692_400_000);
+        let r = despachar(&mut usado, &a, 1_797_944_400_000);
+        assert!(r.ok, "{r:?}");
+        let l = p.linha("oc1").unwrap();
+        assert_eq!(
+            l.pagamentos[0].data,
+            d("2026-12-19"),
+            "o dia do toque, não o do processamento"
+        );
+        // Criada "no futuro" (relógio do celular adiantado): vale agora.
+        let q = plano();
+        let mut usado2 = q.clone();
+        let item2 = item_de(&q, "oc1");
+        let mut b = marcados(&q, "m6", &[&item2]);
+        b.criada_em_ms = Some(AGORA + 5 * 86_400_000);
+        assert!(despachar(&mut usado2, &b, AGORA).ok);
+        assert_eq!(q.linha("oc1").unwrap().pagamentos[0].data, d("2026-12-01"));
     }
 
     #[test]
