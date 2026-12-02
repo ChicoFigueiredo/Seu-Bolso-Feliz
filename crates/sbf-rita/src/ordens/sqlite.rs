@@ -21,8 +21,7 @@ use serde_json::Value;
 
 use crate::ordens::ferramentas::{
     AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
-    CompromissoAchado, EscopoDoCentro, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao,
-    PistaDoDocumento, Proposto,
+    CompromissoAchado, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao, PistaDoDocumento, Proposto,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
@@ -498,7 +497,6 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         ordem_id: &str,
         ocorrencia: &str,
         centro: &str,
-        escopo: EscopoDoCentro,
     ) -> Result<Proposto, String> {
         let id = Self::id_de(ocorrencia)?;
         let centro = self.centro_canonico(centro)?;
@@ -510,22 +508,9 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         let atual = versao_vigente(&rec, id.competencia)
             .or_else(|| rec.versoes.first())
             .and_then(|v| v.centro.clone());
-        let (escopo_do_plano, onde) = match escopo {
-            EscopoDoCentro::SoAOcorrencia => (
-                Escopo::SoEsteMes(id.competencia),
-                "só esta ocorrência".to_owned(),
-            ),
-            EscopoDoCentro::DaquiParaAFrente => (
-                Escopo::DaquiEmDiante(id.competencia),
-                format!(
-                    "desta ocorrência em diante (a partir de {})",
-                    id.competencia
-                ),
-            ),
-        };
         let alt = Alteracao::Editar {
             recorrente: rec.id.clone(),
-            escopo: escopo_do_plano,
+            escopo: Escopo::SoEsteMes(id.competencia),
             mudanca: MudancaDeVersao {
                 centro: Some(Some(centro.clone())),
                 ..MudancaDeVersao::default()
@@ -533,7 +518,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             versao_base: rec.versao_do_registro,
         };
         let descricao = format!(
-            "Mudar o centro de {} ({}) de {} para {centro}, {onde}.",
+            "Mudar o centro de {} ({}) de {} para {centro}, só esta ocorrência.",
             rec.nome,
             id.competencia,
             atual.as_deref().unwrap_or("sem centro"),

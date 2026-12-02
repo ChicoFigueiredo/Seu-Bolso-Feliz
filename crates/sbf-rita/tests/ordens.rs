@@ -269,14 +269,20 @@ fn ca01_aprovar_a_proposta_de_centro_so_muda_a_ocorrencia() {
 }
 
 #[test]
-fn ca01_daqui_para_a_frente_so_quando_pedido() {
+fn r11_o_centro_muda_so_a_ocorrencia_e_daqui_para_a_frente_nao_existe() {
     let mut p = plano();
     let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
     let oc = id_dez(&rec);
+    // O modelo tenta `daqui_para_a_frente`: a ferramenta recusa e nada é proposto; a segunda
+    // chamada, sem escopo, propõe só a ocorrência.
     let prov = falso(vec![
         chamadas(&[(
             "propor_mudanca_de_centro",
             json!({"ocorrencia": oc, "centro": "LG", "escopo": "daqui_para_a_frente"}),
+        )]),
+        chamadas(&[(
+            "propor_mudanca_de_centro",
+            json!({"ocorrencia": oc, "centro": "LG"}),
         )]),
         fim("ok"),
     ]);
@@ -286,11 +292,14 @@ fn ca01_daqui_para_a_frente_so_quando_pedido() {
         &prov,
     );
     let r = r.expect("resposta");
-    assert!(r.propostas[0].descricao.contains("em diante"));
+    assert_eq!(r.propostas.len(), 1, "só a segunda chamada propõe");
+    assert!(r.propostas[0].descricao.contains("só esta ocorrência"));
+    assert!(!r.propostas[0].descricao.contains("em diante"));
     p.confirmar_proposta(&r.propostas[0].proposta_id)
         .expect("aprovar");
     let dez = p.proximas(&rec, comp(2026, 12), 2, DIA).expect("proximas");
-    assert_eq!(dez[1].centro.as_deref(), Some("LG"));
+    assert_eq!(dez[0].centro.as_deref(), Some("LG"));
+    assert_eq!(dez[1].centro.as_deref(), Some("Casa"), "janeiro não mudou");
 }
 
 // ------------------------------------------------------------------ F2-CA-02
@@ -511,10 +520,9 @@ impl FerramentasDaOrdem for Espiao<'_> {
         a: &str,
         b: &str,
         c: &str,
-        d: sbf_rita::ordens::EscopoDoCentro,
     ) -> Result<sbf_rita::ordens::Proposto, String> {
         self.escritas.push("propor_mudanca_de_centro");
-        self.dentro.propor_mudanca_de_centro(a, b, c, d)
+        self.dentro.propor_mudanca_de_centro(a, b, c)
     }
     fn propor_padrao(
         &mut self,

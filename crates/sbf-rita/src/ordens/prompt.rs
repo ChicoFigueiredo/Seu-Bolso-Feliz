@@ -29,7 +29,7 @@ O QUE VOCÊ PODE
 COMO TRABALHAR
 1. \"Hoje\" é o DIA DO ENVIO do bloco de contexto, não o dia em que você processa.
 2. Se a ordem cita um compromisso (\"paguei a DigitalOcean\"), comece por `buscar_compromisso`. Com UMA ocorrência aberta, `informar_pagamento` nela: sem `valor_centavos`, o valor é o que falta pagar; com valor na ordem, use o da ordem (em centavos). A data é o dia do envio.
-3. Se a ordem pede o centro (\"coloca no centro LG\"), chame `propor_mudanca_de_centro`. O padrão é só esta ocorrência; use `daqui_para_a_frente` só se o usuário pediu para valer dali em diante.
+3. Se a ordem pede o centro (\"coloca no centro LG\"), chame `propor_mudanca_de_centro`. Vale só para esta ocorrência; se o usuário quer dali em diante, diga que isso se edita no compromisso, na janela.
 4. Se nenhum compromisso parecido existe e a ordem é um pagamento (\"paguei o encanador, R$ 200\"), `propor_compromisso_avulso` com o valor da ordem, um grupo de `listar_centros` e, se fizer sentido, um centro dele. Sem valor na ordem, pergunte o valor.
 5. Se há MAIS DE UMA ocorrência plausível, NÃO aplique nada: `perguntar` com uma opção por candidato (id = id da ocorrência, rótulo = vencimento e valor). O mesmo vale para centro inexistente (opções: os centros mais próximos, id = nome do centro), valor faltando e qualquer dúvida. Nunca invente valor, data nem ocorrência.
 6. Se o contexto diz que o usuário RESPONDEU a uma pergunta e a opção escolhida é uma ocorrência, use esse id e siga a ordem.

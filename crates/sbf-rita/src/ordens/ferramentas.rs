@@ -147,15 +147,6 @@ pub struct PedidoDePadrao<'a> {
     pub pistas: &'a [PistaDoDocumento],
 }
 
-/// Onde a mudança de centro vale (R11 da spec 18: o padrão é só a ocorrência).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EscopoDoCentro {
-    /// Só esta ocorrência (vira exceção do mês).
-    SoAOcorrencia,
-    /// Esta ocorrência e as seguintes (versão nova do compromisso).
-    DaquiParaAFrente,
-}
-
 /// Um compromisso avulso que a ordem pede (D20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NovoAvulso {
@@ -261,7 +252,8 @@ pub trait FerramentasDaOrdem {
         dia: Data,
     ) -> Result<Proposto, String>;
 
-    /// PROPÕE: mudar o centro de uma ocorrência.
+    /// PROPÕE: mudar o centro de uma ocorrência. Vale só para ela (exceção do mês): "daqui para
+    /// a frente" é edição do compromisso, na janela (R11 da spec 18).
     ///
     /// # Errors
     /// Centro inexistente, ocorrência inexistente.
@@ -270,7 +262,6 @@ pub trait FerramentasDaOrdem {
         ordem_id: &str,
         ocorrencia: &str,
         centro: &str,
-        escopo: EscopoDoCentro,
     ) -> Result<Proposto, String>;
 
     /// PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa). Quem não tem catálogo
@@ -433,12 +424,11 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
         ),
         ferramenta(
             "propor_mudanca_de_centro",
-            "PROPÕE (nada vale até o usuário aprovar): mudar o centro de uma ocorrência. O padrão é só esta ocorrência; use `daqui_para_a_frente` só se o usuário pediu para valer dali em diante. O centro precisa existir (`listar_centros`); se não existir, pergunte.",
+            "PROPÕE (nada vale até o usuário aprovar): mudar o centro de uma ocorrência, só dela (para valer dali em diante o usuário edita o compromisso na janela). O centro precisa existir (`listar_centros`); se não existir, pergunte.",
             objeto(
                 &json!({
                     "ocorrencia": ocorrencia,
-                    "centro": {"type": "string"},
-                    "escopo": {"type": "string", "enum": ["so_a_ocorrencia", "daqui_para_a_frente"]}
+                    "centro": {"type": "string"}
                 }),
                 &["ocorrencia", "centro"],
             ),

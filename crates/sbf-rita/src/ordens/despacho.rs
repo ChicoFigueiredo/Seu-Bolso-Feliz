@@ -15,7 +15,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ordens::ferramentas::{
-    AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, EscopoDoCentro, FERRAMENTAS_DA_ORDEM,
+    AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, FERRAMENTAS_DA_ORDEM,
     FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PistaDoDocumento,
 };
 use crate::ordens::formato::{dia, reais};
@@ -580,13 +580,9 @@ impl<'a> Despacho<'a> {
     fn propor_centro(&mut self, args: &Value) -> Result<Saida, String> {
         let id = texto_do(args, "ocorrencia")?;
         let centro = texto_do(args, "centro")?;
-        let escopo = match args.get("escopo").and_then(Value::as_str) {
-            None | Some("so_a_ocorrencia") => EscopoDoCentro::SoAOcorrencia,
-            Some("daqui_para_a_frente") => EscopoDoCentro::DaquiParaAFrente,
-            Some(_) => {
-                return Err("`escopo` deve ser so_a_ocorrencia ou daqui_para_a_frente".to_owned());
-            }
-        };
+        if args.get("escopo").is_some() {
+            return Err("não existe `escopo`: o centro muda só nesta ocorrência. Para valer dali em diante, o usuário edita o compromisso na janela. Nada foi proposto.".to_owned());
+        }
         if let Err(s) = self.conferir_ambiguidade(&id) {
             return Ok(s);
         }
@@ -613,9 +609,9 @@ impl<'a> Despacho<'a> {
                 recusada: false,
             });
         };
-        let p =
-            self.ferramentas
-                .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico, escopo)?;
+        let p = self
+            .ferramentas
+            .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico)?;
         let sugeridos = self.sugeridos(&[("centro", Some(&canonico))]);
         Ok(self.registrar_proposta(p.proposta_id, p.descricao, sugeridos))
     }
