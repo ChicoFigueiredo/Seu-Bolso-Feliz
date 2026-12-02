@@ -306,8 +306,9 @@ impl PlanejamentoSqlite {
     /// `acao_id`, e só se a ocorrência ainda é a da Tela.
     ///
     /// Com a ocorrência Conciliada nada é desfeito (F1-CA-11): grava um item de Para resolver,
-    /// "o banco diz que pagou" (um só enquanto aberto), e devolve
-    /// `Recusada { Conciliada }`.
+    /// "o banco diz que pagou" (um só enquanto aberto), e devolve `Recusada { Conciliada }`. Aí
+    /// `pagamento_id` pode vir vazio (conciliada sem pagamento informado). Fora da conciliada,
+    /// vazio é `PagamentoNaoEncontrado`.
     ///
     /// # Errors
     /// Falha do SQLite (nada foi gravado) ou alteração inválida.
@@ -335,16 +336,19 @@ impl PlanejamentoSqlite {
         if revisao_da_ocorrencia(&atual) != revisao_esperada {
             return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
         }
+        // "Não paguei" de uma conciliada chega sem pagamento (o banco pagou; não há o que
+        // desfazer): vazio só vale para abrir o item de Para resolver.
+        let conciliada = atual.estado == EstadoDaOcorrencia::Conciliada;
         let existe = banco::existe(
             &tx,
             "SELECT 1 FROM pagamento_informado
              WHERE id = ?1 AND ocorrencia = ?2 AND desfeito = 0",
             params![pagamento_id, ocorrencia.to_string()],
         )?;
-        if !existe {
+        if !existe && !(conciliada && pagamento_id.is_empty()) {
             return Ok(recusada(MotivoDaRecusa::PagamentoNaoEncontrado));
         }
-        if atual.estado == EstadoDaOcorrencia::Conciliada {
+        if conciliada {
             let aberto = banco::existe(
                 &tx,
                 "SELECT 1 FROM para_resolver

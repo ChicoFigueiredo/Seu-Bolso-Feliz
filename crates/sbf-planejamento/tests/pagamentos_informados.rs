@@ -850,6 +850,38 @@ fn ca_11_nao_paguei_com_conciliada_nao_desfaz_e_abre_para_resolver() {
     assert_eq!(s.para_resolver().expect("para resolver").len(), 1);
 }
 
+#[test]
+fn nao_paguei_sem_pagamento_numa_conciliada_abre_para_resolver_e_nas_outras_nao_acha() {
+    let mut s = servico();
+    let id = criar(&mut s, "Aluguel", 100_000, 16);
+    let o = oc(&id, comp(2026, 11));
+    // Sem pagamento informado e ainda não conciliada: não há o que desfazer.
+    assert_eq!(
+        nao_paguei(&mut s, "acao-0", &o, ""),
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::PagamentoNaoEncontrado
+        }
+    );
+    assert!(s.para_resolver().expect("para resolver").is_empty());
+
+    // Só o banco diz que pagou (nenhum pagamento informado): o "Não paguei" da Tela chega
+    // sem pagamento e abre o item de Para resolver.
+    conciliar(&mut s, &o, 100_000, "pluggy:txn_b");
+    let r = nao_paguei(&mut s, "acao-1", &o, "");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::Conciliada
+        }
+    );
+    let itens = s.para_resolver().expect("para resolver");
+    assert_eq!(itens.len(), 1);
+    assert_eq!(itens[0].motivo, "o banco diz que pagou");
+    // Tocar de novo não abre outro item.
+    nao_paguei(&mut s, "acao-2", &o, "");
+    assert_eq!(s.para_resolver().expect("para resolver").len(), 1);
+}
+
 // ---------------------------------------------------------------------- F1-CA-12
 
 #[test]
