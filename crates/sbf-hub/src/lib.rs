@@ -19,13 +19,17 @@
 //! Privacidade (D10): nenhuma Tela, alerta ou log leva CPF, CNPJ, conta, chave nem ID do Pix.
 
 pub mod cliente;
+pub mod despacho;
 pub mod falso;
 pub mod formato;
 pub mod manifesto;
 pub mod plano;
+pub mod ponte;
+pub mod resumo;
 pub mod telas;
 
 pub use plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
     MotivoDaRecusa, PagamentoDoHub, PlanoDoHub, ProvaDoHub, ResultadoDaAcao, VisaoDoCiclo,
 };
+pub use ponte::{Config, Credenciais, EstadoDaPonte, Ponte, Relogio, RelogioDoSistema};

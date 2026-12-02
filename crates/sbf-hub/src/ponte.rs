@@ -1,0 +1,496 @@
+//! A ponte rodando: uma thread que publica as Telas, busca as ações do celular (long-poll),
+//! publica o resumo das 8h e anda com recuo exponencial quando a rede cai.
+//!
+//! Só conexões de saída. O estado é observável ([`Ponte::estado`]) e o log sai por eventos curtos
+//! de rótulo fixo ([`Ponte::colher_eventos`]): nunca valor, nome, token nem texto de resposta.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+pub use crate::cliente::Credenciais;
+use crate::cliente::{ClienteHub, ErroDoGateway};
+use crate::despacho::{Resposta, despachar};
+use crate::formato::{dia_de, hora_de};
+use crate::manifesto::ID_DO_PLUGIN;
+use crate::plano::{PlanoDoHub, VisaoDoCiclo};
+use crate::resumo::{EstadoDoResumo, Passo, decidir};
+use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_ciclo};
+
+/// O relógio da ponte (instante Unix em milissegundos). Injetado nos testes.
+pub trait Relogio: Send + Sync {
+    /// Agora, em ms.
+    fn agora_ms(&self) -> i64;
+}
+
+/// O relógio do sistema.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct RelogioDoSistema;
+
+impl Relogio for RelogioDoSistema {
+    fn agora_ms(&self) -> i64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(0))
+    }
+}
+
+/// Como a ponte se comporta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Config {
+    /// O endereço do Gateway (https).
+    pub base: String,
+    /// O id do plugin.
+    pub plugin: String,
+    /// Quanto o long-poll espera no Gateway (máximo 30 000).
+    pub espera_ms: u64,
+    /// De quanto em quanto tempo a Tela inicial é republicada só para a hora de leitura andar.
+    pub republicar_ms: i64,
+    /// O primeiro recuo depois de uma falha de rede.
+    pub recuo_inicial_ms: u64,
+    /// O teto do recuo.
+    pub recuo_maximo_ms: u64,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            base: "https://hub.chicofigueiredo.com.br".to_owned(),
+            plugin: ID_DO_PLUGIN.to_owned(),
+            espera_ms: 30_000,
+            republicar_ms: 15 * 60_000,
+            recuo_inicial_ms: 1_000,
+            recuo_maximo_ms: 60_000,
+        }
+    }
+}
+
+/// O estado da conexão, como a janela mostra em Conexões.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "situacao", rename_all = "snake_case")]
+pub enum EstadoDaPonte {
+    /// `hub.ativo` desligado (ou sem credencial): nenhuma conexão aberta.
+    #[default]
+    Desligada,
+    /// Abrindo a conexão.
+    Conectando,
+    /// Funcionando.
+    Conectada {
+        /// Quando a última Tela foi publicada (ms Unix).
+        ultima_tela_em: Option<i64>,
+        /// Quantas ações do celular foram aplicadas desde que a ponte subiu.
+        acoes_aplicadas: u64,
+    },
+    /// Fora do ar. `motivo` é uma frase fixa, sem conteúdo.
+    Desconectada {
+        /// Por quê.
+        motivo: String,
+    },
+}
+
+const MOTIVO_SEM_REDE: &str = "sem conexão com o Gateway";
+const MOTIVO_CREDENCIAL: &str = "credencial recusada";
+const MOTIVO_AUTORIZACAO: &str = "o Gateway não autorizou o plugin";
+
+/// A ponte: o estado observável e a fila de eventos do log. Clonar dá outra mão no mesmo estado.
+#[derive(Debug, Clone, Default)]
+pub struct Ponte {
+    estado: Arc<Mutex<EstadoDaPonte>>,
+    eventos: Arc<Mutex<Vec<&'static str>>>,
+}
+
+fn travar<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// O que fazer depois de uma falha.
+enum Rumo {
+    /// Segue o laço.
+    Seguir,
+    /// Espera o recuo e tenta de novo.
+    Recuar,
+    /// Para para sempre (credencial).
+    Sair,
+}
+
+struct Laco<'a> {
+    ponte: &'a Ponte,
+    cfg: Config,
+    cliente: ClienteHub,
+    plano: Box<dyn PlanoDoHub>,
+    relogio: &'a dyn Relogio,
+    parar: &'a AtomicBool,
+    versao: i64,
+    /// Por Tela: a chave do conteúdo publicado e quando.
+    publicadas: HashMap<String, (String, i64)>,
+    icone_ok: bool,
+    resumo: EstadoDoResumo,
+    pendentes: Vec<(String, Resposta)>,
+    acoes_aplicadas: u64,
+    ultima_tela_em: Option<i64>,
+    falhas: u32,
+}
+
+impl Ponte {
+    /// Uma ponte nova, `Desligada`.
+    #[must_use]
+    pub fn nova() -> Self {
+        Self::default()
+    }
+
+    /// O estado agora.
+    #[must_use]
+    pub fn estado(&self) -> EstadoDaPonte {
+        travar(&self.estado).clone()
+    }
+
+    /// Marca a ponte como desligada (o worker chama quando `hub.ativo` está desligado).
+    pub fn desligar(&self) {
+        *travar(&self.estado) = EstadoDaPonte::Desligada;
+    }
+
+    /// Os eventos de log desde a última chamada (rótulos fixos, sem conteúdo).
+    #[must_use]
+    pub fn colher_eventos(&self) -> Vec<&'static str> {
+        std::mem::take(&mut *travar(&self.eventos))
+    }
+
+    fn evento(&self, rotulo: &'static str) {
+        let mut e = travar(&self.eventos);
+        if e.len() < 200 {
+            e.push(rotulo);
+        }
+    }
+
+    fn mudar(&self, novo: EstadoDaPonte) {
+        *travar(&self.estado) = novo;
+    }
+
+    /// Roda a ponte até `parar` virar `true` ou a credencial ser recusada. Bloqueia: chame de uma
+    /// thread própria (o laço do worker anda de 1 em 1 s e não pode esperar o long-poll).
+    pub fn rodar(
+        &self,
+        config: Config,
+        credenciais: Credenciais,
+        plano: Box<dyn PlanoDoHub>,
+        relogio: &dyn Relogio,
+        parar: &AtomicBool,
+    ) {
+        self.mudar(EstadoDaPonte::Conectando);
+        self.evento("conectando");
+        let folga = Duration::from_secs(15);
+        let cliente = match ClienteHub::novo(&config.base, &config.plugin, credenciais, folga) {
+            Ok(c) => c,
+            Err(_) => {
+                self.mudar(EstadoDaPonte::Desconectada {
+                    motivo: "endereço do Gateway inválido".to_owned(),
+                });
+                self.evento("endereco_invalido");
+                return;
+            }
+        };
+        let mut laco = Laco {
+            ponte: self,
+            cfg: config,
+            cliente,
+            plano,
+            relogio,
+            parar,
+            versao: 0,
+            publicadas: HashMap::new(),
+            icone_ok: false,
+            resumo: EstadoDoResumo::default(),
+            pendentes: Vec::new(),
+            acoes_aplicadas: 0,
+            ultima_tela_em: None,
+            falhas: 0,
+        };
+        laco.rodar();
+    }
+}
+
+impl Laco<'_> {
+    fn parado(&self) -> bool {
+        self.parar.load(Ordering::Relaxed)
+    }
+
+    fn dormir(&self, ms: u64) {
+        let mut falta = ms;
+        while falta > 0 && !self.parado() {
+            let fatia = falta.min(50);
+            std::thread::sleep(Duration::from_millis(fatia));
+            falta -= fatia;
+        }
+    }
+
+    fn proxima_versao(&mut self) -> i64 {
+        self.versao = (self.versao + 1).max(self.relogio.agora_ms());
+        self.versao
+    }
+
+    fn conectada(&mut self) {
+        if self.falhas > 0 {
+            self.ponte.evento("reconectada");
+        }
+        self.falhas = 0;
+        self.ponte.mudar(EstadoDaPonte::Conectada {
+            ultima_tela_em: self.ultima_tela_em,
+            acoes_aplicadas: self.acoes_aplicadas,
+        });
+    }
+
+    fn rodar(&mut self) {
+        while !self.parado() {
+            match self.manutencao() {
+                Ok(()) => {}
+                Err(e) => match self.tratar(&e, false) {
+                    Rumo::Sair => return,
+                    Rumo::Recuar => {
+                        self.recuar();
+                        continue;
+                    }
+                    Rumo::Seguir => {}
+                },
+            }
+            if self.parado() {
+                break;
+            }
+            match self.buscar_acao() {
+                Ok(()) => self.conectada(),
+                Err(e) => match self.tratar(&e, true) {
+                    Rumo::Sair => return,
+                    Rumo::Recuar | Rumo::Seguir => self.recuar(),
+                },
+            }
+        }
+    }
+
+    fn tratar(&mut self, e: &ErroDoGateway, no_poll: bool) -> Rumo {
+        match e {
+            ErroDoGateway::CredencialRecusada => {
+                self.ponte.mudar(EstadoDaPonte::Desconectada {
+                    motivo: MOTIVO_CREDENCIAL.to_owned(),
+                });
+                self.ponte.evento("credencial_recusada");
+                Rumo::Sair
+            }
+            ErroDoGateway::NaoAutorizado => {
+                self.ponte.mudar(EstadoDaPonte::Desconectada {
+                    motivo: MOTIVO_AUTORIZACAO.to_owned(),
+                });
+                self.ponte.evento("nao_autorizado");
+                Rumo::Sair
+            }
+            e if e.transitorio() => {
+                self.ponte.mudar(EstadoDaPonte::Desconectada {
+                    motivo: MOTIVO_SEM_REDE.to_owned(),
+                });
+                self.ponte.evento("sem_conexao");
+                Rumo::Recuar
+            }
+            _ => {
+                self.ponte.evento("gateway_recusou");
+                if no_poll { Rumo::Recuar } else { Rumo::Seguir }
+            }
+        }
+    }
+
+    fn recuar(&mut self) {
+        self.falhas = self.falhas.saturating_add(1);
+        let passo = self.falhas.saturating_sub(1).min(16);
+        let ms = self
+            .cfg
+            .recuo_inicial_ms
+            .saturating_mul(1u64 << passo)
+            .min(self.cfg.recuo_maximo_ms);
+        self.dormir(ms);
+    }
+
+    /// Ícone, Telas e resumo.
+    fn manutencao(&mut self) -> Result<(), ErroDoGateway> {
+        if !self.icone_ok {
+            let v = self.proxima_versao();
+            self.cliente.publicar_icone(v)?;
+            self.icone_ok = true;
+            self.ponte.evento("icone_publicado");
+            self.conectada();
+        }
+        self.reenviar_resultados();
+        let agora = self.relogio.agora_ms();
+        let hoje = dia_de(agora);
+        let visao = match self.plano.visao(hoje) {
+            Ok(v) => v,
+            Err(_) => {
+                self.ponte.evento("plano_indisponivel");
+                return Ok(());
+            }
+        };
+        self.publicar_telas(&visao)?;
+        self.passo_do_resumo(&visao)
+    }
+
+    /// Publica o que mudou desde a última vez (e a inicial a cada `republicar_ms`, para a hora de
+    /// leitura andar).
+    fn publicar_telas(&mut self, visao: &VisaoDoCiclo) -> Result<(), ErroDoGateway> {
+        let agora = self.relogio.agora_ms();
+        let hoje = dia_de(agora);
+        let telas = telas_do_ciclo(
+            visao,
+            hoje,
+            Carimbo {
+                versao: 1,
+                agora_ms: agora,
+            },
+        );
+        let vivas: HashSet<&str> = telas.iter().map(|(id, _)| id.as_str()).collect();
+
+        // O que saiu do ciclo vira uma Tela sem ação (o Gateway não apaga).
+        let saidas: Vec<String> = self
+            .publicadas
+            .keys()
+            .filter(|id| !vivas.contains(id.as_str()) && !id.is_empty())
+            .cloned()
+            .collect();
+        for id in saidas {
+            let versao = self.proxima_versao();
+            let tela = tela_encerrada(
+                &id,
+                Carimbo {
+                    versao,
+                    agora_ms: agora,
+                },
+            );
+            self.publicar_uma(&id, tela, &mut None)?;
+            self.publicadas.remove(&id);
+        }
+
+        for (id, tela) in telas {
+            let chave = chave_de_conteudo(&tela);
+            let vencida = |anterior: &(String, i64)| {
+                id == TELA_INICIAL && agora - anterior.1 >= self.cfg.republicar_ms
+            };
+            let precisa = match self.publicadas.get(&id) {
+                None => true,
+                Some(a) => a.0 != chave || vencida(a),
+            };
+            if !precisa {
+                continue;
+            }
+            let mut tela = tela;
+            tela["version"] = json!(self.proxima_versao());
+            self.publicar_uma(&id, tela, &mut Some(chave))?;
+        }
+        Ok(())
+    }
+
+    /// Um `PUT`, com uma repetição se o Gateway disser que a versão é velha.
+    fn publicar_uma(
+        &mut self,
+        id: &str,
+        mut tela: serde_json::Value,
+        chave: &mut Option<String>,
+    ) -> Result<(), ErroDoGateway> {
+        let resultado = match self.cliente.publicar_tela(&tela) {
+            Err(ErroDoGateway::VersaoVelha(conhecida)) => {
+                self.ponte.evento("versao_velha");
+                self.versao = self.versao.max(conhecida.unwrap_or(0));
+                tela["version"] = json!(self.proxima_versao());
+                self.cliente.publicar_tela(&tela)
+            }
+            outro => outro,
+        };
+        resultado?;
+        let agora = self.relogio.agora_ms();
+        self.ultima_tela_em = Some(agora);
+        if let Some(c) = chave.take() {
+            self.publicadas.insert(id.to_owned(), (c, agora));
+        }
+        self.ponte.evento("tela_publicada");
+        self.conectada();
+        Ok(())
+    }
+
+    fn passo_do_resumo(&mut self, visao: &VisaoDoCiclo) -> Result<(), ErroDoGateway> {
+        let agora = self.relogio.agora_ms();
+        let hoje = dia_de(agora);
+        match decidir(visao, hoje, hora_de(agora), &self.resumo) {
+            Passo::Nada => {}
+            Passo::Publicar(evento) => match self.cliente.publicar_alerta(&evento) {
+                Ok(id) => {
+                    self.resumo = EstadoDoResumo {
+                        dia_publicado: Some(hoje),
+                        alerta_id: Some(id),
+                        resolvido: false,
+                    };
+                    self.ponte.evento("resumo_publicado");
+                }
+                Err(ErroDoGateway::JaResolvido) => {
+                    self.resumo = EstadoDoResumo {
+                        dia_publicado: Some(hoje),
+                        alerta_id: None,
+                        resolvido: true,
+                    };
+                }
+                Err(e) => return Err(e),
+            },
+            Passo::Resolver(id) => match self.cliente.resolver_alerta(&id) {
+                Ok(()) | Err(ErroDoGateway::NaoEncontrado) => {
+                    self.resumo.resolvido = true;
+                    self.ponte.evento("resumo_resolvido");
+                }
+                Err(e) => return Err(e),
+            },
+        }
+        Ok(())
+    }
+
+    /// Long-poll de uma ação; aplica, republica as Telas e responde.
+    fn buscar_acao(&mut self) -> Result<(), ErroDoGateway> {
+        let Some(acao) = self.cliente.proxima_acao(self.cfg.espera_ms)? else {
+            return Ok(());
+        };
+        let resposta = despachar(self.plano.as_mut(), &acao);
+        if resposta.ok {
+            self.acoes_aplicadas += 1;
+            self.ponte.evento("acao_aplicada");
+        } else {
+            self.ponte.evento("acao_recusada");
+        }
+        // As Telas primeiro: quando o celular lê o resultado, a Tela já é a nova.
+        let hoje = dia_de(self.relogio.agora_ms());
+        if let Ok(visao) = self.plano.visao(hoje) {
+            if let Err(e) = self.publicar_telas(&visao)
+                && !e.transitorio()
+            {
+                self.ponte.evento("gateway_recusou");
+            }
+            let _ = self.passo_do_resumo(&visao);
+        }
+        self.responder(acao.id, resposta);
+        Ok(())
+    }
+
+    fn responder(&mut self, id: String, r: Resposta) {
+        match self.cliente.responder(&id, r.ok, &r.mensagem) {
+            Ok(()) => {}
+            Err(e) if e.transitorio() => {
+                if self.pendentes.len() < 50 {
+                    self.pendentes.push((id, r));
+                }
+                self.ponte.evento("resultado_adiado");
+            }
+            Err(_) => self.ponte.evento("resultado_recusado"),
+        }
+    }
+
+    fn reenviar_resultados(&mut self) {
+        let fila = std::mem::take(&mut self.pendentes);
+        for (id, r) in fila {
+            self.responder(id, r);
+        }
+    }
+}

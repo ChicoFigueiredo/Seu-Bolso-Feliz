@@ -113,6 +113,13 @@ impl PlanoFalso {
             .cloned()
     }
 
+    /// Tira a ocorrência `id` do plano (saiu do ciclo).
+    pub fn remover(&self, id: &str) {
+        let mut d = self.dentro();
+        d.linhas.retain(|l| l.id != id);
+        d.atrasadas.retain(|l| l.id != id);
+    }
+
     /// Muda o "hoje" do plano.
     pub fn definir_hoje(&self, hoje: Data) {
         self.dentro().hoje = hoje;
@@ -269,5 +276,33 @@ fn recusa(motivo: MotivoDaRecusa) -> ResultadoDaAcao {
     ResultadoDaAcao::Recusada {
         motivo,
         mensagem: String::new(),
+    }
+}
+
+/// Um relógio que o teste move à mão (ms Unix).
+#[derive(Debug, Clone)]
+pub struct RelogioFalso(Arc<std::sync::atomic::AtomicI64>);
+
+impl RelogioFalso {
+    /// Um relógio parado em `ms`.
+    #[must_use]
+    pub fn em(ms: i64) -> Self {
+        Self(Arc::new(std::sync::atomic::AtomicI64::new(ms)))
+    }
+
+    /// Põe o relógio em `ms`.
+    pub fn definir(&self, ms: i64) {
+        self.0.store(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// Anda `ms` para a frente.
+    pub fn avancar(&self, ms: i64) {
+        self.0.fetch_add(ms, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl crate::ponte::Relogio for RelogioFalso {
+    fn agora_ms(&self) -> i64 {
+        self.0.load(std::sync::atomic::Ordering::SeqCst)
     }
 }
