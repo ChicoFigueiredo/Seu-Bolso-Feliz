@@ -8,6 +8,7 @@
 //! |---|---|
 //! | [`plano`] | o trait e os tipos que o adaptador do planejamento implementa |
 //! | [`falso`] | um plano em memória para testes |
+//! | [`privacidade`] | a máscara de texto livre (CPF, telefone, e-mail, chave e ID do Pix) |
 //! | [`formato`] | "R$ 1.234,56", datas e horas de São Paulo, instantes |
 //! | [`telas`] | as Telas (JSON do contrato do SDK 0.7), funções puras |
 //! | [`manifesto`] | o manifesto do plugin e o ícone |
@@ -25,6 +26,7 @@ pub mod formato;
 pub mod manifesto;
 pub mod plano;
 pub mod ponte;
+pub mod privacidade;
 pub mod resumo;
 pub mod telas;
 

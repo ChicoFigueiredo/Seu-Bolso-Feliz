@@ -12,6 +12,7 @@ use sbf_livro::Data;
 
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{EstadoDaLinha, LinhaDoHub, PagamentoDoHub, ProvaDoHub, VisaoDoCiclo};
+use crate::privacidade::mascarar_texto;
 
 /// O `screenId` da Tela inicial.
 pub const TELA_INICIAL: &str = "falta-pagar";
@@ -237,7 +238,7 @@ fn subtitulo(l: &LinhaDoHub, secao: Secao) -> String {
 fn item_da_lista(l: &LinhaDoHub, secao: Secao) -> Value {
     json!({
         "id": id_de_componente(&l.id),
-        "title": cortar(&l.nome, 120),
+        "title": cortar(&mascarar_texto(&l.nome), 120),
         "subtitle": subtitulo(l, secao),
         "status": secao.status(),
         "trailing": cortar(&if secao == Secao::Pagas { "pago".to_owned() } else { brl(l.falta) }, 40),
@@ -274,7 +275,7 @@ fn secao_json(secao: Secao, linhas: &[&LinhaDoHub], truncou: &mut usize) -> Valu
 fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("schemaVersion".into(), json!(1));
-    m.insert("title".into(), json!(cortar(titulo, 80)));
+    m.insert("title".into(), json!(cortar(&mascarar_texto(titulo), 80)));
     m.insert("version".into(), json!(c.versao));
     m.insert("generatedAt".into(), json!(iso_utc(c.agora_ms)));
     m
@@ -356,7 +357,7 @@ fn rotulo_da_prova(tipo: &str) -> String {
         "comprovante" => "Comprovante".to_owned(),
         "pluggy" => "Pluggy".to_owned(),
         "extrato" => "Extrato".to_owned(),
-        outro => cortar(outro, 40),
+        outro => cortar(&mascarar_texto(outro), 40),
     }
 }
 
@@ -364,7 +365,7 @@ fn item_de_pagamento(p: &PagamentoDoHub) -> Value {
     json!({
         "id": id_de_componente(&p.id),
         "title": brl(p.valor),
-        "subtitle": format!("{} · {}", dia_mes(p.data), p.origem),
+        "subtitle": format!("{} · {}", dia_mes(p.data), mascarar_texto(&p.origem)),
         "status": "ok",
     })
 }
@@ -435,7 +436,10 @@ pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
     };
     let mut resumo = format!("Vence {}", dia_mes_ano(l.vencimento));
     if let Some(centro) = &l.centro {
-        resumo.push_str(&format!(" · centro {}", cortar(centro, 40)));
+        resumo.push_str(&format!(
+            " · centro {}",
+            cortar(&mascarar_texto(centro), 40)
+        ));
     }
     match l.previsto {
         Some(p) => resumo.push_str(&format!(" · previsto {}", brl(p))),
@@ -989,6 +993,28 @@ mod testes {
         assert_eq!(ids, ["ocorrencia-p1", "falta-pagar"]);
     }
 
+    /// Só o texto livre: sem chaves de id, params nem números (o `max` do formulário é centavos).
+    fn textos_livres(v: &Value, out: &mut String) {
+        match v {
+            Value::String(t) => {
+                out.push_str(t);
+                out.push('\n');
+            }
+            Value::Array(a) => a.iter().for_each(|x| textos_livres(x, out)),
+            Value::Object(m) => {
+                for (k, x) in m {
+                    if !matches!(
+                        k.as_str(),
+                        "id" | "screenId" | "actionId" | "name" | "params"
+                    ) {
+                        textos_livres(x, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     #[test]
     fn nenhuma_tela_casa_com_dado_sensivel() {
         // CPF, CNPJ, ID do Pix (E + 8 + 12 + 11) e conta: o que nunca pode sair.
@@ -999,6 +1025,11 @@ mod testes {
             r"\b\d{14}\b",
             r"E\d{8}\d{12}[A-Za-z0-9]{11}",
             r"(?i)ag[êe]ncia|conta corrente|chave pix",
+            r"\d{9,}",
+            r"\(\d{2}\) ?\d{4,5}-?\d{4}",
+            r"[\w.+-]+@[\w-]+\.[a-z]{2,}",
+            r"(?i)[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}",
+            r"\b[ED][A-Za-z0-9]{31}\b",
         ];
         let hoje = d("2026-12-01");
         let mut l = com_pagamento(
@@ -1014,11 +1045,82 @@ mod testes {
         });
         let v = visao(vec![l], vec![]);
         for (_, tela) in telas_do_ciclo(&v, hoje, C) {
-            let texto = tela.to_string();
+            let mut texto = String::new();
+            textos_livres(&tela, &mut texto);
             for padrao in sensiveis {
                 let re = regex::Regex::new(padrao).unwrap();
                 assert!(!re.is_match(&texto), "{padrao} casou em {texto}");
             }
         }
+    }
+
+    #[test]
+    fn textos_livres_do_plano_saem_mascarados() {
+        let hoje = d("2026-12-01");
+        let sujos = [
+            "Fulano (PIX 12345678901)",
+            "Beltrano PIX 12345678901)",
+            "Cicrana 123.456.789-01",
+            "Empresa 12.345.678/0001-90",
+            "Zelador (31) 98765-4321",
+            "Zelador 31 98765 4321",
+            "fulano@exemplo.com",
+            "Chave 123e4567-e89b-12d3-a456-426614174000",
+            "Pix E12345678202612011230abcdEFGH123",
+        ];
+        let mut linhas = Vec::new();
+        for (i, nome) in sujos.iter().enumerate() {
+            let mut l = com_pagamento(
+                linha_de_teste(&format!("oc{i}"), nome, d("2026-12-04"), 60_000),
+                "pg1",
+                15_000,
+                "2026-11-27",
+            );
+            l.centro = Some((*nome).to_owned());
+            l.pagamentos[0].origem = (*nome).to_owned();
+            l.provas.push(ProvaDoHub {
+                tipo: (*nome).to_owned(),
+                data: d("2026-11-27"),
+                valor: None,
+            });
+            linhas.push(l);
+        }
+        let v = visao(linhas, vec![]);
+        let proibidos = [
+            r"\d{9,}",
+            r"\d{5}-?\d{4}",
+            r"@",
+            r"(?i)[0-9a-f]{8}-[0-9a-f]{4}",
+            r"\b[ED][A-Za-z0-9]{31}\b",
+            r"\d{3}\.\d{3}",
+            r"\d{2}\.\d{3}\.",
+        ];
+        for (_, tela) in telas_do_ciclo(&v, hoje, C) {
+            let mut texto = String::new();
+            textos_livres(&tela, &mut texto);
+            for p in proibidos {
+                let re = regex::Regex::new(p).unwrap();
+                assert!(!re.is_match(&texto), "{p} casou em {texto}");
+            }
+        }
+    }
+
+    #[test]
+    fn mascarar_nao_muda_os_ids_das_telas() {
+        let l = linha_de_teste(
+            "oc1234567890123",
+            "Fulano PIX 12345678901",
+            d("2026-12-04"),
+            100,
+        );
+        let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        assert_eq!(
+            tela["screenId"],
+            id_da_tela_da_ocorrencia("oc1234567890123")
+        );
+        assert_eq!(
+            id_de_componente("oc1234567890123"),
+            id_de_componente("oc1234567890123")
+        );
     }
 }

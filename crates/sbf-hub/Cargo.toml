@@ -12,6 +12,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
+regex = { workspace = true }
 base64 = "0.22"
 zeroize = { workspace = true }
 # O mesmo reqwest do resto do workspace, na variante síncrona: a ponte roda numa thread própria.
@@ -21,7 +22,6 @@ reqwest = { version = "0.12", default-features = false, features = ["blocking", 
 axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
 tempfile = { workspace = true }
-regex = { workspace = true }
 jsonschema = { version = "0.30", default-features = false }
 
 [lints]

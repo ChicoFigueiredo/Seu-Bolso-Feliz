@@ -12,6 +12,7 @@ use crate::formato::{brl, cortar};
 use crate::plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeInformar, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao,
 };
+use crate::privacidade::mascarar_texto;
 
 /// O `actionId` do formulário Paguei.
 pub const ACAO_PAGUEI: &str = "paguei";
@@ -33,14 +34,14 @@ impl Resposta {
     fn sim(m: impl Into<String>) -> Self {
         Self {
             ok: true,
-            mensagem: cortar(&m.into(), 200),
+            mensagem: cortar(&mascarar_texto(&m.into()), 200),
         }
     }
 
     fn nao(m: impl Into<String>) -> Self {
         Self {
             ok: false,
-            mensagem: cortar(&m.into(), 200),
+            mensagem: cortar(&mascarar_texto(&m.into()), 200),
         }
     }
 }
@@ -328,5 +329,11 @@ mod testes {
         let r = despachar(&mut usado, &paguei(&p, "a1", 100, "2026-12-01"));
         assert!(!r.ok);
         assert!(r.mensagem.contains("tente de novo"));
+    }
+
+    #[test]
+    fn mensagem_do_plano_sai_mascarada() {
+        let r = Resposta::nao("Recusado para Fulano PIX 12345678901) fulano@exemplo.com");
+        assert_eq!(r.mensagem, "Recusado para Fulano PIX •••) •••");
     }
 }
