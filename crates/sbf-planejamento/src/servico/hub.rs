@@ -138,19 +138,23 @@ pub struct VisaoDoPlano {
 }
 
 /// A revisão de uma ocorrência: 12 hexadecimais do sha256 de previsto, vencimento, estado,
-/// soma informada e conciliado. Muda quando qualquer um deles muda; o Hub a leva na ação e o
-/// SBF recusa a ação se a ocorrência já é outra (F1-CA-14).
+/// soma informada, conciliado, centro, grupo e a versão vigente (o que as exceções de centro e
+/// de valor e as versões novas mexem). Muda quando qualquer um deles muda; o Hub a leva na ação
+/// e o SBF recusa a ação se a ocorrência já é outra (F1-CA-14, F2-CA-05).
 #[must_use]
 pub fn revisao_da_ocorrencia(o: &Ocorrencia) -> String {
     let valor = |v: Option<Centavos>| v.map_or_else(|| "-".to_owned(), |c| c.0.to_string());
     let estado = serde_json::to_string(&o.estado).unwrap_or_default();
     let texto = format!(
-        "previsto={}|vencimento={}|estado={}|informado={}|conciliado={}",
+        "previsto={}|vencimento={}|estado={}|informado={}|conciliado={}|centro={}|grupo={}|versao={}",
         valor(o.previsto),
         o.vencimento,
         estado,
         valor(o.pago_informado),
         valor(o.conciliado),
+        o.centro.as_deref().unwrap_or("-"),
+        o.grupo,
+        o.versao,
     );
     Sha256::digest(texto.as_bytes())
         .iter()
