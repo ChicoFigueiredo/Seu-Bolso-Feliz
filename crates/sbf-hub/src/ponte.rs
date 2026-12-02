@@ -777,11 +777,7 @@ impl Laco<'_> {
         let ciclo = visao.ciclo;
         // O que o cache tem deste ciclo e a visão nova já não tem (a ocorrência saiu): lido ANTES
         // de reindexar.
-        let vivas: HashSet<String> = visao
-            .linhas
-            .iter()
-            .map(|l| id_da_tela_da_linha(l))
-            .collect();
+        let vivas: HashSet<String> = visao.linhas.iter().map(id_da_tela_da_linha).collect();
         let sumidas: Vec<String> = self
             .detalhes
             .iter()
