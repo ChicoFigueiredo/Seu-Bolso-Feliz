@@ -126,7 +126,8 @@ fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, hoje: Data) -> bool {
         Filtro::APagar => matches!(o.estado, Prevista | Adiada | Parcial | EmAtraso),
         Filtro::EmAtraso => o.devida_vencida(hoje),
         Filtro::Pagos => matches!(o.estado, PagoInformado | Conciliada),
-        Filtro::SemComprovante => o.pago_informado.is_some() && o.conciliado.is_none(),
+        // Informado e ainda sem o banco cobrir (D7: o que está a conferir).
+        Filtro::SemComprovante => o.a_conferir().0 > 0,
         Filtro::SemValor => o.previsto.is_none(),
         Filtro::PausadosECancelados => false,
     }

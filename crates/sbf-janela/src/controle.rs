@@ -367,13 +367,13 @@ pub fn vencimento(o: &Ocorrencia) -> VencimentoVm {
     }
 }
 
-/// O que falta pagar: `None` quando não há como dizer (sem valor) ou não é devido.
+/// O que falta pagar: `None` quando não é devido (suspensa ou dispensada). A conta é a do
+/// motor (D7): `max(0, previsto − max(informado, conciliado))`, uma regra só.
 pub fn falta(o: &Ocorrencia) -> Option<Centavos> {
     if suprimida(o.estado) || o.estado == EstadoDaOcorrencia::Dispensada {
         return None;
     }
-    let previsto = o.previsto?;
-    Some((previsto - o.conciliado.or(o.pago_informado).unwrap_or_default()).ou_zero())
+    o.falta()
 }
 
 /// O dinheiro, ou "sem valor" (nunca zero).
@@ -404,6 +404,8 @@ pub struct Subtotais {
     pub pago_informado: Centavos,
     pub conciliado: Centavos,
     pub falta: Centavos,
+    /// Do pago informado, quanto ainda espera o banco (D7): "R$ X informados, a conferir".
+    pub a_conferir: Centavos,
     pub sem_valor: u32,
 }
 
@@ -426,6 +428,7 @@ impl Subtotais {
         self.pago_informado += o.pago_informado.unwrap_or_default();
         self.conciliado += o.conciliado.unwrap_or_default();
         self.falta += falta(o).unwrap_or_default();
+        self.a_conferir += o.a_conferir();
     }
 
     pub fn somar(&mut self, outro: &Subtotais) {
@@ -438,6 +441,7 @@ impl Subtotais {
         self.pago_informado += outro.pago_informado;
         self.conciliado += outro.conciliado;
         self.falta += outro.falta;
+        self.a_conferir += outro.a_conferir;
         self.sem_valor += outro.sem_valor;
     }
 
@@ -911,9 +915,9 @@ pub const ACOES_DO_CONTROLE: [DefinicaoDoControle; 18] = [
     DefinicaoDoControle {
         id: AcaoDoControle::InformarPago,
         codigo: "controle.informar-pago",
-        rotulo: "Informar pago",
+        rotulo: "Informar pagamento",
         icone: "payments",
-        dica: "Registra o que você pagou; a conciliação com o banco vem à parte",
+        dica: "Soma um pagamento ao que você já informou; a conciliação com o banco vem à parte",
         grupo: "Linha",
         atalho: at(true, true, false, Key::G),
         keytip: "G",
@@ -1421,21 +1425,19 @@ pub fn montar_alteracao(
         Formulario::InformarPago { valor, data } => {
             let v = Centavos(
                 crate::janela::centavos_de(valor)
-                    .filter(|v| *v >= 0)
-                    .ok_or("Valor inválido (use 312,44).")?,
+                    .filter(|v| *v > 0)
+                    .ok_or("Valor inválido: use um valor maior que zero (312,44).")?,
             );
-            let d = if data.trim().is_empty() {
-                None
-            } else {
-                Some(
-                    crate::janela::data_iso(data.trim())
-                        .and_then(|d| Data::de_iso(&d))
-                        .ok_or("Data inválida (use dd/mm/aaaa).")?,
-                )
-            };
-            Ok(Alteracao::Excecao {
+            let d = crate::janela::data_iso(data.trim())
+                .and_then(|d| Data::de_iso(&d))
+                .ok_or("Data inválida (use dd/mm/aaaa).")?;
+            Ok(Alteracao::InformarPagamento {
                 ocorrencia: alvo.ocorrencia.clone().ok_or("Escolha uma linha.")?,
-                excecao: Excecao::PagoInformado { valor: v, data: d },
+                valor: v,
+                data: d,
+                prova: None,
+                ordem: None,
+                origem: sbf_planejamento::OrigemDoPagamento::Manual,
             })
         }
         Formulario::Excluir { motivo, confirmou } => {
@@ -1656,7 +1658,7 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
                 }
                 Excecao::PagoInformado { valor, .. } => {
                     format!(
-                        "Informar {} pagos em \u{201c}{n}\u{201d} ({mes}).",
+                        "Pago informado (legado) de {} em \u{201c}{n}\u{201d} ({mes}).",
                         reais(*valor)
                     )
                 }
@@ -1668,6 +1670,15 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
             }
         }
         Alteracao::DesfazerExcecao { .. } => "Desfazer uma exceção.".into(),
+        Alteracao::InformarPagamento {
+            ocorrencia, valor, ..
+        } => format!(
+            "Informar um pagamento de {} em \u{201c}{}\u{201d} ({}).",
+            reais(*valor),
+            nome(&ocorrencia.recorrente),
+            competencia_texto(ocorrencia.competencia)
+        ),
+        Alteracao::DesfazerPagamento { .. } => "Desfazer um pagamento informado.".into(),
         Alteracao::Conciliar { conciliacao } => format!(
             "{} a conciliação de \u{201c}{}\u{201d} ({}) com {}.",
             if conciliacao.confirmada {
@@ -2130,6 +2141,36 @@ mod testes {
     }
 
     #[test]
+    fn falta_e_a_conferir_do_totalizador_seguem_a_regra_do_motor() {
+        // D7: informado 100 e conciliado 40, previsto 100: falta 0 e 60 a conferir; a janela
+        // não tem conta própria.
+        let n = Navegador::novo(hoje());
+        let c = controle_do(&n);
+        let mut o = c
+            .linhas
+            .iter()
+            .find(|o| o.previsto.is_some() && o.natureza == Natureza::Saida)
+            .expect("saída com valor")
+            .clone();
+        let previsto = o.previsto.expect("previsto").0;
+        o.estado = EstadoDaOcorrencia::PagoInformado;
+        o.pago_informado = Some(Centavos(previsto));
+        o.conciliado = Some(Centavos(previsto * 2 / 5));
+        assert_eq!(falta(&o), o.falta());
+        assert_eq!(falta(&o), Some(Centavos(0)));
+        let mut t = Subtotais::default();
+        t.somar_linha(&o);
+        assert_eq!(t.falta, Centavos(0));
+        assert_eq!(t.a_conferir, o.a_conferir());
+        assert_eq!(t.a_conferir, Centavos(previsto - previsto * 2 / 5));
+        // Só conciliado: falta o resto, nada a conferir.
+        o.pago_informado = None;
+        o.estado = EstadoDaOcorrencia::Parcial;
+        assert_eq!(falta(&o), Some(Centavos(previsto - previsto * 2 / 5)));
+        assert_eq!(o.a_conferir(), Centavos(0));
+    }
+
+    #[test]
     fn vencimento_mostra_as_duas_datas_do_salario() {
         let n = Navegador::novo(hoje());
         let c = controle_do(&n);
@@ -2516,14 +2557,28 @@ mod testes {
         .unwrap();
         assert!(matches!(
             a,
-            Alteracao::Excecao {
-                excecao: Excecao::PagoInformado {
-                    valor: Centavos(11_990),
-                    data: Some(_)
-                },
+            Alteracao::InformarPagamento {
+                valor: Centavos(11_990),
+                origem: sbf_planejamento::OrigemDoPagamento::Manual,
                 ..
             }
         ));
+        // Valor zero, negativo e data vazia não viram pagamento.
+        for (v, d) in [("0", "15/11/2026"), ("-5", "15/11/2026"), ("10", "")] {
+            assert!(
+                montar_alteracao(
+                    &alvo(),
+                    comp,
+                    &Formulario::InformarPago {
+                        valor: v.into(),
+                        data: d.into(),
+                    },
+                    &atual(),
+                )
+                .is_err(),
+                "{v}/{d}"
+            );
+        }
         let a = montar_alteracao(
             &alvo(),
             comp,
