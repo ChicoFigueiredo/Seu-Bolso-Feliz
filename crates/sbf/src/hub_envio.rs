@@ -7,7 +7,9 @@
 //!    achado do inventário com uma **origem** de chave `hub:<shareId>`: o mesmo arquivo enviado
 //!    de novo é uma origem a mais do MESMO documento, nunca dois (F3-CA-03);
 //! 2. o texto do OCR do aparelho vira o texto do documento quando o desktop ainda não tem texto
-//!    (`ocr-celular`); sem texto do celular, o OCR do desktop roda no reconhecimento (F3-CA-06);
+//!    (`ocr-celular`); sem texto do celular, o OCR do desktop roda no reconhecimento. Com texto
+//!    do celular que nenhum padrão aproveitou (nenhum campo extraído), o OCR do desktop lê o
+//!    arquivo e reconhece de novo: se ele extrair, o texto dele vale (F3-CA-06);
 //! 3. o reconhecimento normal roda com o canal **Celular** e a alta confiança é ligada ao
 //!    controle sozinha, como no worker (F3-CA-04);
 //! 4. se há nota, ela vira uma Ordem na fila do planejamento (`envio:<shareId>`), para a Rita
@@ -33,7 +35,7 @@ use sbf_mensageiros::mapeamento::nome_seguro;
 use sbf_mensageiros::modelo::Mensagem;
 use sbf_pdf::texto::{LIMITE_DO_TEXTO, cortar_como_o_js, impressao_canonica};
 use sbf_planejamento::{Banco, OrigemDaOrdem, PlanejamentoSqlite, SemSaldos};
-use sbf_reconhecimento::ReconhecedorDoCofre;
+use sbf_reconhecimento::{ReconhecedorDoCofre, Reconhecido, Resultado};
 
 /// A pasta (dentro do cofre) onde os comprovantes do celular chegam.
 pub const PASTA_DE_ENTRADA: &str = "entrada/celular";
@@ -65,7 +67,8 @@ pub struct RecebedorDoCofre {
     /// Não abre o chaveiro do usuário (só os testes ligam isto).
     sem_chaveiro: bool,
     reconhecedor: Option<ReconhecedorDoCofre>,
-    #[cfg(test)]
+    /// O OCR do desktop (o do sistema, salvo nos testes): lê o arquivo quando o texto do
+    /// celular não rendeu campo nenhum (F3-CA-06).
     ocr: Option<sbf_ocr::Ocr>,
 }
 
@@ -101,9 +104,16 @@ impl RecebedorDoCofre {
             cofre,
             sem_chaveiro: false,
             reconhecedor: None,
-            #[cfg(test)]
             ocr: None,
         }
+    }
+
+    /// Outro OCR do desktop (os testes usam um tesseract falso).
+    #[cfg(test)]
+    #[must_use]
+    fn com_ocr(mut self, ocr: sbf_ocr::Ocr) -> Self {
+        self.ocr = Some(ocr);
+        self
     }
 
     #[cfg(test)]
@@ -122,10 +132,8 @@ impl RecebedorDoCofre {
             } else {
                 sbf_chaveiro::Chaveiro::abrir_na_pasta_padrao().ok()
             };
-            #[allow(unused_mut)]
             let mut r =
                 crate::reconhecer::montar(&self.cofre, chaveiro, false).map_err(transitorio)?;
-            #[cfg(test)]
             if let Some(ocr) = self.ocr.clone() {
                 r = r.com_ocr(ocr);
             }
@@ -254,30 +262,58 @@ impl RecebedorDeEnvios for RecebedorDoCofre {
         }
 
         // 2. O texto do aparelho vale quando o desktop ainda não tem texto.
+        let mut texto_do_celular: Option<String> = None;
         if let Some(t) = e.texto_do_ocr
             && !texto::tem_texto(&conn, sha).map_err(transitorio)?
         {
+            let guardado = cortar_como_o_js(t, LIMITE_DO_TEXTO);
             texto::registrar_texto(
                 &conn,
                 sha,
                 METODO_OCR_CELULAR,
-                &cortar_como_o_js(t, LIMITE_DO_TEXTO),
+                &guardado,
                 Some(&impressao_canonica(t)),
             )
             .map_err(transitorio)?;
+            texto_do_celular = Some(guardado);
         }
         drop(conn);
 
         // 3. O reconhecimento normal, com o canal Celular. Falhar aqui não desfaz a recepção:
         //    o arquivo está no cofre e a Caixa de entrada guarda a falha (Precisa revisar).
         if let (true, Some(arquivo)) = (precisa_reconhecer, arquivo) {
+            let (cofre, ocr) = (
+                self.cofre.clone(),
+                self.ocr.clone().unwrap_or_else(sbf_ocr::Ocr::do_sistema),
+            );
             let r = self.reconhecedor()?;
             let cancelar = AtomicBool::new(false);
             let chegada = Chegada {
                 canal: Canal::Celular,
                 reabrir: false,
             };
-            if let Ok(resultado) = r.reconhecer_chegada(chegada, &arquivo, &mut |_| {}, &cancelar) {
+            if let Ok(mut resultado) =
+                r.reconhecer_chegada(chegada, &arquivo, &mut |_| {}, &cancelar)
+            {
+                // F3-CA-06: o texto do celular não rendeu campo nenhum para os padrões; o OCR do
+                // desktop lê o arquivo e, se ele extrair, vale no lugar.
+                if let Some(do_celular) = &texto_do_celular
+                    && !extraiu_campos(&resultado)
+                    && let Some(melhor) = com_o_ocr_do_desktop(
+                        &Desktop {
+                            cofre: &cofre,
+                            ocr: &ocr,
+                            reconhecedor: r,
+                        },
+                        &arquivo,
+                        sha,
+                        do_celular,
+                        chegada,
+                        &cancelar,
+                    )
+                {
+                    resultado = melhor;
+                }
                 // A alta confiança vai para o controle sem clique; falhar não desfaz nada.
                 let _ = r.aplicar_automaticas(&resultado);
             }
@@ -301,6 +337,61 @@ impl RecebedorDeEnvios for RecebedorDoCofre {
         }
         Ok(())
     }
+}
+
+/// Algum padrão (ou o leitor de contracheque) extraiu campos do documento?
+fn extraiu_campos(r: &Resultado) -> bool {
+    match &r.reconhecido {
+        Reconhecido::PelaRegra { reconhecimento } => !reconhecimento.campos.is_empty(),
+        Reconhecido::Contracheque { .. } => true,
+        _ => false,
+    }
+}
+
+/// O que o fallback do OCR usa.
+struct Desktop<'a> {
+    cofre: &'a Path,
+    ocr: &'a sbf_ocr::Ocr,
+    reconhecedor: &'a ReconhecedorDoCofre,
+}
+
+/// Lê a imagem com o OCR do desktop, troca o texto do celular por ele e reconhece de novo. Se o
+/// desktop extrair campos, o resultado dele vale; se não, o texto do celular volta e nada muda.
+/// `None` quando o OCR não leu, ou não ajudou.
+fn com_o_ocr_do_desktop(
+    d: &Desktop<'_>,
+    arquivo: &Path,
+    sha: &str,
+    do_celular: &str,
+    chegada: Chegada,
+    cancelar: &AtomicBool,
+) -> Option<Resultado> {
+    let lido = d.ocr.ler(arquivo).ok().filter(|t| !t.trim().is_empty())?;
+    let conn = sbf_worker::banco::abrir(&d.cofre.join("inventario.sqlite")).ok()?;
+    texto::substituir_texto(
+        &conn,
+        sha,
+        sbf_ocr::METODO_OCR,
+        &cortar_como_o_js(&lido, LIMITE_DO_TEXTO),
+        Some(&impressao_canonica(&lido)),
+    )
+    .ok()?;
+    let novo = d
+        .reconhecedor
+        .reconhecer_chegada(chegada, arquivo, &mut |_| {}, cancelar)
+        .ok()
+        .filter(extraiu_campos);
+    if novo.is_none() {
+        // O desktop também não achou campo: o texto do celular continua sendo o do documento.
+        let _ = texto::substituir_texto(
+            &conn,
+            sha,
+            METODO_OCR_CELULAR,
+            do_celular,
+            Some(&impressao_canonica(do_celular)),
+        );
+    }
+    novo
 }
 
 /// O Gateway falso do `sbf-hub` (`tests/comum`), compartilhado com os testes dele.
@@ -689,6 +780,138 @@ mod testes {
             "{}",
             t.conteudo
         );
+    }
+
+    /// Um "tesseract" que imprime `texto` (o programa real não é preciso para o teste).
+    fn tesseract_falso(raiz: &Path, texto: &str) -> sbf_ocr::Ocr {
+        use std::os::unix::fs::PermissionsExt as _;
+        let pasta = raiz.join("bin-falso");
+        std::fs::create_dir_all(&pasta).expect("pasta");
+        std::fs::set_permissions(&pasta, std::fs::Permissions::from_mode(0o755)).expect("modo");
+        let programa = pasta.join("tesseract");
+        std::fs::write(
+            &programa,
+            format!("#!/bin/sh\ncat > /dev/null\necho '{texto}'\n"),
+        )
+        .expect("script");
+        std::fs::set_permissions(&programa, std::fs::Permissions::from_mode(0o755)).expect("modo");
+        sbf_ocr::Ocr::com_programa(programa)
+    }
+
+    /// Instala e ativa uma regra que reconhece o texto "comprovante-desktop" e extrai o valor.
+    fn instalar_regra_do_desktop(cofre: &Path) {
+        use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
+        use sbf_regras::catalogo::{Catalogo, NovaVersao};
+        use sbf_regras::definicao::{Definicao, Extracao, FonteDaExtracao, Formato};
+        use sbf_regras::{Autor as AutorDaRegra, Quem};
+        let mut d = Definicao::simples("comprovante-do-desktop", "comprovante-desktop");
+        d.extrair.insert(
+            "favorecido".into(),
+            Extracao {
+                regex: r"favorecido (\w+)".to_owned(),
+                grupo: 1,
+                formato: Formato::Texto,
+                fonte: FonteDaExtracao::Texto,
+            },
+        );
+        let mut c = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).expect("catálogo");
+        let v = c
+            .salvar_rascunho(NovaVersao {
+                regra: "comprovante-do-desktop".to_owned(),
+                nome: "comprovante".to_owned(),
+                definicao: d,
+                script: None,
+                autor: AutorDaRegra::Usuario,
+                motivo: "teste".to_owned(),
+            })
+            .expect("rascunho");
+        c.ativar(&v.regra, v.versao, &Quem::Usuario, None)
+            .expect("ativar");
+    }
+
+    /// A Caixa de entrada reconheceu o documento (um padrão casou)?
+    fn reconhecido(c: &Cenario, sha: &str) -> bool {
+        caixa_de_entrada::obter(&c.inventario(), sha)
+            .expect("caixa")
+            .expect("linha")
+            .estado
+            .e_reconhecido()
+    }
+
+    #[test]
+    fn texto_do_celular_sem_campos_cai_no_ocr_do_desktop_e_o_que_extrair_vale() {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let ocr = tesseract_falso(raiz.path(), "COMPROVANTE-DESKTOP favorecido Fulana");
+        let c = cenario_com(move |r| r.com_ocr(ocr));
+        instalar_regra_do_desktop(&c.cofre);
+        c.g.enfileirar_envio(
+            ID1,
+            "print.png",
+            "image/png",
+            COMPROVANTE_PNG,
+            &json!({"ocrText": "texto do celular lido pela metade"}),
+        );
+        assert!(c.confirmado(ID1));
+        let conn = c.inventario();
+        let t = texto::ler_texto(&conn, &sha(COMPROVANTE_PNG))
+            .expect("texto")
+            .expect("há");
+        assert_eq!(
+            t.metodo,
+            sbf_ocr::METODO_OCR,
+            "o do celular não extraiu nada: vale o do desktop, que extraiu"
+        );
+        assert!(t.conteudo.contains("COMPROVANTE-DESKTOP"), "{}", t.conteudo);
+        assert!(reconhecido(&c, &sha(COMPROVANTE_PNG)));
+    }
+
+    #[test]
+    fn se_o_desktop_tambem_nao_extrai_o_texto_do_celular_fica() {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let ocr = tesseract_falso(raiz.path(), "nada que um padrão reconheça");
+        let c = cenario_com(move |r| r.com_ocr(ocr));
+        instalar_regra_do_desktop(&c.cofre);
+        c.g.enfileirar_envio(
+            ID1,
+            "print.png",
+            "image/png",
+            COMPROVANTE_PNG,
+            &json!({"ocrText": "texto do celular lido pela metade"}),
+        );
+        assert!(c.confirmado(ID1));
+        let conn = c.inventario();
+        let t = texto::ler_texto(&conn, &sha(COMPROVANTE_PNG))
+            .expect("texto")
+            .expect("há");
+        assert_eq!(t.metodo, METODO_OCR_CELULAR);
+        assert_eq!(t.conteudo, "texto do celular lido pela metade");
+        assert!(
+            !reconhecido(&c, &sha(COMPROVANTE_PNG)),
+            "nenhum padrão casou"
+        );
+    }
+
+    #[test]
+    fn texto_do_celular_que_extrai_nao_chama_o_ocr_do_desktop() {
+        let raiz = tempfile::tempdir().expect("raiz");
+        // Se o desktop rodasse, o texto ficaria com a marca dele.
+        let ocr = tesseract_falso(raiz.path(), "DESKTOP-NAO-DEVIA-RODAR");
+        let c = cenario_com(move |r| r.com_ocr(ocr));
+        instalar_regra_do_desktop(&c.cofre);
+        c.g.enfileirar_envio(
+            ID1,
+            "print.png",
+            "image/png",
+            COMPROVANTE_PNG,
+            &json!({"ocrText": "COMPROVANTE-DESKTOP favorecido Fulana"}),
+        );
+        assert!(c.confirmado(ID1));
+        let conn = c.inventario();
+        let t = texto::ler_texto(&conn, &sha(COMPROVANTE_PNG))
+            .expect("texto")
+            .expect("há");
+        assert_eq!(t.metodo, METODO_OCR_CELULAR);
+        assert!(reconhecido(&c, &sha(COMPROVANTE_PNG)));
     }
 
     #[test]

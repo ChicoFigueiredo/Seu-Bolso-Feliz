@@ -60,6 +60,39 @@ pub fn ler_texto(
         .optional()
 }
 
+/// Troca o texto já gravado do achado (a regra "a primeira extração vale" é de [`gravar_texto`];
+/// esta é a troca explícita de quem sabe que o texto de agora é melhor: o texto do celular que
+/// não rendeu campo nenhum cede ao OCR do desktop). Recalcula a impressão do texto e o
+/// `canonical_fingerprint`. Sem linha em `texto`, não faz nada.
+///
+/// # Errors
+/// Falha do SQLite.
+pub fn substituir_texto(
+    conexao: &Connection,
+    content_hash: &str,
+    metodo: &str,
+    conteudo: &str,
+    impressao: Option<&str>,
+) -> rusqlite::Result<()> {
+    conexao.busy_timeout(std::time::Duration::from_secs(30))?;
+    let tx =
+        rusqlite::Transaction::new_unchecked(conexao, rusqlite::TransactionBehavior::Immediate)?;
+    let trocou = tx.execute(
+        "UPDATE texto SET metodo = ?2, conteudo = ?3 WHERE content_hash = ?1",
+        params![content_hash, metodo, conteudo],
+    )?;
+    if trocou == 1 {
+        crate::impressao_do_texto::calcular(&tx, content_hash)?;
+        if let Some(impressao) = impressao {
+            tx.execute(
+                "UPDATE achado SET canonical_fingerprint = ?2 WHERE content_hash = ?1",
+                params![content_hash, impressao],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
 /// Grava o texto do achado, a impressão do texto (`impressao_do_texto`) e, quando há, o
 /// `canonical_fingerprint` dele (só se o texto entrou: a primeira extração vale). Não abre transação: roda
 /// dentro da de quem chama (a rodada de PDF protegido) ou use [`registrar_texto`].
