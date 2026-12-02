@@ -42,7 +42,8 @@ pub const FONTE_ARRASTADO: &str = "arrastado";
 pub enum Canal {
     Telegram,
     Gmail,
-    /// O espelho do celular (a pasta vigiada cuja fonte é `celular`).
+    /// O que chegou pelo compartilhar do Chico Hub (spec 18, D13). Uma pasta vigiada nunca
+    /// grava este canal, nem a que o celular sincroniza: é [`Canal::Pasta`].
     Celular,
     Pasta,
     Arrastado,
@@ -90,15 +91,13 @@ impl Canal {
         }
     }
 
-    /// O canal de uma pasta vigiada, pela fonte do `worker.json`: o espelho do celular tem a
-    /// fonte `celular`; as demais são pastas.
+    /// O canal de uma pasta vigiada: **sempre** [`Canal::Pasta`], qualquer que seja a fonte do
+    /// `worker.json`, inclusive `celular` (spec 18, D13, F3-CA-10). O Canal Celular é do
+    /// compartilhar do Chico Hub. Documentos já gravados mantêm o canal que têm (o Canal é o da
+    /// primeira vez).
     #[must_use]
-    pub fn da_fonte_da_pasta(fonte: &str) -> Canal {
-        if fonte == "celular" {
-            Canal::Celular
-        } else {
-            Canal::Pasta
-        }
+    pub fn da_fonte_da_pasta(_fonte: &str) -> Canal {
+        Canal::Pasta
     }
 }
 
@@ -916,8 +915,9 @@ mod testes {
     }
 
     #[test]
-    fn a_pasta_do_celular_e_o_canal_celular() {
-        assert_eq!(Canal::da_fonte_da_pasta("celular"), Canal::Celular);
+    fn a_pasta_vigiada_e_sempre_o_canal_pasta_mesmo_a_do_celular() {
+        // D13 da spec 18: o canal Celular é só do compartilhar do Chico Hub.
+        assert_eq!(Canal::da_fonte_da_pasta("celular"), Canal::Pasta);
         assert_eq!(Canal::da_fonte_da_pasta("disco:e2"), Canal::Pasta);
     }
 
