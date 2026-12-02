@@ -131,7 +131,7 @@ pub struct Totais {
     pub vence_hoje_n: usize,
     /// Informados, a conferir.
     pub a_conferir: i64,
-    /// Alguma linha sem valor confirmado: o total é estimativa.
+    /// Alguma linha em aberto (falta pagar) sem valor confirmado: o total é estimativa.
     pub estimativa: bool,
 }
 
@@ -158,7 +158,11 @@ pub fn totais(v: &VisaoDoCiclo, hoje: Data) -> Totais {
         t.falta += l.falta;
         t.previsto += l.previsto.unwrap_or(0);
         t.a_conferir += l.a_conferir;
-        t.estimativa |= l.sem_valor_confirmado;
+        // Só o que ainda está em aberto pesa: falta pagar, ou nem valor tem e ninguém pagou. O
+        // valor incerto de uma ocorrência já paga não torna o total uma estimativa.
+        let em_aberto =
+            l.falta > 0 || (l.previsto.is_none() && l.informado == 0 && l.conciliado == 0);
+        t.estimativa |= l.sem_valor_confirmado && em_aberto;
         match secao {
             Secao::Anteriores | Secao::Atraso => {
                 t.em_atraso += l.falta;
@@ -1191,6 +1195,28 @@ mod testes {
                 .unwrap()
                 .contains("valor a confirmar")
         );
+    }
+
+    #[test]
+    fn so_a_ocorrencia_em_aberto_sem_valor_confirmado_torna_o_total_estimativa() {
+        // Paga (falta 0, informado cobre o previsto): o valor incerto dela não mexe no total.
+        let mut paga = linha_de_teste("p1", "Água", d("2026-12-05"), 8_000);
+        paga.sem_valor_confirmado = true;
+        paga.informado = 8_000;
+        paga.falta = 0;
+        paga.estado = EstadoDaLinha::PagoInformado;
+        let aberta = linha_de_teste("a1", "Aluguel", d("2026-12-10"), 100_000);
+        let tela = tela_falta_pagar(
+            &visao(vec![paga.clone(), aberta], vec![]),
+            d("2026-12-01"),
+            C,
+        );
+        assert_eq!(tela["components"][1]["label"], "Falta pagar");
+        // Em aberto (falta > 0) e só estimada: o total é estimativa.
+        let mut estimada = linha_de_teste("e1", "Luz", d("2026-12-12"), 20_000);
+        estimada.sem_valor_confirmado = true;
+        let tela = tela_falta_pagar(&visao(vec![paga, estimada], vec![]), d("2026-12-01"), C);
+        assert_eq!(tela["components"][1]["label"], "Falta pagar (estimativa)");
     }
 
     #[test]
