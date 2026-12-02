@@ -16,7 +16,7 @@ pub use tipos::*;
 pub use ferramentas::{
     AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
     CompromissoAchado, FERRAMENTAS_DA_ORDEM, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao,
-    PistaDoDocumento, Proposto, definicoes,
+    PedidoDePausa, PedidoDeRetomada, PistaDoDocumento, Proposto, definicoes,
 };
 pub use laco::{DESTINATARIO_DAS_ORDENS, RegistroDeSaida, processar};
 pub use padroes::PadroesDoCofre;

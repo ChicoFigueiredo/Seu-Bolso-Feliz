@@ -21,7 +21,8 @@ use serde_json::Value;
 
 use crate::ordens::ferramentas::{
     AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
-    CompromissoAchado, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao, PistaDoDocumento, Proposto,
+    CompromissoAchado, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao, PedidoDePausa,
+    PedidoDeRetomada, PistaDoDocumento, Proposto,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
@@ -594,6 +595,89 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         )
     }
 
+    fn propor_pausa(&mut self, pedido: &PedidoDePausa<'_>) -> Result<Proposto, String> {
+        let rec = self.compromisso_para_pausar(pedido.compromisso, pedido.hoje)?;
+        if rec.excluido.is_some() {
+            return Err("esse compromisso está excluído: não há o que pausar".to_owned());
+        }
+        if let Some(c) = &rec.cancelamento {
+            return Err(format!(
+                "esse compromisso já está cancelado desde {}: não há o que pausar",
+                mes_e_ano(c.desde)
+            ));
+        }
+        if let Some(aberta) = rec.pausas.iter().find(|p| p.ate.is_none()) {
+            return Err(format!(
+                "esse compromisso já está pausado desde {} (sem data para voltar). Se a ordem é voltar, use `propor_retomada`; senão, pergunte ao usuário.",
+                mes_e_ano(aberta.desde)
+            ));
+        }
+        let motivo = pedido.motivo.trim();
+        if motivo.is_empty() {
+            return Err("falta o motivo da pausa".to_owned());
+        }
+        let periodo = match pedido.ate {
+            None => format!("a partir de {}", mes_e_ano(pedido.desde)),
+            Some(ate) => format!(
+                "de {} até {} (sem incluir {})",
+                mes_e_ano(pedido.desde),
+                mes_e_ano(ate),
+                mes_e_ano(ate)
+            ),
+        };
+        let descricao = format!(
+            "Pausar {} {periodo} — {motivo}. Fica o previsto, a pagar R$ 0.",
+            rec.nome
+        );
+        let alt = Alteracao::Pausar {
+            recorrente: rec.id.clone(),
+            desde: pedido.desde,
+            ate: pedido.ate,
+            motivo: motivo.to_owned(),
+            versao_base: rec.versao_do_registro,
+        };
+        self.proposta(
+            alt,
+            &format!(
+                "{ORIGEM_DA_PROPOSTA}:{}:pausar:{}:{}",
+                pedido.ordem_id, rec.id, pedido.desde
+            ),
+            descricao,
+        )
+    }
+
+    fn propor_retomada(&mut self, pedido: &PedidoDeRetomada<'_>) -> Result<Proposto, String> {
+        let rec = self.compromisso_para_pausar(pedido.compromisso, pedido.hoje)?;
+        // A mesma regra de `Retomar`: a pausa que começou antes da retomada e ainda cobre o mês.
+        let pausa = rec
+            .pausas
+            .iter()
+            .filter(|p| p.desde < pedido.desde && p.ate.is_none_or(|a| a > pedido.desde))
+            .max_by_key(|p| p.desde)
+            .ok_or_else(|| {
+                "não há pausa para retomar nesse mês (a retomada precisa ser depois do começo de uma pausa que ainda cobre esse mês)".to_owned()
+            })?;
+        let descricao = format!(
+            "Retomar {} a partir de {} (estava pausado desde {}). Volta a gerar o que pagar.",
+            rec.nome,
+            mes_e_ano(pedido.desde),
+            mes_e_ano(pausa.desde)
+        );
+        let alt = Alteracao::Retomar {
+            recorrente: rec.id.clone(),
+            desde: pedido.desde,
+            versao_base: rec.versao_do_registro,
+        };
+        self.proposta(
+            alt,
+            &format!(
+                "{ORIGEM_DA_PROPOSTA}:{}:retomar:{}:{}",
+                pedido.ordem_id, rec.id, pedido.desde
+            ),
+            descricao,
+        )
+    }
+
     fn propor_padrao(&mut self, pedido: &PedidoDePadrao<'_>) -> Result<Proposto, String> {
         if self.padroes.is_none() {
             return Err("rascunho de padrão não está disponível nesta instalação".to_owned());
@@ -731,7 +815,28 @@ fn sem_dado_sensivel(a: Achado) -> AchadoParaTras {
     }
 }
 
+/// `MM/AAAA`, como a Tela do celular escreve o mês.
+fn mes_e_ano(c: Competencia) -> String {
+    format!("{:02}/{:04}", c.mes, c.ano)
+}
+
 impl FerramentasSqlite<'_> {
+    /// O compromisso que a ordem cita (id, id de ocorrência ou nome), lido por inteiro.
+    fn compromisso_para_pausar(
+        &mut self,
+        texto: &str,
+        hoje: Data,
+    ) -> Result<sbf_planejamento::Recorrente, String> {
+        let id = match self.alvo_do_compromisso(texto, hoje)? {
+            Alvo::Compromisso(id) => id,
+            Alvo::Ocorrencia(o) => o.recorrente,
+        };
+        self.plano
+            .recorrente(&id)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "não achei esse compromisso".to_owned())
+    }
+
     /// O alvo da busca: o id de uma ocorrência, o id de um compromisso ou o nome dele.
     fn alvo_do_compromisso(&mut self, texto: &str, hoje: Data) -> Result<Alvo, String> {
         let texto = texto.trim();
