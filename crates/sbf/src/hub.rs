@@ -7,6 +7,8 @@
 //! sbf hub ativar [--desligar]     liga (ou desliga) hub.ativo em worker.json
 //! sbf hub estado                  o que está ligado, a credencial e o estado da ponte
 //! sbf hub manifesto               imprime o manifesto do plugin (para o registro no Hub)
+//! sbf hub apagar-telas            lê screenIds da entrada (um por linha) e apaga cada Tela do plugin
+//!                                 no Gateway; imprime só as contagens (nunca ids nem conteúdo)
 //! sbf hub telas --inventario <cofre> [--hoje AAAA-MM-DD]
 //!                                 ensaio sem rede: imprime em JSON as Telas que seriam publicadas
 //!                                 (lê uma cópia do banco; nunca escreve nele)
@@ -21,6 +23,7 @@ use std::process::ExitCode;
 
 use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
+use sbf_hub::cliente::{ClienteHub, ErroDoGateway};
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
     AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
@@ -45,7 +48,7 @@ pub const ROTULO_DO_CLIENT_ID: &str = "hub/client_id";
 /// O rótulo (sob `conexao:`) do segredo da credencial M2M.
 pub const ROTULO_DO_SEGREDO: &str = "hub/client_secret";
 
-const USO: &str = "uso: sbf hub credencial [--apagar|--stdin|--id] | ativar [--desligar] | estado | manifesto | telas --inventario <cofre> [--hoje AAAA-MM-DD]";
+const USO: &str = "uso: sbf hub credencial [--apagar|--stdin|--id] | ativar [--desligar] | estado | manifesto | apagar-telas | telas --inventario <cofre> [--hoje AAAA-MM-DD]";
 
 fn ler(c: &Chaveiro, nome: &str) -> Option<String> {
     if !c.tem_segredo_de_conexao(nome) {
@@ -933,6 +936,96 @@ fn cmd_estado() -> Result<(), String> {
     Ok(())
 }
 
+/// O que o `sbf hub apagar-telas` fez: só números, nunca ids nem conteúdo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContagemDeApagar {
+    /// O Gateway apagou (204).
+    pub apagadas: usize,
+    /// O Gateway respondeu 404.
+    pub ja_nao_existiam: usize,
+    /// Linhas fora de `^[a-z][a-z0-9-]{0,63}$`: puladas sem ir à rede.
+    pub invalidas: usize,
+    /// `ciclo-*` (a ponte gerencia sozinha) e as que o Gateway recusou (401/403/outro 4xx).
+    pub recusadas: usize,
+    /// Falhas de rede, 429 e 5xx.
+    pub erros: usize,
+}
+
+impl ContagemDeApagar {
+    fn linhas(&self) -> [String; 5] {
+        [
+            format!("apagadas: {}", self.apagadas),
+            format!("já não existiam: {}", self.ja_nao_existiam),
+            format!("inválidas: {}", self.invalidas),
+            format!("recusadas: {}", self.recusadas),
+            format!("erros: {}", self.erros),
+        ]
+    }
+}
+
+/// O `screenId` cabe no padrão do SDK (`^[a-z][a-z0-9-]{0,63}$`), o que também exclui `/`, `?` e `#`.
+fn id_de_tela_valido(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Apaga no Gateway cada `screenId` de `entrada` (um por linha; linhas vazias não contam). Os de
+/// card de ciclo (`ciclo-`) ficam com a ponte.
+fn apagar_telas_com(
+    cliente: &mut ClienteHub,
+    entrada: impl std::io::BufRead,
+) -> Result<ContagemDeApagar, String> {
+    let mut n = ContagemDeApagar::default();
+    for linha in entrada.lines() {
+        let linha = linha.map_err(|e| format!("leitura da entrada: {e}"))?;
+        let id = linha.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !id_de_tela_valido(id) {
+            n.invalidas += 1;
+        } else if id.starts_with("ciclo-") {
+            n.recusadas += 1;
+        } else {
+            match cliente.apagar_tela(id) {
+                Ok(()) => n.apagadas += 1,
+                Err(ErroDoGateway::NaoEncontrado) => n.ja_nao_existiam += 1,
+                Err(
+                    ErroDoGateway::NaoAutorizado
+                    | ErroDoGateway::CredencialRecusada
+                    | ErroDoGateway::Recusado(_),
+                ) => n.recusadas += 1,
+                Err(_) => n.erros += 1,
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn cmd_apagar_telas() -> Result<(), String> {
+    let pasta = pasta_de_dados()?;
+    let config = Config::carregar(&pasta.join("worker.json")).map_err(|e| e.to_string())?;
+    let chaveiro = Chaveiro::abrir_na_pasta_padrao().map_err(|e| format!("chaveiro: {e}"))?;
+    let credenciais = credenciais_do_chaveiro(&chaveiro)
+        .ok_or("sem credencial no chaveiro (rode `sbf hub credencial`)")?;
+    let mut cliente = ClienteHub::novo(
+        &config.hub.base,
+        &config.hub.plugin,
+        credenciais,
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|_| "endereço do Gateway inválido".to_owned())?;
+    let contagem = apagar_telas_com(&mut cliente, std::io::stdin().lock())?;
+    for l in contagem.linhas() {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 /// `sbf hub ...`.
 pub fn rodar(args: &[String]) -> ExitCode {
     let r = match args.first().map(String::as_str) {
@@ -940,6 +1033,7 @@ pub fn rodar(args: &[String]) -> ExitCode {
         Some("estado") => cmd_estado(),
         Some("telas") => cmd_telas(&args[1..]),
         Some("ativar") => cmd_ativar(&args[1..]),
+        Some("apagar-telas") => cmd_apagar_telas(),
         Some("manifesto") => {
             print!("{MANIFESTO}");
             Ok(())
@@ -959,6 +1053,106 @@ pub fn rodar(args: &[String]) -> ExitCode {
 mod testes {
     use super::*;
     use sbf_hub::EstadoDaPonte;
+
+    fn cliente_do_falso(g: &crate::hub_envio::comum_do_hub::GatewayFalso) -> ClienteHub {
+        use crate::hub_envio::comum_do_hub::{CLIENT_ID, SEGREDO};
+        ClienteHub::novo(
+            &g.url,
+            "br.chico.seu-bolso-feliz",
+            Credenciais::novas(CLIENT_ID, SEGREDO),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn apagar_telas_conta_apagadas_inexistentes_invalidas_e_recusadas_sem_imprimir_ids() {
+        let g = crate::hub_envio::comum_do_hub::GatewayFalso::iniciar();
+        for id in [
+            "ocorrencia-a",
+            "ocorrencia-b",
+            "ciclo-2026-11",
+            "oc-202611-aa",
+        ] {
+            g.estado().telas.insert(
+                id.to_owned(),
+                serde_json::json!({"screenId": id, "version": 1}),
+            );
+        }
+        let entrada = "ocorrencia-a\n\n   \nocorrencia-b\nocorrencia-zz\nciclo-2026-11\nMaiuscula\na/b\n9abc\n";
+        let mut cliente = cliente_do_falso(&g);
+        let n = apagar_telas_com(&mut cliente, entrada.as_bytes()).unwrap();
+        assert_eq!(
+            n,
+            ContagemDeApagar {
+                apagadas: 2,
+                ja_nao_existiam: 1,
+                invalidas: 3,
+                recusadas: 1,
+                erros: 0
+            }
+        );
+        // O card de ciclo e o que não estava na entrada seguem lá.
+        assert!(g.tela("ciclo-2026-11").is_some());
+        assert!(g.tela("oc-202611-aa").is_some());
+        assert!(g.tela("ocorrencia-a").is_none() && g.tela("ocorrencia-b").is_none());
+        // Só contagens: nenhum id na saída.
+        let saida = n.linhas().join("\n");
+        assert!(
+            !saida.contains("ocorrencia") && !saida.contains("ciclo-"),
+            "{saida}"
+        );
+        assert!(saida.contains("apagadas: 2"));
+    }
+
+    #[test]
+    fn apagar_telas_com_o_gateway_recusando_conta_recusadas_e_sem_gateway_conta_erros() {
+        let g = crate::hub_envio::comum_do_hub::GatewayFalso::iniciar();
+        g.estado().telas.insert(
+            "ocorrencia-a".to_owned(),
+            serde_json::json!({"screenId": "ocorrencia-a"}),
+        );
+        g.estado().delete_recusado = true;
+        let mut cliente = cliente_do_falso(&g);
+        let n = apagar_telas_com(&mut cliente, "ocorrencia-a\nocorrencia-b\n".as_bytes()).unwrap();
+        assert_eq!((n.apagadas, n.recusadas, n.erros), (0, 2, 0));
+        assert!(g.tela("ocorrencia-a").is_some());
+        // Gateway que não responde: erro de rede, não "recusada".
+        let base_morta = {
+            let porta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", porta.local_addr().unwrap())
+        };
+        let mut sem_rede = ClienteHub::novo(
+            &base_morta,
+            "br.chico.seu-bolso-feliz",
+            Credenciais::novas("x", "y"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let n = apagar_telas_com(&mut sem_rede, "ocorrencia-a\n".as_bytes()).unwrap();
+        assert_eq!((n.apagadas, n.erros), (0, 1));
+    }
+
+    #[test]
+    fn o_padrao_do_id_de_tela_e_o_do_sdk() {
+        for ok in ["a", "ocorrencia-x1", &"a".repeat(64)] {
+            assert!(id_de_tela_valido(ok), "{ok}");
+        }
+        for ruim in [
+            "",
+            "A",
+            "1a",
+            "-a",
+            "a b",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a_b",
+            &"a".repeat(65),
+        ] {
+            assert!(!id_de_tela_valido(ruim), "{ruim}");
+        }
+    }
 
     #[test]
     fn o_manifesto_impresso_e_o_do_plugin() {
