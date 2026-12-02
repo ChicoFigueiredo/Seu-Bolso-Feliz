@@ -1458,6 +1458,13 @@ pub trait Planejamento {
         Ok(Vec::new())
     }
 
+    /// Todas as conciliações gravadas de um compromisso, em qualquer mês (confirmadas e
+    /// sugestões, sem as desfeitas). O padrão é nenhuma.
+    fn conciliacoes_do_compromisso(&self, recorrente: &str) -> Resultado<Vec<Conciliacao>> {
+        let _ = recorrente;
+        Ok(Vec::new())
+    }
+
     /// A conciliação deste par ocorrência e movimento já foi desfeita antes (exclusão lógica):
     /// uma regra não a refaz sozinha. O padrão é `false`.
     fn conciliacao_desfeita(&self, ocorrencia: &IdOcorrencia, movimento: &str) -> Resultado<bool> {

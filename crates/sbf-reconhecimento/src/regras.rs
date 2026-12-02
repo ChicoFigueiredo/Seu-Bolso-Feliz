@@ -38,6 +38,7 @@ use sbf_regras::{
 };
 
 use crate::cofre::{Estado, ReconhecedorDoCofre, ler_contracheque};
+use crate::pix::{Conferencia, confere_documento};
 use crate::{ErroDoReconhecimento, PROVAS_POSSIVEIS, Reconhecido, Situacao, Sugestao};
 
 /// O catálogo das regras, na pasta do cofre.
@@ -539,6 +540,7 @@ fn mime_do_arquivo(caminho: &Path) -> &'static str {
 // ---------------------------------------------------------------------------------------
 
 struct Contexto<'a> {
+    catalogo: &'a Catalogo,
     fonte: MovimentosDaPluggy,
     plan: Option<&'a PlanejamentoSqlite>,
     rec: &'a Reconhecimento,
@@ -579,6 +581,7 @@ pub(crate) fn sugerir_das_propostas(
         None
     };
     let ctx = Contexto {
+        catalogo: &catalogo,
         fonte: MovimentosDaPluggy::do_cofre(cofre),
         plan: plan.as_ref(),
         rec,
@@ -675,6 +678,31 @@ fn escolher_unico(
     }
 }
 
+/// Um débito do extrato que o comprovante pode estar provando, com o que se sabe dele.
+struct Provavel {
+    movimento: MovimentoDoExtrato,
+    /// A conta do comprovante é a do débito.
+    conta_ok: bool,
+    /// O documento do favorecido (mascarado no comprovante) bate com o do débito.
+    favorecido_ok: bool,
+}
+
+/// Escolhe o único débito que o comprovante prova. Com mais de um, o favorecido confirmado
+/// desempata; se ainda sobrar mais de um, o único cuja conta confere; senão nenhum (empate não
+/// se adivinha).
+fn escolher_provavel(mut candidatos: Vec<Provavel>) -> Option<Provavel> {
+    if candidatos.len() > 1 && candidatos.iter().any(|c| c.favorecido_ok) {
+        candidatos.retain(|c| c.favorecido_ok);
+    }
+    if candidatos.len() > 1 {
+        candidatos.retain(|c| c.conta_ok);
+    }
+    match candidatos.len() {
+        1 => candidatos.pop(),
+        _ => None,
+    }
+}
+
 fn livre(o: &Ocorrencia) -> bool {
     o.conciliado.is_none()
         && !matches!(o.natureza, Natureza::DescontoEmFolha)
@@ -754,6 +782,16 @@ fn automatica(ctx: &Contexto<'_>, provas: u8, desfeita: bool) -> bool {
     consolidada_e_nao_desfeita(ctx, desfeita) && provas >= PROVAS_POSSIVEIS
 }
 
+/// Outro documento já ligado a `alvo` tem o mesmo ID do Pix que este: é a mesma prova (D5).
+fn ja_ligado_pelo_id_do_pix(
+    ctx: &Contexto<'_>,
+    plan: &PlanejamentoSqlite,
+    alvo: &AlvoDoDocumento,
+) -> Achado<bool> {
+    let id = crate::pix::id_do_pix_do_reconhecimento(ctx.rec);
+    Ok(crate::pix::mesma_prova_do_pix(plan, ctx.catalogo, alvo, ctx.sha, id.as_deref())?.is_some())
+}
+
 fn provar_registro(
     ctx: &Contexto<'_>,
     valor: i64,
@@ -777,14 +815,38 @@ fn provar_registro(
     if candidatos.iter().any(|m| m.valor.0 < 0) {
         candidatos.retain(|m| m.valor.0 < 0);
     }
-    let com_conta: Vec<(MovimentoDoExtrato, bool)> = candidatos
-        .into_iter()
-        .map(|m| {
-            let ok = conta.is_some_and(|c| mesma_conta(c, &m.conta_do_extrato));
-            (m, ok)
-        })
-        .collect();
-    let Some((movimento, conta_ok)) = escolher_unico(com_conta) else {
+    // O documento do favorecido, como o comprovante o imprime (mascarado). Débito de outro
+    // documento não é o que o comprovante prova; débito sem documento não diz nada.
+    let documento = ctx
+        .rec
+        .campos
+        .get(crate::pix::CAMPO_DOCUMENTO_DO_FAVORECIDO)
+        .and_then(|c| match &c.valor {
+            Valor::Texto(t) if !t.trim().is_empty() => Some(t.as_str()),
+            _ => None,
+        });
+    let mut provaveis: Vec<Provavel> = Vec::new();
+    for m in candidatos {
+        let favorecido = match (documento, m.contraparte_doc.as_deref()) {
+            (Some(mascarado), Some(completo)) => confere_documento(mascarado, completo),
+            _ => Conferencia::SemBase,
+        };
+        if favorecido == Conferencia::Diverge {
+            continue;
+        }
+        let conta_ok = conta.is_some_and(|c| mesma_conta(c, &m.conta_do_extrato));
+        provaveis.push(Provavel {
+            movimento: m,
+            conta_ok,
+            favorecido_ok: favorecido == Conferencia::Bate,
+        });
+    }
+    let Some(Provavel {
+        movimento,
+        conta_ok,
+        favorecido_ok,
+    }) = escolher_provavel(provaveis)
+    else {
         return Ok(Resolvida::Nada(
             "não achei um único débito no extrato que o comprovante prove".to_owned(),
         ));
@@ -814,8 +876,17 @@ fn provar_registro(
                 "o comprovante já está ligado a este débito".to_owned(),
             ));
         }
+        if let Some(a) = &alvo
+            && ja_ligado_pelo_id_do_pix(ctx, plan, a)?
+        {
+            return Ok(Resolvida::Nada(
+                "o mesmo Pix (mesmo ID do Pix) já está ligado a este débito".to_owned(),
+            ));
+        }
     }
-    let provas = 1 + 1 + u8::from(conta_ok);
+    // Documento, valor e conta; o favorecido que bate (o CPF do comprovante com o do débito)
+    // vale uma prova a mais, e o total nunca passa do que a janela mostra.
+    let provas = (1 + 1 + u8::from(conta_ok) + u8::from(favorecido_ok)).min(PROVAS_POSSIVEIS);
     Ok(Resolvida::Sugestao(Box::new(Sugestao::ProvarRegistro {
         rotulo: format!(
             "Este comprovante prova o débito de {} · {}",
@@ -968,6 +1039,11 @@ fn vincular_ocorrencia(
     {
         return Ok(Resolvida::Nada(
             "o documento já está ligado a esta ocorrência".to_owned(),
+        ));
+    }
+    if ja_ligado_pelo_id_do_pix(ctx, plan, &alvo)? {
+        return Ok(Resolvida::Nada(
+            "o mesmo Pix (mesmo ID do Pix) já está ligado a esta ocorrência".to_owned(),
         ));
     }
     let desfeito = plan.documento_desvinculado(&alvo, ctx.sha)?;

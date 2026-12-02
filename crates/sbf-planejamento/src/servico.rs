@@ -1073,6 +1073,10 @@ impl Planejamento for PlanejamentoSqlite {
             .collect())
     }
 
+    fn conciliacoes_do_compromisso(&self, recorrente: &str) -> Resultado<Vec<crate::Conciliacao>> {
+        self.conciliacoes(recorrente)
+    }
+
     fn baixas_pelo_contracheque(
         &self,
         competencia: Competencia,
