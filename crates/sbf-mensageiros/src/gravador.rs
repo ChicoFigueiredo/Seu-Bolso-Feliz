@@ -41,12 +41,37 @@ pub struct Contadores {
     pub erros: u64,
 }
 
-/// O gravador de uma plataforma.
+/// Quem está gravando: o `origin_type` das origens e a linha de `fonte` do inventário. Os
+/// mensageiros vêm de [`Plataforma`]; outras fontes (o compartilhar do Chico Hub) trazem a sua.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Identidade {
+    /// O `origin_type` e o prefixo da chave da origem (`hub`).
+    pub nome: &'static str,
+    /// O id da fonte no inventário (`celular:hub`).
+    pub fonte: &'static str,
+    /// O `fonte.tipo` (`mensageiro`, `celular`...): um dos que o esquema aceita.
+    pub tipo_da_fonte: &'static str,
+    /// A descrição da fonte, para quando ela ainda não existir.
+    pub descricao: &'static str,
+}
+
+impl From<Plataforma> for Identidade {
+    fn from(p: Plataforma) -> Self {
+        Self {
+            nome: p.nome(),
+            fonte: p.fonte(),
+            tipo_da_fonte: "mensageiro",
+            descricao: p.descricao(),
+        }
+    }
+}
+
+/// O gravador de uma fonte.
 #[derive(Debug)]
 pub struct Gravador<'a> {
     conn: &'a Connection,
     cofre: &'a Path,
-    plataforma: Plataforma,
+    identidade: Identidade,
     varredura: Option<i64>,
     /// Os contadores até agora.
     pub contadores: Contadores,
@@ -57,10 +82,16 @@ impl<'a> Gravador<'a> {
     /// primeiro item: uma rodada sem novidade não deixa varredura vazia.
     #[must_use]
     pub fn novo(conn: &'a Connection, cofre: &'a Path, plataforma: Plataforma) -> Self {
+        Self::com_identidade(conn, cofre, plataforma.into())
+    }
+
+    /// Como [`Gravador::novo`], para uma fonte que não é um mensageiro.
+    #[must_use]
+    pub fn com_identidade(conn: &'a Connection, cofre: &'a Path, identidade: Identidade) -> Self {
         Self {
             conn,
             cofre,
-            plataforma,
+            identidade,
             varredura: None,
             contadores: Contadores::default(),
         }
@@ -84,14 +115,14 @@ impl<'a> Gravador<'a> {
         if let Some(v) = self.varredura {
             return Ok(v);
         }
-        let p = self.plataforma;
+        let i = self.identidade;
         self.conn.execute(
-            "INSERT OR IGNORE INTO fonte (id, tipo, descricao, escopo) VALUES (?1, 'mensageiro', ?2, 'dentro')",
-            params![p.fonte(), p.descricao()],
+            "INSERT OR IGNORE INTO fonte (id, tipo, descricao, escopo) VALUES (?1, ?2, ?3, 'dentro')",
+            params![i.fonte, i.tipo_da_fonte, i.descricao],
         )?;
         let id: i64 = self.conn.query_row(
             "INSERT INTO varredura (fonte_id, etapa, escopo, responsavel) VALUES (?1, 'E2', ?2, ?3) RETURNING id",
-            params![p.fonte(), p.nome(), RESPONSAVEL],
+            params![i.fonte, i.nome, RESPONSAVEL],
             |l| l.get(0),
         )?;
         self.varredura = Some(id);
@@ -109,6 +140,24 @@ impl<'a> Gravador<'a> {
         nome: &str,
         extensao: &str,
         caminho: &Path,
+    ) -> Resultado<Destino> {
+        self.gravar_em(mensagem, chave, nome, extensao, caminho, None)
+    }
+
+    /// Como [`Gravador::gravar`], com o dia (`AAAA-MM-DD`) do achado escolhido por quem chama.
+    /// Sem ele, vale o dia UTC da mensagem. Só vale para um conteúdo novo: o achado que já
+    /// existe mantém o dia que tem.
+    ///
+    /// # Errors
+    /// Falha do banco ou do disco.
+    pub fn gravar_em(
+        &mut self,
+        mensagem: &Mensagem,
+        chave: &str,
+        nome: &str,
+        extensao: &str,
+        caminho: &Path,
+        dia_do_achado: Option<&str>,
     ) -> Resultado<Destino> {
         self.contadores.vistos += 1;
         let ja: Option<i64> = self
@@ -144,7 +193,7 @@ impl<'a> Gravador<'a> {
                     i64::try_from(tamanho).unwrap_or(i64::MAX),
                     mime(extensao),
                     (!extensao.is_empty()).then_some(extensao),
-                    &quando[..10],
+                    dia_do_achado.unwrap_or(&quando[..10]),
                 ],
             )?;
             self.contadores.conteudos_novos += 1;
@@ -155,9 +204,9 @@ impl<'a> Gravador<'a> {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 hash,
-                self.plataforma.fonte(),
+                self.identidade.fonte,
                 varredura,
-                self.plataforma.nome(),
+                self.identidade.nome,
                 chave,
                 quando,
                 nome,

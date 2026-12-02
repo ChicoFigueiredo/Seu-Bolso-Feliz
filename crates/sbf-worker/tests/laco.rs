@@ -1068,6 +1068,7 @@ fn preparo_do_hub() -> sbf_worker::laco::PreparoDoHub {
             vec![],
             vec![],
         ))),
+        recebedor: None,
     }
 }
 
