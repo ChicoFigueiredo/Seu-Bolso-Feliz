@@ -487,3 +487,31 @@ fn paguei_marcados_leva_o_informado_ate_o_previsto_mesmo_com_conciliado_parcial(
     let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
     assert_eq!(a.pagamentos.len(), 1, "nada foi pago a mais");
 }
+
+#[test]
+fn a_entrada_de_nome_salarial_conta_como_salario() {
+    let mut s = servico();
+    criar(
+        &mut s,
+        "Abono salarial",
+        "Renda",
+        None,
+        1,
+        Natureza::Entrada,
+        200_000,
+        25,
+    );
+    criar(
+        &mut s,
+        "Reembolso",
+        "Renda",
+        None,
+        2,
+        Natureza::Entrada,
+        30_000,
+        28,
+    );
+    let v = visao(&s, "2026-10");
+    assert_eq!(v.entradas.salario_previsto, Centavos(200_000));
+    assert_eq!(v.entradas.outras_previsto, Centavos(30_000));
+}

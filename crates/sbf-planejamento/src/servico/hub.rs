@@ -709,12 +709,12 @@ impl PlanejamentoSqlite {
 }
 
 /// A entrada é salário? A que tem composição de rubricas na competência (contracheque), ou a de
-/// nome "salário".
+/// nome com o radical "salari" (casa "salário" e "salarial").
 fn e_salario(c: &Connection, o: &Ocorrencia) -> Resultado<bool> {
     if banco::ler_composicao(c, &o.id.recorrente, o.id.competencia)?.is_some() {
         return Ok(true);
     }
-    Ok(crate::conciliacao::normalizar(&o.nome).contains("salario"))
+    Ok(crate::conciliacao::normalizar(&o.nome).contains("salari"))
 }
 
 fn ocorrencia_do_hub(
