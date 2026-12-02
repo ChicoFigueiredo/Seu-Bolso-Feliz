@@ -39,7 +39,9 @@ const INTERROMPIDA: &str = "a ordem foi interrompida";
 
 /// Como a resposta guardada marca a natureza de cada proposta.
 const INDIVIDUAL: &str = "individual";
-const EM_LOTE: &str = "em_lote";
+const EXATA: &str = "exata";
+/// O nome antigo, ainda lido de respostas já guardadas.
+const EM_LOTE_ANTIGO: &str = "em_lote";
 const RASCUNHO: &str = "rascunho";
 
 /// Estados da ordem na fila (além de `nova`).
@@ -177,7 +179,7 @@ pub fn resposta_em_json(r: &RespostaDaOrdem) -> Value {
             "sugeridos": p.sugeridos,
             "natureza": match p.natureza {
                 NaturezaDaProposta::Individual => INDIVIDUAL,
-                NaturezaDaProposta::EmLote => EM_LOTE,
+                NaturezaDaProposta::Exata => EXATA,
                 NaturezaDaProposta::RascunhoDePadrao => RASCUNHO,
             },
         })).collect::<Vec<_>>(),
@@ -270,7 +272,7 @@ pub fn ler_resposta(texto: &str) -> RespostaGuardada {
                     })
                     .unwrap_or_default(),
                 natureza: match s(p, "natureza").as_str() {
-                    EM_LOTE => NaturezaDaProposta::EmLote,
+                    EXATA | EM_LOTE_ANTIGO => NaturezaDaProposta::Exata,
                     RASCUNHO => NaturezaDaProposta::RascunhoDePadrao,
                     _ => NaturezaDaProposta::Individual,
                 },
@@ -1097,7 +1099,7 @@ mod testes {
                 proposta_id: id.clone(),
                 descricao: "Conciliar o Pix de 05/12 com Diarista: R$ 200,00".to_owned(),
                 sugeridos: Vec::new(),
-                natureza: NaturezaDaProposta::EmLote,
+                natureza: NaturezaDaProposta::Exata,
             })
             .collect();
         lista.push(PropostaDaOrdem {
@@ -1148,7 +1150,7 @@ mod testes {
     }
 
     #[test]
-    fn as_exatas_do_para_tras_aparecem_juntas_e_o_lote_aprova_so_as_que_ainda_valem() {
+    fn as_exatas_do_para_tras_aparecem_juntas_e_aprovar_exatas_aprova_so_as_que_ainda_valem() {
         let c = cenario(vec![fim("ok")], true, false);
         let (propostas, recs) = semear_para_tras(&c);
         // A terceira ocorrência mudou depois de a proposta nascer.
@@ -1175,11 +1177,11 @@ mod testes {
             "o id do padrão não vai ao celular"
         );
         assert!(tela.contains("precisa revisar"), "a terceira mudou: {tela}");
-        // O botão do lote leva o id da ordem de origem, nunca ids de proposta.
-        let params = c.params_de("aprovar-lote");
-        assert_eq!(params, json!({"lote": "busca:para-tras"}));
+        // O botão das exatas leva o id da ordem de origem, nunca ids de proposta.
+        let params = c.params_de("aprovar-exatas");
+        assert_eq!(params, json!({"ordem": "busca:para-tras"}));
 
-        let r = c.agir("lt-1", "aprovar-lote", &params);
+        let r = c.agir("lt-1", "aprovar-exatas", &params);
         assert_eq!(r["ok"], true, "{r}");
         assert!(
             r["message"].as_str().unwrap().contains("2 aprovadas"),
@@ -1205,13 +1207,21 @@ mod testes {
         assert!(c.g.esperar(5000, |e| e.pendentes.is_empty()));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(c.plano().historico(None, 100).unwrap().len(), antes);
-        // Outro id para o mesmo lote: sobrou só a desatualizada, que segue recusada.
-        let r = c.agir("lt-2", "aprovar-lote", &json!({"lote": "busca:para-tras"}));
+        // Outro id para o mesmo conjunto: sobrou só a desatualizada, que segue recusada.
+        let r = c.agir(
+            "lt-2",
+            "aprovar-exatas",
+            &json!({"ordem": "busca:para-tras"}),
+        );
         assert_eq!(r["ok"], false, "{r}");
-        // Um lote que não existe, ou o id de uma proposta no lugar do lote, não aprova nada.
-        let r = c.agir("lt-3", "aprovar-lote", &json!({"lote": "busca:nao-existe"}));
+        // Um conjunto que não existe, ou o id de uma proposta no lugar da ordem, não aprova nada.
+        let r = c.agir(
+            "lt-3",
+            "aprovar-exatas",
+            &json!({"ordem": "busca:nao-existe"}),
+        );
         assert_eq!(r["ok"], false, "{r}");
-        let r = c.agir("lt-4", "aprovar-lote", &json!({"lote": propostas[2]}));
+        let r = c.agir("lt-4", "aprovar-exatas", &json!({"ordem": propostas[2]}));
         assert_eq!(r["ok"], false, "{r}");
         assert_eq!(c.plano().propostas(true).unwrap().len(), 1);
     }

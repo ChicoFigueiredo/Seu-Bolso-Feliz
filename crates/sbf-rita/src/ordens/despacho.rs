@@ -779,7 +779,7 @@ impl<'a> Despacho<'a> {
             {
                 Ok(p) => {
                     let natureza = if exata {
-                        NaturezaDaProposta::EmLote
+                        NaturezaDaProposta::Exata
                     } else {
                         NaturezaDaProposta::Individual
                     };

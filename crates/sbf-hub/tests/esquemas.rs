@@ -249,7 +249,7 @@ fn painel_cheio() -> PainelDaRita {
         },
         precisa_revisar: revisar,
         ordem: Some("paguei a digitalocean, coloca no centro LG".to_owned()),
-        lote: None,
+        exatas_da_ordem: None,
     };
     PainelDaRita {
         perguntas: vec![PerguntaDoHub {
@@ -277,7 +277,7 @@ fn painel_cheio() -> PainelDaRita {
                 );
                 // Quatro conciliações exatas do "para trás": juntas, com um toque.
                 if (2..6).contains(&i) {
-                    p.lote = Some("busca:acao-2".to_owned());
+                    p.exatas_da_ordem = Some("busca:acao-2".to_owned());
                 }
                 p
             })

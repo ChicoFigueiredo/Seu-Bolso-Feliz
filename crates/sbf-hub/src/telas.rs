@@ -320,7 +320,7 @@ fn secao_da_rita(painel: &PainelDaRita) -> Option<Value> {
     if painel.vazio() {
         return None;
     }
-    let (propostas, perguntas) = painel.pendencias();
+    let (propostas, perguntas) = painel.a_decidir();
     let (titulo, subtitulo, status) = if propostas + perguntas > 0 {
         (
             format!(
@@ -425,7 +425,9 @@ pub fn tela_falta_pagar_com(
         }
     }
     if tudo.is_empty() {
-        componentes.push(json!({"type": "text", "id": "vazio", "text": "Nada a pagar no ciclo"}));
+        componentes.push(
+            json!({"type": "text", "id": "vazio", "text": "Nenhum compromisso em aberto no ciclo"}),
+        );
     }
     let mut rodape = format!("lida às {}", hora_minuto(c.agora_ms));
     if truncou > 0 {
@@ -793,8 +795,8 @@ fn itens_da_proposta(p: &PropostaDoHub, filhos: &mut Vec<Value>) {
 /// O cabeçalho de um conjunto de conciliações exatas, com UMA action que aprova as que ainda
 /// valem (as que a ocorrência mudou ficam de fora e a Tela as marca). `a_aprovar` conta o
 /// conjunto inteiro, também o que passou do limite da Tela.
-fn cabecalho_do_lote(lote: &str, a_aprovar: usize, filhos: &mut Vec<Value>) {
-    let chave = hash16(lote);
+fn cabecalho_das_exatas(ordem: &str, a_aprovar: usize, filhos: &mut Vec<Value>) {
+    let chave = hash16(ordem);
     let exatas = plural(a_aprovar, "conciliação exata", "conciliações exatas");
     filhos.push(texto_do_componente(
         &format!("lt-{chave}"),
@@ -803,10 +805,10 @@ fn cabecalho_do_lote(lote: &str, a_aprovar: usize, filhos: &mut Vec<Value>) {
     ));
     if a_aprovar >= 2 {
         filhos.push(json!({
-            "type": "action", "id": format!("al-{chave}"), "actionId": "aprovar-lote",
+            "type": "action", "id": format!("al-{chave}"), "actionId": "aprovar-exatas",
             "label": format!("Aprovar as {a_aprovar} exatas"), "style": "primary", "durable": true,
             "confirm": format!("Aprovar as {a_aprovar} conciliações exatas de uma vez?"),
-            "params": {"lote": lote},
+            "params": {"ordem": ordem},
         }));
     }
 }
@@ -816,35 +818,44 @@ fn secao_das_propostas(painel: &PainelDaRita) -> Option<Value> {
         return None;
     }
     // Os conjuntos de exatas primeiro (cada um junto), depois as que se aprovam sozinhas.
-    let mut lotes: Vec<&str> = Vec::new();
-    for l in painel.propostas.iter().filter_map(|p| p.lote.as_deref()) {
-        if !lotes.contains(&l) {
-            lotes.push(l);
+    let mut conjuntos: Vec<&str> = Vec::new();
+    for l in painel
+        .propostas
+        .iter()
+        .filter_map(|p| p.exatas_da_ordem.as_deref())
+    {
+        if !conjuntos.contains(&l) {
+            conjuntos.push(l);
         }
     }
     let mut ordenadas: Vec<&PropostaDoHub> = Vec::new();
-    for l in &lotes {
+    for l in &conjuntos {
         ordenadas.extend(
             painel
                 .propostas
                 .iter()
-                .filter(|p| p.lote.as_deref() == Some(*l)),
+                .filter(|p| p.exatas_da_ordem.as_deref() == Some(*l)),
         );
     }
-    ordenadas.extend(painel.propostas.iter().filter(|p| p.lote.is_none()));
+    ordenadas.extend(
+        painel
+            .propostas
+            .iter()
+            .filter(|p| p.exatas_da_ordem.is_none()),
+    );
 
     let mut filhos: Vec<Value> = Vec::new();
-    let mut lote_aberto: Option<&str> = None;
+    let mut conjunto_aberto: Option<&str> = None;
     for p in ordenadas.iter().take(MAXIMO_DE_PROPOSTAS) {
-        if p.lote.as_deref() != lote_aberto {
-            lote_aberto = p.lote.as_deref();
-            if let Some(l) = lote_aberto {
+        if p.exatas_da_ordem.as_deref() != conjunto_aberto {
+            conjunto_aberto = p.exatas_da_ordem.as_deref();
+            if let Some(l) = conjunto_aberto {
                 let a_aprovar = painel
                     .propostas
                     .iter()
-                    .filter(|x| x.lote.as_deref() == Some(l) && !x.precisa_revisar)
+                    .filter(|x| x.exatas_da_ordem.as_deref() == Some(l) && !x.precisa_revisar)
                     .count();
-                cabecalho_do_lote(l, a_aprovar, &mut filhos);
+                cabecalho_das_exatas(l, a_aprovar, &mut filhos);
             }
         }
         itens_da_proposta(p, &mut filhos);
@@ -1150,7 +1161,10 @@ mod testes {
     #[test]
     fn ciclo_sem_ocorrencias_diz_nada_a_pagar() {
         let tela = tela_falta_pagar(&visao(vec![], vec![]), d("2026-12-01"), C);
-        assert_eq!(texto_de(&tela, "vazio").unwrap(), "Nada a pagar no ciclo");
+        assert_eq!(
+            texto_de(&tela, "vazio").unwrap(),
+            "Nenhum compromisso em aberto no ciclo"
+        );
         assert_eq!(tela["components"][1]["value"], 0.0);
         assert_eq!(tela["components"][1]["band"], "ok");
         assert!(tela["components"][1].get("max").is_none());
@@ -1538,7 +1552,7 @@ mod testes {
             sugeridos: vec![],
             precisa_revisar: false,
             ordem: None,
-            lote: None,
+            exatas_da_ordem: None,
         }
     }
 
@@ -1780,7 +1794,7 @@ mod testes {
 
     fn exata(id: &str, revisar: bool) -> PropostaDoHub {
         PropostaDoHub {
-            lote: Some("busca:o9".to_owned()),
+            exatas_da_ordem: Some("busca:o9".to_owned()),
             precisa_revisar: revisar,
             ordem: Some("procura para trás os outros Pix da Josi".to_owned()),
             ..proposta(id, "Conciliar o Pix de 05/12 com Diarista: R$ 150,00")
@@ -1788,7 +1802,7 @@ mod testes {
     }
 
     #[test]
-    fn as_exatas_do_para_tras_vem_juntas_com_uma_action_de_lote_alem_das_individuais() {
+    fn as_exatas_do_para_tras_vem_juntas_com_uma_action_de_exatas_alem_das_individuais() {
         let painel = PainelDaRita {
             propostas: vec![
                 proposta("avulsa", "Mudar o centro para LG"),
@@ -1799,11 +1813,11 @@ mod testes {
             ..PainelDaRita::default()
         };
         let tela = tela_propostas(&painel, C);
-        let lotes = acoes_de(&tela, "aprovar-lote");
-        assert_eq!(lotes.len(), 1, "uma action só para o conjunto");
-        assert_eq!(lotes[0]["label"], "Aprovar as 2 exatas");
-        assert_eq!(lotes[0]["durable"], true);
-        assert_eq!(lotes[0]["params"], json!({"lote": "busca:o9"}));
+        let conjuntos = acoes_de(&tela, "aprovar-exatas");
+        assert_eq!(conjuntos.len(), 1, "uma action só para o conjunto");
+        assert_eq!(conjuntos[0]["label"], "Aprovar as 2 exatas");
+        assert_eq!(conjuntos[0]["durable"], true);
+        assert_eq!(conjuntos[0]["params"], json!({"ordem": "busca:o9"}));
         // As individuais seguem: duas exatas válidas e a avulsa; a que mudou só tem Descartar.
         let aprovar = acoes_de(&tela, "aprovar");
         let ids: Vec<&Value> = aprovar.iter().map(|a| &a["params"]["proposta"]).collect();
@@ -1811,7 +1825,7 @@ mod testes {
         assert_eq!(acoes_de(&tela, "descartar").len(), 4);
         // O conjunto vem antes da avulsa, e o texto da que mudou pede revisão.
         let todas = serde_json::to_string(&tela).unwrap();
-        assert!(todas.find("aprovar-lote").unwrap() < todas.find("\"avulsa\"").unwrap());
+        assert!(todas.find("aprovar-exatas").unwrap() < todas.find("\"avulsa\"").unwrap());
         assert!(todas.contains("precisa revisar"));
         // Os ids de componente não se repetem.
         let mut ids_de_componente: Vec<String> = Vec::new();
@@ -1827,13 +1841,13 @@ mod testes {
     }
 
     #[test]
-    fn com_uma_exata_so_nao_ha_action_de_lote() {
+    fn com_uma_exata_so_nao_ha_action_de_exatas() {
         let painel = PainelDaRita {
             propostas: vec![exata("e1", false), exata("e2", true)],
             ..PainelDaRita::default()
         };
         let tela = tela_propostas(&painel, C);
-        assert!(acoes_de(&tela, "aprovar-lote").is_empty());
+        assert!(acoes_de(&tela, "aprovar-exatas").is_empty());
         assert_eq!(acoes_de(&tela, "aprovar").len(), 1);
     }
 
@@ -1864,7 +1878,7 @@ mod testes {
     }
 
     #[test]
-    fn lote_e_rascunho_saem_mascarados_com_id_do_pix_de_32_e_33_caracteres() {
+    fn exatas_e_rascunho_saem_mascarados_com_id_do_pix_de_32_e_33_caracteres() {
         let sujo = "Josi 123.456.789-01 E18236120202612011234abcdef0123x \
                     E18236120202612011234abcdef0123xZ josi@exemplo.com";
         let painel = PainelDaRita {

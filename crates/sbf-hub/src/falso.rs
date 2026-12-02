@@ -11,9 +11,9 @@ use sbf_livro::Data;
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote, AcaoDeOrdem,
-    AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa, PagamentoDoHub,
-    PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
+    AcaoDeOrdem, AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
+    PagamentoDoHub, PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, VisaoDoCiclo,
 };
 
 /// A revisão de uma linha: hash do previsto, vencimento, estado, soma informada e conciliado.
@@ -375,7 +375,7 @@ impl PlanoDoHub for PlanoFalso {
         Ok(resultado)
     }
 
-    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+    fn aprovar_exatas(&mut self, a: AcaoDeExatas) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let mut d = self.dentro();
         if d.indisponivel {
             return Err(ErroDoPlano::Indisponivel);
@@ -383,13 +383,13 @@ impl PlanoDoHub for PlanoFalso {
         if let Some(r) = repetida(&d, &a.acao_id) {
             return Ok(r);
         }
-        let do_lote = |p: &PropostaDoHub| p.lote.as_deref() == Some(a.lote.as_str());
-        let total = d.painel.propostas.iter().filter(|p| do_lote(p)).count();
+        let das_exatas = |p: &PropostaDoHub| p.exatas_da_ordem.as_deref() == Some(a.ordem.as_str());
+        let total = d.painel.propostas.iter().filter(|p| das_exatas(p)).count();
         let a_revisar = d
             .painel
             .propostas
             .iter()
-            .filter(|p| do_lote(p) && p.precisa_revisar)
+            .filter(|p| das_exatas(p) && p.precisa_revisar)
             .count();
         let aprovadas = total - a_revisar;
         let resultado = if total == 0 {
@@ -399,7 +399,7 @@ impl PlanoDoHub for PlanoFalso {
         } else {
             d.painel
                 .propostas
-                .retain(|p| !(do_lote(p) && !p.precisa_revisar));
+                .retain(|p| !(das_exatas(p) && !p.precisa_revisar));
             d.efeitos_da_rita += aprovadas;
             ResultadoDaAcao::Aplicada {
                 mensagem: format!("{aprovadas} aprovadas; {a_revisar} precisam de nova revisão"),

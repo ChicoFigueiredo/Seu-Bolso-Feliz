@@ -364,16 +364,16 @@ fn montar_mensagem(
         let itens: Vec<String> = a_aprovar
             .iter()
             .map(|p| {
-                let lote = if p.natureza == NaturezaDaProposta::EmLote {
+                let exata = if p.natureza == NaturezaDaProposta::Exata {
                     " (exata: aprova junto das outras)"
                 } else {
                     ""
                 };
                 if p.sugeridos.is_empty() {
-                    format!("- {}{lote}", p.descricao)
+                    format!("- {}{exata}", p.descricao)
                 } else {
                     format!(
-                        "- {}{lote} (sugerido por mim: {})",
+                        "- {}{exata} (sugerido por mim: {})",
                         p.descricao,
                         p.sugeridos.join(", ")
                     )

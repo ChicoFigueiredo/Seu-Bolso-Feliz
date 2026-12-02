@@ -10,7 +10,7 @@ use sbf_livro::Data;
 use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote,
+    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
     AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao,
 };
 use crate::privacidade::mascarar_texto;
@@ -29,7 +29,7 @@ pub const ACAO_ESCOLHER: &str = "escolher";
 /// O `actionId` de Aprovar uma proposta da Rita.
 pub const ACAO_APROVAR: &str = "aprovar";
 /// O `actionId` de Aprovar de uma vez as conciliações exatas do "para trás".
-pub const ACAO_APROVAR_LOTE: &str = "aprovar-lote";
+pub const ACAO_APROVAR_EXATAS: &str = "aprovar-exatas";
 /// O `actionId` de Descartar uma proposta da Rita.
 pub const ACAO_DESCARTAR: &str = "descartar";
 /// O `actionId` de Desfazer o que a Rita aplicou.
@@ -192,15 +192,15 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
                 Err(_) => indisponivel(),
             }
         }
-        ACAO_APROVAR_LOTE => {
-            let Some(lote) = texto_de(p, "lote").filter(|l| !l.is_empty()) else {
+        ACAO_APROVAR_EXATAS => {
+            let Some(ordem) = texto_de(p, "ordem").filter(|l| !l.is_empty()) else {
                 return pedido_invalido();
             };
-            let acao = AcaoDeLote {
+            let acao = AcaoDeExatas {
                 acao_id: a.id.clone(),
-                lote,
+                ordem,
             };
-            match plano.aprovar_lote(acao) {
+            match plano.aprovar_exatas(acao) {
                 Ok(r) => traduzir(r, "Propostas aprovadas e aplicadas"),
                 Err(_) => indisponivel(),
             }
@@ -490,7 +490,7 @@ mod testes {
                     sugeridos: vec!["centro".into()],
                     precisa_revisar: false,
                     ordem: Some("paguei a digitalocean".into()),
-                    lote: None,
+                    exatas_da_ordem: None,
                 },
                 PropostaDoHub {
                     id: "prop_b".into(),
@@ -498,7 +498,7 @@ mod testes {
                     sugeridos: vec![],
                     precisa_revisar: true,
                     ordem: None,
-                    lote: None,
+                    exatas_da_ordem: None,
                 },
             ],
             rascunhos: vec![],

@@ -34,7 +34,7 @@ enum Roteiro {
     /// A Rita aplicou um pagamento e propôs o centro.
     ComProposta,
     /// A Rita procurou para trás: três conciliações exatas (uma já desatualizada) e um rascunho.
-    ComLote,
+    ComExatas,
     /// A Rita perguntou qual das duas.
     ComPergunta,
     /// Não há provedor configurado.
@@ -71,7 +71,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                     sugeridos: vec!["centro".to_owned()],
                     precisa_revisar: false,
                     ordem: Some(ordem.texto.clone()),
-                    lote: None,
+                    exatas_da_ordem: None,
                 });
                 painel.aplicadas.push(AplicadaDoHub {
                     alteracao: format!("alt_{}", self.feitas),
@@ -82,7 +82,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                     "Apliquei o pagamento; falta aprovar o centro".to_owned(),
                 )
             }
-            Roteiro::ComLote => {
+            Roteiro::ComExatas => {
                 for i in 0..3 {
                     painel.propostas.push(PropostaDoHub {
                         id: format!("exata_{i}"),
@@ -90,7 +90,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                         sugeridos: vec![],
                         precisa_revisar: i == 2,
                         ordem: Some(ordem.texto.clone()),
-                        lote: Some(format!("busca:{}", ordem.acao_id)),
+                        exatas_da_ordem: Some(format!("busca:{}", ordem.acao_id)),
                     });
                 }
                 painel.rascunhos.push(RascunhoDoHub {
@@ -433,13 +433,13 @@ fn o_log_da_ponte_so_tem_rotulos_fixos_das_ordens() {
 
 #[test]
 fn as_exatas_do_para_tras_se_aprovam_juntas_uma_vez_so_e_a_desatualizada_fica() {
-    let c = Cenario::iniciar(Roteiro::ComLote, 50);
+    let c = Cenario::iniciar(Roteiro::ComExatas, 50);
     c.ordem("acao-1", "procura para trás os outros Pix da Diarista");
     assert!(c.tela_tem("propostas", "Aprovar as 2 exatas"));
     let tela = c.g.tela("propostas").unwrap().to_string();
     assert!(tela.contains("Rascunho de padrão criado; ative na janela"));
-    // O botão do lote leva o id do conjunto (o da ordem).
-    c.agir("lt-1", "aprovar-lote", &json!({"lote": "busca:acao-1"}));
+    // O botão das exatas leva o id do conjunto (o da ordem).
+    c.agir("lt-1", "aprovar-exatas", &json!({"ordem": "busca:acao-1"}));
     let r = c.resultado("lt-1");
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(c.plano.efeitos_da_rita(), 2);
@@ -456,11 +456,11 @@ fn as_exatas_do_para_tras_se_aprovam_juntas_uma_vez_so_e_a_desatualizada_fica() 
     // Só a desatualizada segue na Tela, marcada, sem botão de aprovar.
     assert!(c.g.esperar(4000, |e| {
         let t = e.telas["propostas"].to_string();
-        t.contains("exata_2") && !t.contains("exata_0") && !t.contains("aprovar-lote")
+        t.contains("exata_2") && !t.contains("exata_0") && !t.contains("aprovar-exatas")
     }));
-    // Um lote desconhecido não aprova nada.
-    c.agir("lt-2", "aprovar-lote", &json!({"lote": "busca:outra"}));
+    // Um conjunto desconhecido não aprova nada.
+    c.agir("lt-2", "aprovar-exatas", &json!({"ordem": "busca:outra"}));
     assert_eq!(c.resultado("lt-2")["ok"], false);
-    c.agir("lt-3", "aprovar-lote", &json!({}));
+    c.agir("lt-3", "aprovar-exatas", &json!({}));
     assert_eq!(c.resultado("lt-3")["ok"], false);
 }

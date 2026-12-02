@@ -196,11 +196,11 @@ pub struct AcaoDeProposta {
 
 /// Aprovar de uma vez as conciliações exatas de uma busca "para trás".
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcaoDeLote {
+pub struct AcaoDeExatas {
     /// O id da ação do Gateway: a chave de idempotência do conjunto inteiro.
     pub acao_id: String,
-    /// O id do conjunto (o `lote` da proposta).
-    pub lote: String,
+    /// O id da ordem de origem do conjunto (o `exatas_da_ordem` da proposta).
+    pub ordem: String,
 }
 
 /// Desfazer uma alteração que a Rita aplicou.
@@ -248,9 +248,9 @@ pub struct PropostaDoHub {
     /// A ordem de onde veio.
     pub ordem: Option<String>,
     /// O id do conjunto das conciliações exatas do "para trás" a que ela pertence (o id da ordem
-    /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-lote`).
+    /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-exatas`).
     /// `None` = proposta que se aprova sozinha.
-    pub lote: Option<String>,
+    pub exatas_da_ordem: Option<String>,
 }
 
 /// Um rascunho de padrão que a Rita criou. Não se aprova no celular: só a janela o ativa. A Tela
@@ -310,7 +310,7 @@ pub struct PainelDaRita {
 impl PainelDaRita {
     /// Propostas pendentes e perguntas abertas, para o item da Tela inicial.
     #[must_use]
-    pub fn pendencias(&self) -> (usize, usize) {
+    pub fn a_decidir(&self) -> (usize, usize) {
         (self.propostas.len(), self.perguntas.len())
     }
 
@@ -417,13 +417,13 @@ pub trait PlanoDoHub: Send {
         Ok(nao_suportada())
     }
 
-    /// Aprova as propostas do conjunto `lote` (as conciliações exatas do "para trás") na mesma
+    /// Aprova as propostas do conjunto da `ordem` (as conciliações exatas do "para trás") na mesma
     /// operação idempotente: cada uma como em [`Self::aprovar_proposta`]; as cuja ocorrência
     /// mudou ficam "precisa revisar" e a mensagem diz quantas.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
-    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+    fn aprovar_exatas(&mut self, a: AcaoDeExatas) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let _ = a;
         Ok(nao_suportada())
     }

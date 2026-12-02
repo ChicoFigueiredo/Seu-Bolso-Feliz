@@ -77,9 +77,9 @@ pub enum NaturezaDaProposta {
     /// Uma proposta do planejamento, aprovada sozinha.
     #[default]
     Individual,
-    /// Uma das conciliações exatas de uma busca "para trás": o celular as mostra num
-    /// `checklist` que se aprova junto, com um toque.
-    EmLote,
+    /// Uma das conciliações exatas de uma busca "para trás": o celular as mostra juntas, com
+    /// uma action que aprova as exatas com um toque.
+    Exata,
     /// Um rascunho de padrão de reconhecimento. Não se aprova no celular: só quem ativa é o
     /// usuário, na janela. O celular mostra "rascunho criado; ative na janela".
     RascunhoDePadrao,

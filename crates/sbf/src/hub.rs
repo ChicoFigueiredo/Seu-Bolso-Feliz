@@ -23,10 +23,11 @@ use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote, AcaoDeOrdem,
-    AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub,
-    PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
+    AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
+    MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
+    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem,
+    VisaoDoCiclo,
 };
 use sbf_livro::Data;
 use sbf_planejamento::{
@@ -326,8 +327,8 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                 .iter()
                 .flat_map(|(o, r)| r.propostas.iter().map(move |x| (*o, x)))
                 .find(|(_, x)| x.id == prop.id);
-            let lote = achada
-                .filter(|(_, x)| x.natureza == NaturezaDaProposta::EmLote)
+            let exatas_da_ordem = achada
+                .filter(|(_, x)| x.natureza == NaturezaDaProposta::Exata)
                 .map(|(o, _)| o.id.clone());
             propostas.push(PropostaDoHub {
                 id: prop.id.clone(),
@@ -340,7 +341,7 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                     .proposta_precisa_revisar(&prop.id, hoje)
                     .map_err(erro_do_plano)?,
                 ordem: achada.map(|(o, _)| o.texto.clone()),
-                lote,
+                exatas_da_ordem,
             });
         }
         // A mais nova primeiro.
@@ -468,20 +469,20 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             .map_err(erro_do_plano)
     }
 
-    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+    fn aprovar_exatas(&mut self, a: AcaoDeExatas) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let hoje = (self.hoje)();
         let mut plano = self.abrir()?;
-        // O lote é o conjunto de exatas que a Rita deixou nesta ordem: só o que a resposta
-        // guardada marcou como `em_lote` entra (nunca um id vindo do celular).
+        // O conjunto é o das exatas que a Rita deixou nesta ordem: só o que a resposta
+        // guardada marcou como `exata` entra (nunca um id vindo do celular).
         let propostas: Vec<String> = plano
-            .ordem_do_hub(&a.lote)
+            .ordem_do_hub(&a.ordem)
             .map_err(erro_do_plano)?
             .and_then(|o| o.resposta)
             .map(|r| crate::hub_ordens::ler_resposta(&r))
             .map(|r| {
                 r.propostas
                     .into_iter()
-                    .filter(|x| x.natureza == NaturezaDaProposta::EmLote)
+                    .filter(|x| x.natureza == NaturezaDaProposta::Exata)
                     .map(|x| x.id)
                     .collect()
             })
