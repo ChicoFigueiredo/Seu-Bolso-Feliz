@@ -40,7 +40,11 @@ mod testes {
         assert_eq!(m["type"], "declarative");
         assert_eq!(m["id"], ID_DO_PLUGIN);
         assert_eq!(m["name"], "Seu Bolso Feliz");
-        assert_eq!(m["homeScreen"], "falta-pagar");
+        // Cards por ciclo (SDK 0.8): o plugin abre no carrossel `ciclos` e publica o detalhe sob
+        // demanda. Não há mais `homeScreen`.
+        assert_eq!(m["homeGroup"], "ciclos");
+        assert!(m.get("homeScreen").is_none());
+        assert_eq!(m["onDemand"], json!({"actionId": "abrir-tela"}));
         assert_eq!(m["icon"], ID_DO_ICONE);
         // F3: o SBF recebe o comprovante compartilhado (D13). Só imagem e PDF; link segue no DAG.
         assert_eq!(m["requestedCapabilities"], json!(["share.receive"]));
@@ -53,8 +57,8 @@ mod testes {
                 "suggestFor": ["receipt"]
             }])
         );
-        assert_eq!(m["minHubVersion"], "0.13.0");
-        assert_eq!(m["minSdkVersion"], "0.7.1");
+        assert_eq!(m["minHubVersion"], "0.14.0");
+        assert_eq!(m["minSdkVersion"], "0.8.0");
         assert_eq!(m["schemaVersion"], 1);
         // Só os campos que o schema do manifesto conhece.
         let conhecidos = [
@@ -68,7 +72,8 @@ mod testes {
             "requestedCapabilities",
             "enabled",
             "icon",
-            "homeScreen",
+            "homeGroup",
+            "onDemand",
             "route",
             "shareTargets",
             "links",

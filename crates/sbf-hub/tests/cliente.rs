@@ -37,6 +37,22 @@ fn publica_a_tela_com_um_token_so() {
 }
 
 #[test]
+fn apagar_tela_tira_do_gateway_e_uma_que_nao_existe_e_nao_encontrada() {
+    let g = GatewayFalso::iniciar();
+    let mut c = cliente(&g);
+    c.publicar_tela(&tela("ocorrencia-x", 10)).unwrap();
+    c.apagar_tela("ocorrencia-x").unwrap();
+    assert!(g.tela("ocorrencia-x").is_none());
+    assert_eq!(g.estado().apagadas, ["ocorrencia-x"]);
+    assert_eq!(
+        c.apagar_tela("ocorrencia-x").unwrap_err(),
+        ErroDoGateway::NaoEncontrado
+    );
+    // Um id que sairia do caminho do plugin nem vai à rede.
+    assert!(c.apagar_tela("../icons/bolso").is_err());
+}
+
+#[test]
 fn versao_velha_traz_a_que_o_gateway_ja_tem() {
     let g = GatewayFalso::iniciar();
     let mut c = cliente(&g);

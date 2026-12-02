@@ -55,6 +55,14 @@ pub struct Estado {
     pub falhas_503_no_download: usize,
     /// Os próximos `ack` respondem 503.
     pub falhas_503_no_ack: usize,
+    /// Os `screenId` apagados por `DELETE`, na ordem.
+    pub apagadas: Vec<String>,
+    /// Os `screenId` que a poda por proximidade tirou (§3 do contrato 0.8).
+    pub podadas: Vec<String>,
+    /// Quantas páginas por grupo o Gateway guarda (0 = 60, o do contrato).
+    pub maximo_por_grupo: usize,
+    /// O `DELETE` de Tela responde 403 (nada é apagado).
+    pub delete_recusado: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,10 +190,70 @@ async fn por_tela(
     }
     e.puts_de_tela.push((tela_id.clone(), versao));
     e.telas.insert(tela_id.clone(), tela);
+    podar_o_grupo(&mut e, &tela_id);
     resposta(
         200,
         &json!({"screenId": tela_id, "version": versao, "receivedAt": "2026-12-01T12:00:00.000Z"}),
     )
+}
+
+/// A poda do contrato 0.8 (§3): com `order` em todas as páginas do grupo, ao passar do máximo sai
+/// a de `order` mais distante da âncora (a da última página publicada), nunca a `home`.
+fn podar_o_grupo(e: &mut Estado, publicada: &str) {
+    let Some(grupo) = e.telas[publicada]["group"]["id"]
+        .as_str()
+        .map(str::to_owned)
+    else {
+        return;
+    };
+    let maximo = if e.maximo_por_grupo == 0 {
+        60
+    } else {
+        e.maximo_por_grupo
+    };
+    let ordem = |t: &Value| t["group"]["order"].as_i64();
+    let ancora = ordem(&e.telas[publicada]);
+    loop {
+        let paginas: Vec<(String, Option<i64>, bool)> = e
+            .telas
+            .iter()
+            .filter(|(_, t)| t["group"]["id"] == grupo.as_str())
+            .map(|(id, t)| (id.clone(), ordem(t), t["group"]["home"] == true))
+            .collect();
+        if paginas.len() <= maximo || paginas.iter().any(|(_, o, _)| o.is_none()) {
+            return;
+        }
+        let ancora = ancora.unwrap();
+        let Some((alvo, _, _)) = paginas
+            .iter()
+            .filter(|(_, _, home)| !home)
+            .max_by_key(|(_, o, _)| (o.unwrap() - ancora).abs())
+            .cloned()
+        else {
+            return;
+        };
+        e.telas.remove(&alvo);
+        e.podadas.push(alvo);
+    }
+}
+
+async fn apagar_tela(
+    State(s): State<Compartilhado>,
+    Path((_plugin, tela_id)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let mut e = s.lock().unwrap();
+    if !autenticado(&mut e, &h) {
+        return erro(401, "UNAUTHENTICATED", "token");
+    }
+    if e.delete_recusado {
+        return erro(403, "FORBIDDEN", "sem permissão");
+    }
+    if e.telas.remove(&tela_id).is_none() {
+        return erro(404, "NOT_FOUND", "tela");
+    }
+    e.apagadas.push(tela_id);
+    StatusCode::NO_CONTENT.into_response()
 }
 
 async fn por_icone(
@@ -454,7 +522,10 @@ impl GatewayFalso {
         let (parar, ouvir) = tokio::sync::oneshot::channel::<()>();
         let app = Router::new()
             .route("/v1/oauth/token", post(token))
-            .route("/v1/plugins/{p}/screens/{s}", put(por_tela))
+            .route(
+                "/v1/plugins/{p}/screens/{s}",
+                put(por_tela).delete(apagar_tela),
+            )
             .route("/v1/plugins/{p}/icons/{i}", put(por_icone))
             .route("/v1/plugins/{p}/actions/next", get(proxima))
             .route("/v1/plugins/{p}/actions/{a}/result", post(resultado))
@@ -587,6 +658,17 @@ impl GatewayFalso {
         self.estado().resultados.get(id).cloned()
     }
 
+    /// Os `screenId` das Telas do grupo `ciclos` que estão no Gateway, na ordem do carrossel.
+    /// (Não chame dentro de `esperar`: ela já segura a trava. Lá use [`ciclos_em`].)
+    pub fn ciclos_publicados(&self) -> Vec<String> {
+        ciclos_em(&self.estado())
+    }
+
+    /// Quantas Telas `oc-*` estão no Gateway.
+    pub fn detalhes_publicados(&self) -> usize {
+        detalhes_em(&self.estado())
+    }
+
     pub fn puts(&self) -> usize {
         self.estado().puts_de_tela.len()
     }
@@ -602,6 +684,23 @@ impl GatewayFalso {
         }
         condicao(&self.estado())
     }
+}
+
+/// Os `screenId` do grupo `ciclos` em `e`, na ordem do carrossel (para usar dentro de `esperar`).
+pub fn ciclos_em(e: &Estado) -> Vec<String> {
+    let mut v: Vec<(i64, String)> = e
+        .telas
+        .iter()
+        .filter(|(_, t)| t["group"]["id"] == "ciclos")
+        .map(|(id, t)| (t["group"]["order"].as_i64().unwrap_or(0), id.clone()))
+        .collect();
+    v.sort();
+    v.into_iter().map(|(_, id)| id).collect()
+}
+
+/// Quantas Telas `oc-*` há em `e`.
+pub fn detalhes_em(e: &Estado) -> usize {
+    e.telas.keys().filter(|id| id.starts_with("oc-")).count()
 }
 
 impl Drop for GatewayFalso {

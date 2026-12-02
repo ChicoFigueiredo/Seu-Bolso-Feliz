@@ -1,0 +1,517 @@
+//! A visão de UM ciclo para o card do Hub, os limites dos ciclos e o "Paguei os marcados"
+//! (cards por ciclo, revisão de 2026-12-02 da spec 18). Dados fictícios.
+
+use sbf_planejamento::{
+    Alteracao, Autor, Banco, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data, DiaDeCorte,
+    Fonte, Frequencia, IdOcorrencia, MotivoDaRecusa, Natureza, NovoRecorrente, OrigemDoPagamento,
+    Planejamento, PlanejamentoSqlite, Prazo, ResultadoDoHub, SemSaldos, Versao,
+};
+
+const HOJE: Data = Data {
+    ano: 2026,
+    mes: 11,
+    dia: 16,
+};
+
+fn comp(ano: i32, mes: u8) -> Competencia {
+    Competencia { ano, mes }
+}
+
+fn data(ano: i32, mes: u8, dia: u8) -> Data {
+    Data::nova(ano, mes, dia).expect("data")
+}
+
+fn servico() -> PlanejamentoSqlite {
+    PlanejamentoSqlite::novo(Banco::em_memoria().expect("banco"), Box::new(SemSaldos))
+}
+
+fn ciclo(nome: &str) -> Ciclo {
+    Ciclo::do_nome(nome, DiaDeCorte::PADRAO).expect("ciclo")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn criar(
+    s: &mut PlanejamentoSqlite,
+    nome: &str,
+    grupo: &str,
+    subgrupo: Option<&str>,
+    posicao: i64,
+    natureza: Natureza,
+    valor: i64,
+    dia: u8,
+) -> String {
+    s.aplicar(
+        Alteracao::CriarRecorrente {
+            recorrente: NovoRecorrente {
+                nome: nome.into(),
+                grupo: grupo.into(),
+                subgrupo: subgrupo.map(Into::into),
+                posicao,
+                natureza,
+                prazo: Prazo::SemFim,
+                primeira_versao: Versao {
+                    id: String::new(),
+                    desde: comp(2026, 10),
+                    valor: Some(Centavos(valor)),
+                    certeza: Certeza::Confirmado,
+                    fonte: Fonte::Usuario,
+                    frequencia: Frequencia::Mensal { dia },
+                    conta: None,
+                    centro: Some("Casa".into()),
+                    fornecedor: None,
+                    categoria: None,
+                    nota: None,
+                },
+            },
+            origem: None,
+        },
+        Autor::Usuario,
+    )
+    .expect("criar")
+    .alvo
+}
+
+fn id(recorrente: &str, c: Competencia) -> IdOcorrencia {
+    IdOcorrencia {
+        recorrente: recorrente.into(),
+        competencia: c,
+        parcela: None,
+    }
+}
+
+fn visao(s: &PlanejamentoSqlite, nome: &str) -> sbf_planejamento::VisaoDoCicloDoPlano {
+    s.visao_do_ciclo(ciclo(nome), HOJE).expect("visão")
+}
+
+fn nomes(v: &[sbf_planejamento::OcorrenciaDoHub]) -> Vec<&str> {
+    v.iter().map(|o| o.nome.as_str()).collect()
+}
+
+#[test]
+fn o_ciclo_traz_so_as_ocorrencias_dele_na_ordem_da_janela_e_sem_atrasadas_de_antes() {
+    let mut s = servico();
+    criar(
+        &mut s,
+        "Diarista",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        60_000,
+        5,
+    );
+    criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    criar(
+        &mut s,
+        "Streaming",
+        "Lar",
+        Some("Telas"),
+        1,
+        Natureza::Saida,
+        4_000,
+        8,
+    );
+    criar(&mut s, "Luz", "Lar", None, 2, Natureza::Saida, 20_000, 12);
+
+    let atual = visao(&s, "2026-10");
+    assert_eq!(atual.ciclo, ciclo("2026-10"));
+    // Grupo pela posição; dentro dele, subgrupo pela menor posição e linha pela posição.
+    assert_eq!(
+        nomes(&atual.saidas),
+        vec!["Aluguel", "Diarista", "Streaming", "Luz"]
+    );
+    let streaming = &atual.saidas[2];
+    assert_eq!(streaming.subgrupo.as_deref(), Some("Telas"));
+    assert_eq!(streaming.grupo, "Lar");
+    assert_eq!(streaming.posicao, 1);
+    assert_eq!(streaming.natureza, Natureza::Saida);
+    // Tudo vence entre 20/10 e 19/11.
+    assert!(
+        atual
+            .saidas
+            .iter()
+            .all(|o| ciclo("2026-10").contem(o.vencimento))
+    );
+
+    // As de outubro (05/10 e as demais) moram no ciclo 2026-09, que não é o de hoje: o card dele
+    // mostra o que é dele, e o atual não repete atrasada de antes.
+    let antes = visao(&s, "2026-09");
+    assert!(nomes(&antes.saidas).contains(&"Diarista"));
+    assert!(
+        antes
+            .saidas
+            .iter()
+            .all(|o| o.vencimento.mes == 10 || o.vencimento.mes == 9)
+    );
+    assert_eq!(
+        atual.saidas.iter().filter(|o| o.nome == "Diarista").count(),
+        1,
+        "a Diarista atrasada de outubro não entra no ciclo de novembro"
+    );
+}
+
+#[test]
+fn entradas_e_outras_naturezas_ficam_a_parte_das_saidas() {
+    let mut s = servico();
+    criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    let salario = criar(
+        &mut s,
+        "Salário",
+        "Renda",
+        None,
+        1,
+        Natureza::Entrada,
+        500_000,
+        25,
+    );
+    criar(
+        &mut s,
+        "Reembolso",
+        "Renda",
+        None,
+        2,
+        Natureza::Entrada,
+        30_000,
+        28,
+    );
+    criar(
+        &mut s,
+        "INSS",
+        "Renda",
+        None,
+        3,
+        Natureza::DescontoEmFolha,
+        50_000,
+        25,
+    );
+
+    // Ciclo 2026-10 (20/10 a 19/11): o salário e o reembolso de outubro (25/10 e 28/10).
+    let v = visao(&s, "2026-10");
+    assert_eq!(nomes(&v.saidas), vec!["Aluguel"]);
+    assert_eq!(nomes(&v.outras), vec!["INSS"]);
+    assert_eq!(v.outras[0].natureza, Natureza::DescontoEmFolha);
+    assert_eq!(v.entradas.salario_previsto, Centavos(500_000));
+    assert_eq!(v.entradas.outras_previsto, Centavos(30_000));
+    assert_eq!(v.entradas.salario_recebido, Centavos(0));
+    assert_eq!(v.entradas.outras_recebido, Centavos(0));
+
+    // O salário recebido (pago informado) soma ao recebido, separado do resto.
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id(&salario, comp(2026, 10)),
+            valor: Centavos(500_000),
+            data: data(2026, 11, 16),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("recebi");
+    let v = visao(&s, "2026-10");
+    assert_eq!(v.entradas.salario_recebido, Centavos(500_000));
+    assert_eq!(v.entradas.outras_recebido, Centavos(0));
+}
+
+#[test]
+fn os_limites_vao_do_inicio_do_acompanhamento_ao_horizonte() {
+    let mut s = servico();
+    criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    // Sem início do acompanhamento: a primeira competência de algum compromisso (outubro, o
+    // dia 1 cai no ciclo que começou em 20/09).
+    let l = s.limites_dos_ciclos(HOJE).expect("limites");
+    assert_eq!(l.primeiro, ciclo("2026-09"));
+    // 360 meses a partir de novembro/2026: o último é o ciclo de outubro de 2056.
+    assert_eq!(l.ultimo, ciclo("2056-10"));
+
+    s.definir_inicio_do_acompanhamento(data(2026, 10, 20))
+        .expect("início");
+    let l = s.limites_dos_ciclos(HOJE).expect("limites");
+    assert_eq!(l.primeiro, ciclo("2026-10"));
+}
+
+fn marcada(s: &PlanejamentoSqlite, nome: &str, rec: &str, c: Competencia) -> (String, String) {
+    let o = s
+        .visao_do_ciclo(ciclo(nome), HOJE)
+        .expect("visão")
+        .saidas
+        .into_iter()
+        .find(|o| o.id == id(rec, c).to_string())
+        .expect("ocorrência no ciclo");
+    (id(rec, c).to_string(), o.revisao)
+}
+
+#[test]
+fn paguei_marcados_num_ciclo_passado_usa_o_vencimento_e_no_corrente_usa_hoje() {
+    let mut s = servico();
+    let diarista = criar(
+        &mut s,
+        "Diarista",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        60_000,
+        5,
+    );
+    let aluguel = criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+
+    // Ciclo passado (2026-09: 20/09 a 19/10): a Diarista de 05/10 e o Aluguel de 10/10.
+    let marcadas = vec![
+        marcada(&s, "2026-09", &diarista, comp(2026, 10)),
+        marcada(&s, "2026-09", &aluguel, comp(2026, 10)),
+    ];
+    let r = s
+        .informar_marcados_do_hub("acao-1", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("aplicar");
+    assert!(
+        matches!(&r, ResultadoDoHub::Aplicada { mensagem, .. } if mensagem == "2 pagamentos informados."),
+        "{r:?}"
+    );
+    let v = visao(&s, "2026-09");
+    let d = v.saidas.iter().find(|o| o.nome == "Diarista").expect("d");
+    assert_eq!(d.falta, Centavos(0));
+    assert_eq!(d.pagamentos.len(), 1);
+    assert_eq!(d.pagamentos[0].valor, Centavos(60_000));
+    assert_eq!(
+        d.pagamentos[0].data,
+        data(2026, 10, 5),
+        "a data é o vencimento"
+    );
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(a.pagamentos[0].data, data(2026, 10, 10));
+
+    // O mesmo id de ação: um efeito só.
+    let de_novo = s
+        .informar_marcados_do_hub("acao-1", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("de novo");
+    assert!(matches!(de_novo, ResultadoDoHub::JaAplicada { .. }));
+    let v = visao(&s, "2026-09");
+    assert_eq!(
+        v.saidas.iter().map(|o| o.pagamentos.len()).sum::<usize>(),
+        2,
+        "nada foi somado outra vez"
+    );
+
+    // Ciclo corrente (2026-10: 20/10 a 19/11): a data é hoje, mesmo que o vencimento seja antes.
+    let marcadas = vec![marcada(&s, "2026-10", &diarista, comp(2026, 11))];
+    s.informar_marcados_do_hub("acao-2", ciclo("2026-10"), &marcadas, Autor::Hub, HOJE)
+        .expect("corrente");
+    let v = visao(&s, "2026-10");
+    let d = v.saidas.iter().find(|o| o.nome == "Diarista").expect("d");
+    assert_eq!(d.pagamentos[0].data, HOJE);
+    assert!(d.pagamentos[0].data <= HOJE, "nunca futura");
+}
+
+#[test]
+fn paguei_marcados_deixa_de_fora_o_que_mudou_e_diz_quantas() {
+    let mut s = servico();
+    let diarista = criar(
+        &mut s,
+        "Diarista",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        60_000,
+        5,
+    );
+    let aluguel = criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        2,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    let marcadas = vec![
+        marcada(&s, "2026-09", &diarista, comp(2026, 10)),
+        marcada(&s, "2026-09", &aluguel, comp(2026, 10)),
+    ];
+    // O Aluguel mudou depois de a Tela ser publicada (alguém pagou parte).
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: id(&aluguel, comp(2026, 10)),
+            valor: Centavos(10_000),
+            data: data(2026, 10, 10),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("mudou");
+    let r = s
+        .informar_marcados_do_hub("acao-9", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("aplicar");
+    match r {
+        ResultadoDoHub::Aplicada { mensagem, .. } => {
+            assert_eq!(
+                mensagem,
+                "1 pagamento informado. 1 mudou e ficou de fora: confira e marque de novo."
+            );
+        }
+        outro => panic!("{outro:?}"),
+    }
+    let v = visao(&s, "2026-09");
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(a.pagamentos.len(), 1, "só o pagamento que já existia");
+    assert_eq!(a.falta, Centavos(90_000));
+}
+
+#[test]
+fn paguei_marcados_sem_nada_a_aplicar_recusa_e_nao_guarda_o_id() {
+    let mut s = servico();
+    let diarista = criar(
+        &mut s,
+        "Diarista",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        60_000,
+        5,
+    );
+    let marcadas = vec![(
+        id(&diarista, comp(2026, 10)).to_string(),
+        "velha".to_owned(),
+    )];
+    let r = s
+        .informar_marcados_do_hub("acao-x", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("recusa");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::OcorrenciaMudou
+        }
+    );
+    // Recusar não guarda o id: com a revisão certa, o mesmo id aplica.
+    let marcadas = vec![marcada(&s, "2026-09", &diarista, comp(2026, 10))];
+    let r = s
+        .informar_marcados_do_hub("acao-x", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("aplica");
+    assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+}
+
+#[test]
+fn paguei_marcados_leva_o_informado_ate_o_previsto_mesmo_com_conciliado_parcial() {
+    let mut s = servico();
+    let aluguel = criar(
+        &mut s,
+        "Aluguel",
+        "Essencial",
+        None,
+        1,
+        Natureza::Saida,
+        100_000,
+        10,
+    );
+    // O banco já casou 30% do previsto; nada foi informado.
+    s.aplicar(
+        Alteracao::Conciliar {
+            conciliacao: Conciliacao {
+                ocorrencia: id(&aluguel, comp(2026, 10)),
+                movimento: "pluggy:txn_a".into(),
+                valor: Centavos(30_000),
+                data: data(2026, 10, 10),
+                confirmada: true,
+            },
+        },
+        Autor::Usuario,
+    )
+    .expect("conciliar");
+    let marcadas = vec![marcada(&s, "2026-09", &aluguel, comp(2026, 10))];
+    s.informar_marcados_do_hub("acao-1", ciclo("2026-09"), &marcadas, Autor::Hub, HOJE)
+        .expect("aplicar");
+    let v = visao(&s, "2026-09");
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(
+        a.pagamentos[0].valor,
+        Centavos(100_000),
+        "previsto − informado"
+    );
+    assert_eq!(a.informado, Centavos(100_000));
+    assert_eq!(a.falta, Centavos(0));
+    // Marcar de novo (a revisão da Tela mudou, e mesmo com a antiga) não grava nada.
+    let nova = vec![marcada(&s, "2026-09", &aluguel, comp(2026, 10))];
+    for (acao, m) in [("acao-2", &marcadas), ("acao-3", &nova)] {
+        let r = s
+            .informar_marcados_do_hub(acao, ciclo("2026-09"), m, Autor::Hub, HOJE)
+            .expect("de novo");
+        assert_eq!(
+            r,
+            ResultadoDoHub::Recusada {
+                motivo: MotivoDaRecusa::OcorrenciaMudou
+            }
+        );
+    }
+    let v = visao(&s, "2026-09");
+    let a = v.saidas.iter().find(|o| o.nome == "Aluguel").expect("a");
+    assert_eq!(a.pagamentos.len(), 1, "nada foi pago a mais");
+}
+
+#[test]
+fn a_entrada_de_nome_salarial_conta_como_salario() {
+    let mut s = servico();
+    criar(
+        &mut s,
+        "Abono salarial",
+        "Renda",
+        None,
+        1,
+        Natureza::Entrada,
+        200_000,
+        25,
+    );
+    criar(
+        &mut s,
+        "Reembolso",
+        "Renda",
+        None,
+        2,
+        Natureza::Entrada,
+        30_000,
+        28,
+    );
+    let v = visao(&s, "2026-10");
+    assert_eq!(v.entradas.salario_previsto, Centavos(200_000));
+    assert_eq!(v.entradas.outras_previsto, Centavos(30_000));
+}

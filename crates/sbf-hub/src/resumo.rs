@@ -3,6 +3,9 @@
 //! ligado mais tarde no mesmo dia, publica então; nunca o de um dia que já passou. Quando nada
 //! mais vence hoje nem está atrasado, resolve o alerta do dia.
 //!
+//! O resumo é do ciclo **corrente** (revisão de 2026-12-02): soma só o que é dele, e o alerta
+//! aponta para o card dele (`grupo/ciclos/ciclo-AAAA-MM`), não para um atrasado de ciclo antigo.
+//!
 //! Decisão pura: quem chama diz a data e a hora de São Paulo.
 
 use serde_json::{Value, json};
@@ -11,7 +14,7 @@ use sbf_livro::Data;
 
 use crate::formato::brl;
 use crate::plano::VisaoDoCiclo;
-use crate::telas::{Totais, totais};
+use crate::telas::{GRUPO_DOS_CICLOS, Totais, id_da_tela_do_ciclo, totais};
 
 /// A partir de que hora (São Paulo) o resumo sai.
 pub const HORA_DO_RESUMO: u32 = 8;
@@ -65,9 +68,9 @@ pub fn corpo(t: &Totais) -> String {
     partes.join("; ")
 }
 
-/// O evento do dia.
+/// O evento do dia, com a rota do card do ciclo corrente (`ciclo`).
 #[must_use]
-pub fn evento(hoje: Data, t: &Totais) -> Value {
+pub fn evento(hoje: Data, ciclo: &sbf_livro::Ciclo, t: &Totais) -> Value {
     json!({
         "eventId": format!("resumo:{hoje}"),
         "severity": "important",
@@ -75,6 +78,7 @@ pub fn evento(hoje: Data, t: &Totais) -> Value {
         "message": corpo(t),
         "ackRequired": false,
         "requestedPresentation": ["inbox", "push"],
+        "target": {"route": format!("grupo/{GRUPO_DOS_CICLOS}/{}", id_da_tela_do_ciclo(ciclo))},
     })
 }
 
@@ -92,7 +96,7 @@ pub fn decidir(v: &VisaoDoCiclo, hoje: Data, hora: u32, estado: &EstadoDoResumo)
         };
     }
     if pendencias(&t) > 0 {
-        Passo::Publicar(evento(hoje, &t))
+        Passo::Publicar(evento(hoje, &v.ciclo, &t))
     } else {
         Passo::Nada
     }
@@ -110,10 +114,10 @@ mod testes {
 
     fn visao(linhas: Vec<crate::plano::LinhaDoHub>) -> VisaoDoCiclo {
         VisaoDoCiclo {
-            inicio: d("2026-11-20"),
-            fim: d("2026-12-19"),
+            ciclo: sbf_livro::Ciclo::da_data(d("2026-12-01"), sbf_livro::DiaDeCorte::PADRAO),
             linhas,
-            atrasadas_de_antes: vec![],
+            outras: vec![],
+            entradas: crate::plano::EntradasDoHub::default(),
         }
     }
 
@@ -144,6 +148,23 @@ mod testes {
         assert_eq!(e["title"], "Resumo do dia");
         assert_eq!(e["message"], "3 vencem hoje · R$ 320,00; 1 em atraso");
         assert_eq!(e["ackRequired"], false);
+        // O alerta aponta para o card do ciclo corrente (20/11 a 19/12 é o ciclo 2026-11).
+        assert_eq!(e["target"]["route"], "grupo/ciclos/ciclo-2026-11");
+    }
+
+    #[test]
+    fn o_resumo_soma_so_o_ciclo_corrente() {
+        // Uma atrasada de outro ciclo nem entra na visão (cada card é de um ciclo): só a de hoje.
+        let v = visao(vec![linha_de_teste(
+            "h1",
+            "Internet",
+            d("2026-12-01"),
+            10_000,
+        )]);
+        let Passo::Publicar(e) = decidir(&v, d("2026-12-01"), 8, &EstadoDoResumo::default()) else {
+            panic!("devia publicar");
+        };
+        assert_eq!(e["message"], "1 vence hoje · R$ 100,00");
     }
 
     #[test]

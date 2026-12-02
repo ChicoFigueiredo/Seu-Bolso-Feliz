@@ -4,8 +4,8 @@
   "name": "Seu Bolso Feliz",
   "version": "0.1.0",
   "type": "declarative",
-  "minHubVersion": "0.13.0",
-  "minSdkVersion": "0.7.1",
+  "minHubVersion": "0.14.0",
+  "minSdkVersion": "0.8.0",
   "requestedCapabilities": ["share.receive"],
   "shareTargets": [
     {
@@ -17,5 +17,6 @@
   ],
   "enabled": true,
   "icon": "bolso",
-  "homeScreen": "falta-pagar"
+  "homeGroup": "ciclos",
+  "onDemand": { "actionId": "abrir-tela" }
 }

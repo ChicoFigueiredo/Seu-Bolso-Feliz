@@ -37,7 +37,8 @@ COMO TRABALHAR
 8. Valores e dados chegam mascarados ([CPF], [CONTA], [CHAVE-PIX], [ID-PIX]): nunca tente adivinhá-los nem peça ao usuário que os digite; o casamento por esses números é das ferramentas locais.
 9. \"Procura para trás os outros Pix do fulano\": `buscar_compromisso` para achar o compromisso, `procurar_para_tras` (varre o histórico todo; o favorecido é resolvido pela ferramenta, você nunca vê o CPF) e `propor_conciliacoes` com os `id` das `exatas`. As `ambiguas` não se propõem sozinhas: `perguntar` com uma opção por débito (id = o `id` curto). Se o usuário quer um padrão para o futuro, `propor_padrao` só com o `compromisso`.
 10. Com comprovante junto, o valor e a data dele (`campos_extraidos`) valem sobre qualquer outro: `informar_pagamento` os usa sozinho. Se o valor da ordem diverge do comprovante, `perguntar` (duas opções). Se o comprovante não foi lido, `informar_pagamento` recusa: diga isso ao usuário.
-11. No máximo {TETO_DE_CHAMADAS} chamadas de ferramenta por ordem; não repita chamada à toa. Pare assim que a ordem estiver atendida.
+11. Com um CICLO em foco, as ocorrências que as ferramentas listam são as DESSE ciclo (não as do ciclo de hoje). Se o ciclo já encerrou, o pagamento informado sem data explícita tem a data do VENCIMENTO da ocorrência (nunca depois do dia do envio); no ciclo do dia do envio, a data é o dia do envio.
+12. No máximo {TETO_DE_CHAMADAS} chamadas de ferramenta por ordem; não repita chamada à toa. Pare assim que a ordem estiver atendida.
 Responda em português do Brasil, em uma frase curta: o sistema monta o resumo do que foi aplicado e do que espera aprovação."
     )
 }
@@ -53,6 +54,19 @@ pub fn mensagem_da_ordem(ordem: &Ordem) -> String {
     )];
     if let Some(o) = &ordem.ocorrencia {
         contexto.push(format!("ocorrência em foco na tela do usuário: {o}"));
+    }
+    if let Some(c) = &ordem.ciclo {
+        let situacao = if c.fim < ordem.dia_do_envio {
+            "já encerrado"
+        } else {
+            "o ciclo do dia do envio ou um futuro"
+        };
+        contexto.push(format!(
+            "ciclo em foco na tela do usuário (o card de onde a ordem saiu): {} ({} a {}), {situacao}",
+            c.nome(),
+            dia(c.inicio),
+            dia(c.fim)
+        ));
     }
     if let Some((pergunta, opcao)) = &ordem.responde_a {
         contexto.push(format!(

@@ -165,15 +165,12 @@ impl Cenario {
         let g = GatewayFalso::iniciar();
         let plano = PlanoFalso::novo(
             d("2026-12-01"),
-            d("2026-11-20"),
-            d("2026-12-19"),
             vec![linha_de_teste(
                 "oc1",
                 "DigitalOcean",
                 d("2026-12-05"),
                 12_000,
             )],
-            vec![],
         );
         let relogio = RelogioFalso::em(MEIO_DIA);
         let ponte = Ponte::nova();
@@ -228,7 +225,7 @@ impl Cenario {
             textos,
         };
         assert!(
-            c.g.esperar(3000, |e| e.telas.contains_key("falta-pagar")),
+            c.g.esperar(3000, |e| e.telas.contains_key("ciclo-2026-11")),
             "a inicial não chegou"
         );
         c
@@ -237,9 +234,9 @@ impl Cenario {
     fn ordem(&self, id: &str, texto: &str) {
         self.g.enfileirar_criada_em(
             id,
-            "falta-pagar",
+            "ciclo-2026-11",
             "ordem",
-            &json!({"query": texto}),
+            &json!({"query": texto, "ciclo": "2026-11"}),
             // 2026-12-02T01:30Z: 01/12 22:30 em São Paulo.
             "2026-12-02T01:30:00.000Z",
         );
@@ -297,7 +294,7 @@ fn a_ordem_responde_na_hora_mesmo_com_a_rita_devagar_e_as_telas_saem_depois() {
     );
     // Quando a Rita termina, as Telas saem (sem esperar o long-poll de 10 s).
     assert!(c.tela_tem("propostas", "Mudar o centro de DigitalOcean para LG"));
-    assert!(c.tela_tem("falta-pagar", "1 proposta e 0 perguntas da Rita"));
+    assert!(c.tela_tem("ciclo-2026-11", "1 proposta e 0 perguntas da Rita"));
     assert_eq!(
         c.textos.lock().unwrap().as_slice(),
         ["Paguei a DigitalOcean, coloca no centro LG"]
@@ -389,7 +386,7 @@ fn pergunta_escolher_vira_nova_ordem_e_so_uma_escolha_vale() {
     let c = Cenario::iniciar(Roteiro::ComPergunta, 50);
     c.ordem("acao-1", "Paguei a DigitalOcean");
     assert!(c.tela_tem("propostas", "Qual das duas DigitalOcean?"));
-    assert!(c.tela_tem("falta-pagar", "1 pergunta"));
+    assert!(c.tela_tem("ciclo-2026-11", "1 pergunta"));
     c.agir(
         "es-1",
         "escolher",
@@ -420,7 +417,7 @@ fn sem_provedor_a_ordem_falha_e_a_tela_diz_o_que_fazer() {
     );
     assert!(c.tela_tem("propostas", "a Rita não está configurada"));
     assert!(c.tela_tem("propostas", "sbf rita ordens chave"));
-    assert!(c.tela_tem("falta-pagar", "Alguma ordem não foi atendida"));
+    assert!(c.tela_tem("ciclo-2026-11", "Alguma ordem não foi atendida"));
 }
 
 #[test]

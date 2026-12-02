@@ -7,15 +7,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use sha2::{Digest, Sha256};
 
-use sbf_livro::Data;
+use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
     AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeOrdem, AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    PagamentoDoHub, PainelDaRita, PlanoDoHub, PropostaDoHub, ResultadoDaAcao, RitaDoHub,
-    VisaoDoCiclo,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, EntradasDoHub, ErroDoPlano, EstadoDaLinha,
+    LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita,
+    PlanoDoHub, PropostaDoHub, ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
 };
+use crate::telas::ciclo_a;
 
 /// A revisão de uma linha: hash do previsto, vencimento, estado, soma informada e conciliado.
 #[must_use]
@@ -42,6 +43,9 @@ pub fn linha_de_teste(id: &str, nome: &str, vencimento: Data, previsto: i64) -> 
         a_conferir: 0,
         estado: EstadoDaLinha::Prevista,
         centro: None,
+        grupo: "Essencial".to_owned(),
+        subgrupo: None,
+        natureza: NaturezaDaLinha::Saida,
         sem_valor_confirmado: false,
         revisao: String::new(),
         pagamentos: Vec::new(),
@@ -54,10 +58,12 @@ pub fn linha_de_teste(id: &str, nome: &str, vencimento: Data, previsto: i64) -> 
 #[derive(Debug)]
 struct Interno {
     hoje: Data,
-    inicio: Data,
-    fim: Data,
+    /// Todas as ocorrências do plano, de qualquer ciclo, na ordem de prioridade (a do teste).
     linhas: Vec<LinhaDoHub>,
-    atrasadas: Vec<LinhaDoHub>,
+    entradas: EntradasDoHub,
+    limites: LimitesDosCiclos,
+    /// Quantas vezes cada ciclo foi lido (o teste confere o que a ponte recalcula).
+    leituras: HashMap<String, usize>,
     aplicadas: HashMap<String, ResultadoDaAcao>,
     efeitos: usize,
     indisponivel: bool,
@@ -75,22 +81,21 @@ struct Interno {
 pub struct PlanoFalso(Arc<Mutex<Interno>>);
 
 impl PlanoFalso {
-    /// Um plano no ciclo `inicio..=fim`, com o "hoje" que `informar_pagamento` usa para recusar
-    /// data futura.
+    /// Um plano com as `linhas` (de qualquer ciclo) e o "hoje" que `informar_pagamento` usa para
+    /// recusar data futura. Os limites dos ciclos são 24 antes e 24 depois do ciclo de `hoje`
+    /// (mude com [`PlanoFalso::definir_limites`]).
     #[must_use]
-    pub fn novo(
-        hoje: Data,
-        inicio: Data,
-        fim: Data,
-        linhas: Vec<LinhaDoHub>,
-        atrasadas: Vec<LinhaDoHub>,
-    ) -> Self {
+    pub fn novo(hoje: Data, linhas: Vec<LinhaDoHub>) -> Self {
+        let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
         Self(Arc::new(Mutex::new(Interno {
             hoje,
-            inicio,
-            fim,
             linhas,
-            atrasadas,
+            entradas: EntradasDoHub::default(),
+            limites: LimitesDosCiclos {
+                primeiro: ciclo_a(corrente, -24),
+                ultimo: ciclo_a(corrente, 24),
+            },
+            leituras: HashMap::new(),
             aplicadas: HashMap::new(),
             efeitos: 0,
             indisponivel: false,
@@ -117,19 +122,39 @@ impl PlanoFalso {
     /// A linha `id` como está agora.
     #[must_use]
     pub fn linha(&self, id: &str) -> Option<LinhaDoHub> {
-        let d = self.dentro();
-        d.linhas
-            .iter()
-            .chain(d.atrasadas.iter())
-            .find(|l| l.id == id)
-            .cloned()
+        self.dentro().linhas.iter().find(|l| l.id == id).cloned()
     }
 
     /// Tira a ocorrência `id` do plano (saiu do ciclo).
     pub fn remover(&self, id: &str) {
-        let mut d = self.dentro();
-        d.linhas.retain(|l| l.id != id);
-        d.atrasadas.retain(|l| l.id != id);
+        self.dentro().linhas.retain(|l| l.id != id);
+    }
+
+    /// Põe uma ocorrência no plano (depois das que já estão).
+    pub fn acrescentar(&self, linha: LinhaDoHub) {
+        self.dentro().linhas.push(linha);
+    }
+
+    /// Muda o primeiro e o último ciclo que têm o que mostrar.
+    pub fn definir_limites(&self, primeiro: Ciclo, ultimo: Ciclo) {
+        self.dentro().limites = LimitesDosCiclos { primeiro, ultimo };
+    }
+
+    /// Põe o resumo das entradas (o mesmo em todos os ciclos).
+    pub fn definir_entradas(&self, entradas: EntradasDoHub) {
+        self.dentro().entradas = entradas;
+    }
+
+    /// Quantas vezes o ciclo `AAAA-MM` foi lido pela ponte.
+    #[must_use]
+    pub fn leituras_do_ciclo(&self, nome: &str) -> usize {
+        self.dentro().leituras.get(nome).copied().unwrap_or(0)
+    }
+
+    /// Quantas leituras de ciclo foram feitas, somando todos.
+    #[must_use]
+    pub fn leituras_no_total(&self) -> usize {
+        self.dentro().leituras.values().sum()
     }
 
     /// Muda o "hoje" do plano.
@@ -201,27 +226,109 @@ fn recalcular(l: &mut LinhaDoHub) {
 }
 
 fn achar<'a>(d: &'a mut Interno, id: &str) -> Option<&'a mut LinhaDoHub> {
-    let Interno {
-        linhas, atrasadas, ..
-    } = d;
-    linhas
-        .iter_mut()
-        .chain(atrasadas.iter_mut())
-        .find(|l| l.id == id)
+    d.linhas.iter_mut().find(|l| l.id == id)
 }
 
 impl PlanoDoHub for PlanoFalso {
-    fn visao(&self, _hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano> {
+    fn visao_do_ciclo(&self, ciclo: Ciclo, _hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        *d.leituras.entry(ciclo.nome()).or_default() += 1;
+        let do_ciclo = |l: &&LinhaDoHub| ciclo.contem(l.vencimento);
+        Ok(VisaoDoCiclo {
+            ciclo,
+            linhas: d
+                .linhas
+                .iter()
+                .filter(do_ciclo)
+                .filter(|l| l.natureza == NaturezaDaLinha::Saida)
+                .cloned()
+                .collect(),
+            outras: d
+                .linhas
+                .iter()
+                .filter(do_ciclo)
+                .filter(|l| l.natureza != NaturezaDaLinha::Saida)
+                .cloned()
+                .collect(),
+            entradas: d.entradas,
+        })
+    }
+
+    fn limites_dos_ciclos(&self, _hoje: Data) -> Result<LimitesDosCiclos, ErroDoPlano> {
         let d = self.dentro();
         if d.indisponivel {
             return Err(ErroDoPlano::Indisponivel);
         }
-        Ok(VisaoDoCiclo {
-            inicio: d.inicio,
-            fim: d.fim,
-            linhas: d.linhas.clone(),
-            atrasadas_de_antes: d.atrasadas.clone(),
-        })
+        Ok(d.limites)
+    }
+
+    fn informar_marcados(
+        &mut self,
+        a: AcaoDeInformarMarcados,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let passou = a.ciclo.fim < a.hoje;
+        let (mut aplicadas, mut de_fora) = (0_usize, 0_usize);
+        for (id, revisao) in &a.marcadas {
+            let numero = d.proximo_pagamento;
+            let Some(l) = achar(&mut d, id) else {
+                de_fora += 1;
+                continue;
+            };
+            if l.revisao != *revisao || l.falta <= 0 {
+                de_fora += 1;
+                continue;
+            }
+            let valor = crate::telas::valor_a_informar(l);
+            if valor <= 0 {
+                de_fora += 1;
+                continue;
+            }
+            l.pagamentos.push(PagamentoDoHub {
+                id: format!("pg{numero}"),
+                valor,
+                data: if passou {
+                    l.vencimento.min(a.hoje)
+                } else {
+                    a.hoje
+                },
+                origem: "manual".to_owned(),
+                desfazivel: l.conciliado == 0,
+            });
+            l.informado += valor;
+            recalcular(l);
+            d.proximo_pagamento += 1;
+            d.efeitos += 1;
+            aplicadas += 1;
+        }
+        if aplicadas == 0 {
+            return Ok(recusa(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let mut mensagem = if aplicadas == 1 {
+            "1 pagamento informado.".to_owned()
+        } else {
+            format!("{aplicadas} pagamentos informados.")
+        };
+        if de_fora > 0 {
+            let verbo = if de_fora == 1 {
+                "mudou e ficou de fora"
+            } else {
+                "mudaram e ficaram de fora"
+            };
+            mensagem.push_str(&format!(" {de_fora} {verbo}: confira e marque de novo."));
+        }
+        let r = ResultadoDaAcao::Aplicada { mensagem };
+        d.aplicadas.insert(a.acao_id, r.clone());
+        Ok(r)
     }
 
     fn informar_pagamento(&mut self, a: AcaoDeInformar) -> Result<ResultadoDaAcao, ErroDoPlano> {

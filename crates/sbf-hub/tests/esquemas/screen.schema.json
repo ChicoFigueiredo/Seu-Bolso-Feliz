@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://schemas.chico-hub.example.invalid/v1/screen.schema.json",
   "title": "Chico Hub Declarative Screen v1",
-  "description": "A whole Screen published by a plugin backend (M2M screens.publish) and rendered by the host with native Components. Sent whole on every update (no patches); version must increase; serialized size <= 256 KiB (checked by validateScreen). v0.2 (additive, still schemaVersion 1; the 0.2.0 extension adds the `search` and `results` Components and the ephemeral result Screen, `$defs/resultScreen`, returned by an Action result): optional `views` (the Visões toolbar) and the `card` Component (expandable; one presentation per view; optional lazy detail). v0.4 (additive): optional `group` (Screens of one group form a Submódulo whose history the host shows as a carousel, newest first) and the top-level `checklist` Component (decidable items, checked by default, decided by one button). v0.6 (additive): optional `menu` (header menu Actions without params; `awaitNewScreen` makes the host wait for a newer Screen of the group). v0.7 (additive): the `form` Component (typed fields sent as one Action), `durable` on action/search/form (the Action waits up to 7 days for the plugin) and `screenId` on a list item (tap opens that Screen of the same plugin).",
+  "description": "A whole Screen published by a plugin backend (M2M screens.publish) and rendered by the host with native Components. Sent whole on every update (no patches); version must increase; serialized size <= 256 KiB (checked by validateScreen). v0.2 (additive, still schemaVersion 1; the 0.2.0 extension adds the `search` and `results` Components and the ephemeral result Screen, `$defs/resultScreen`, returned by an Action result): optional `views` (the Visões toolbar) and the `card` Component (expandable; one presentation per view; optional lazy detail). v0.4 (additive): optional `group` (Screens of one group form a Submódulo whose history the host shows as a carousel, newest first) and the top-level `checklist` Component (decidable items, checked by default, decided by one button). v0.6 (additive): optional `menu` (header menu Actions without params; `awaitNewScreen` makes the host wait for a newer Screen of the group). v0.7 (additive): the `form` Component (typed fields sent as one Action), `durable` on action/search/form (the Action waits up to 7 days for the plugin) and `screenId` on a list item (tap opens that Screen of the same plugin). v0.8 (additive): `group.order/home/edge/extend` (ordered carousel with a home page and loading at the edges), `section.collapsed/summary`, a section inside a section (one level) and a checklist inside a section.",
   "type": "object",
   "additionalProperties": false,
   "required": ["schemaVersion", "screenId", "title", "version", "components"],
@@ -51,7 +51,17 @@
       "properties": {
         "id": { "$ref": "#/$defs/viewId" },
         "label": { "type": "string", "minLength": 1, "maxLength": 24 },
-        "icon": { "$ref": "#/$defs/componentId", "description": "iconId of an Icon the plugin published." }
+        "icon": { "$ref": "#/$defs/componentId", "description": "iconId of an Icon the plugin published." },
+        "order": { "type": "integer", "minimum": -9007199254740991, "maximum": 9007199254740991, "description": "v0.8: position in the carousel (lower = further left). When EVERY page of the group has it, the host sorts by it ascending; otherwise the 0.7 order (newest first) applies." },
+        "home": { "type": "boolean", "description": "v0.8: the carousel opens on this page (at most one per group; with several, the newest generatedAt wins). Without any, it opens on the highest order." },
+        "edge": { "enum": ["first", "last"], "description": "v0.8: \"first\" = nothing exists before this page, \"last\" = nothing after. The host does not ask for more pages on that side." },
+        "extend": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["actionId"],
+          "description": "v0.8: the Action the host sends (durable, with a clientRequestId) when the visible page is within 2 of an end that has no `edge`. Params are exactly {group, direction: \"before\"|\"after\", order}.",
+          "properties": { "actionId": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" } }
+        }
       }
     },
     "menuItem": {
@@ -411,12 +421,32 @@
       "type": "object",
       "additionalProperties": false,
       "required": ["type", "children"],
+      "dependentRequired": { "collapsed": ["id"] },
+      "description": "v0.8: may start collapsed (`collapsed`, which requires `id`), show a `summary` in the header, hold a checklist and ONE level of nested section (never three).",
       "properties": {
         "type": { "const": "section" },
         "id": { "$ref": "#/$defs/componentId" },
         "title": { "type": "string", "maxLength": 80 },
         "tooltip": { "$ref": "#/$defs/tooltip" },
-        "children": { "type": "array", "maxItems": 100, "items": { "$ref": "#/$defs/leaf" } }
+        "collapsed": { "type": "boolean", "description": "v0.8: starts collapsed; the header is tappable. The host remembers the state per plugin + screen + section id, so `id` is required whenever `collapsed` is present." },
+        "summary": { "type": "string", "maxLength": 80, "description": "v0.8: short text in the header, useful when collapsed (e.g. \"5 pagas · R$ 1.230,00\")." },
+        "children": { "type": "array", "maxItems": 100, "items": { "oneOf": [{ "$ref": "#/$defs/leaf" }, { "$ref": "#/$defs/checklist" }, { "$ref": "#/$defs/innerSection" }] } }
+      }
+    },
+    "innerSection": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type", "children"],
+      "dependentRequired": { "collapsed": ["id"] },
+      "description": "v0.8: a section inside a section (the only nesting allowed). Same as `section`, but its children are leaves or a checklist, never another section.",
+      "properties": {
+        "type": { "const": "section" },
+        "id": { "$ref": "#/$defs/componentId" },
+        "title": { "type": "string", "maxLength": 80 },
+        "tooltip": { "$ref": "#/$defs/tooltip" },
+        "collapsed": { "type": "boolean" },
+        "summary": { "type": "string", "maxLength": 80 },
+        "children": { "type": "array", "maxItems": 100, "items": { "oneOf": [{ "$ref": "#/$defs/leaf" }, { "$ref": "#/$defs/checklist" }] } }
       }
     },
     "passiveSection": {

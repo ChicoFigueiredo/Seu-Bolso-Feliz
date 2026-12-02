@@ -20,9 +20,9 @@ use crate::banco::{de_rfc3339, novo_id, rfc3339};
 use crate::escrita::aplicar_na;
 use crate::modelo::Calculadora;
 use crate::{
-    Alteracao, AlvoDoDocumento, Autor, Centavos, Ciclo, Data, DiaDeCorte, EstadoDaOcorrencia,
-    Filtro, IdOcorrencia, Natureza, Ocorrencia, OrigemDoPagamento, Periodo, Planejamento,
-    Resultado, TipoDeDocumento,
+    Alteracao, AlvoDoDocumento, Autor, Centavos, Ciclo, Competencia, Data, DiaDeCorte,
+    EstadoDaOcorrencia, Filtro, HORIZONTE_MESES, IdOcorrencia, Natureza, Ocorrencia,
+    OrigemDoPagamento, Periodo, Planejamento, Resultado, TipoDeDocumento,
 };
 
 /// O motivo de o Hub ter sido recusado (nada foi gravado, salvo o item de Para resolver da
@@ -124,6 +124,12 @@ pub struct OcorrenciaDoHub {
     pub estado: EstadoDaOcorrencia,
     pub centro: Option<String>,
     pub grupo: String,
+    /// O subgrupo (nível 2), se tem.
+    pub subgrupo: Option<String>,
+    /// A prioridade da linha dentro do grupo (menor vem antes).
+    pub posicao: i64,
+    /// Como o dinheiro se move: o card do Hub separa as saídas dos descontos em folha e do resto.
+    pub natureza: Natureza,
     /// Sem valor, ou valor só estimado: o total que a inclui é estimativa.
     pub sem_valor_confirmado: bool,
     /// [`revisao_da_ocorrencia`]: a ação do Hub volta com ela.
@@ -142,6 +148,34 @@ pub struct VisaoDoPlano {
     pub no_ciclo: Vec<OcorrenciaDoHub>,
     /// As ainda devidas de ciclos anteriores.
     pub em_atraso_de_antes: Vec<OcorrenciaDoHub>,
+}
+
+/// O que entra no ciclo: previsto e recebido, o salário à parte do resto.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct EntradasDoCiclo {
+    pub salario_previsto: Centavos,
+    pub salario_recebido: Centavos,
+    pub outras_previsto: Centavos,
+    pub outras_recebido: Centavos,
+}
+
+/// A visão de um ciclo para o card do Hub: as saídas na ordem de prioridade (grupo → subgrupo →
+/// linha), o que não é saída de caixa e o resumo das entradas. Sem "em atraso de antes".
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VisaoDoCicloDoPlano {
+    pub ciclo: Ciclo,
+    /// As saídas (`Natureza::Saida`), na ordem de prioridade da janela.
+    pub saidas: Vec<OcorrenciaDoHub>,
+    /// Desconto em folha, passagem e compra dentro da fatura, por vencimento.
+    pub outras: Vec<OcorrenciaDoHub>,
+    pub entradas: EntradasDoCiclo,
+}
+
+/// O primeiro e o último ciclo que têm o que mostrar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LimitesDosCiclos {
+    pub primeiro: Ciclo,
+    pub ultimo: Ciclo,
 }
 
 /// A revisão de uma ocorrência: 12 hexadecimais do sha256 de previsto, vencimento, estado,
@@ -423,98 +457,330 @@ impl PlanejamentoSqlite {
     /// # Errors
     /// Falha do SQLite.
     pub fn visao_para_o_hub(&self, hoje: Data) -> Resultado<VisaoDoPlano> {
-        let ciclo = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        self.visao_para_o_hub_em(Ciclo::da_data(hoje, DiaDeCorte::PADRAO), hoje)
+    }
+
+    /// Como [`Self::visao_para_o_hub`], para qualquer `ciclo` (a Rita atende uma ordem que saiu
+    /// do card de um ciclo). As atrasadas de antes só vêm no ciclo de `hoje`: o de outro ciclo
+    /// lista as ocorrências dele e mais nada.
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn visao_para_o_hub_em(&self, ciclo: Ciclo, hoje: Data) -> Resultado<VisaoDoPlano> {
+        let e_de_hoje = ciclo == Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
         let controle = self.controle(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje)?;
         let c = self.banco.conexao();
         let pagamentos = banco::ler_pagamentos(c, None, false)?;
         let conciliacoes = banco::ler_conciliacoes(c, None)?;
 
-        let montar =
-            |linhas: Vec<Ocorrencia>| -> Resultado<Vec<OcorrenciaDoHub>> {
-                let mut visiveis: Vec<Ocorrencia> = linhas
-                    .into_iter()
-                    .filter(|o| {
-                        matches!(o.natureza, Natureza::Saida)
-                            && !o.suprimida()
-                            && o.estado != EstadoDaOcorrencia::Dispensada
-                    })
-                    .collect();
-                visiveis.sort_by(|a, b| {
-                    a.vencimento
-                        .cmp(&b.vencimento)
-                        .then_with(|| a.nome.cmp(&b.nome))
-                        .then_with(|| a.id.cmp(&b.id))
-                });
-                visiveis
-                    .iter()
-                    .map(|o| {
-                        let dono = &o.id.recorrente;
-                        let pagamentos_da_ocorrencia = pagamentos
-                            .get(dono)
-                            .into_iter()
-                            .flatten()
-                            .filter(|p| p.ocorrencia == o.id)
-                            .map(|p| PagamentoDoHub {
-                                id: p.id.clone(),
-                                valor: p.valor,
-                                data: p.data,
-                                origem: p.origem,
-                                ordem: p.ordem.clone(),
-                                desfazivel: true,
-                            })
-                            .collect();
-                        let mut provas: Vec<ProvaDoHub> =
-                        banco::ler_documentos(c, dono, Some(&o.id.to_string()))?
-                            .into_iter()
-                            .filter(|d| {
-                                matches!(&d.alvo, AlvoDoDocumento::Ocorrencia { id } if *id == o.id)
-                            })
-                            .map(|d| ProvaDoHub::Documento {
-                                tipo: d.tipo,
-                                nome: d.nome,
-                                // Sem data no documento, vale o dia (de São Paulo) em que ele
-                                // foi ligado: a prova não se descarta por falta de data.
-                                data: d.data.or_else(|| {
-                                    de_rfc3339(&d.quando).map(Data::de_instante_em_sao_paulo)
-                                }),
-                            })
-                            .collect();
-                        provas.extend(
-                            conciliacoes
-                                .get(dono)
-                                .into_iter()
-                                .flatten()
-                                .filter(|x| x.confirmada && x.ocorrencia == o.id)
-                                .map(|x| ProvaDoHub::Conciliacao {
-                                    data: x.data,
-                                    valor: x.valor,
-                                    pluggy: x.movimento.starts_with("pluggy:"),
-                                }),
-                        );
-                        Ok(OcorrenciaDoHub {
-                            id: o.id.to_string(),
-                            nome: o.nome.clone(),
-                            vencimento: o.vencimento,
-                            previsto: o.previsto,
-                            informado: o.pago_informado.unwrap_or_default(),
-                            conciliado: o.conciliado.unwrap_or_default(),
-                            falta: o.falta().unwrap_or_default(),
-                            a_conferir: o.a_conferir(),
-                            estado: o.estado,
-                            centro: o.centro.clone(),
-                            grupo: o.grupo.clone(),
-                            sem_valor_confirmado: o.e_incerta(),
-                            revisao: revisao_da_ocorrencia(o),
-                            pagamentos: pagamentos_da_ocorrencia,
-                            provas,
-                        })
-                    })
-                    .collect()
-            };
+        let montar = |linhas: Vec<Ocorrencia>| -> Resultado<Vec<OcorrenciaDoHub>> {
+            let mut visiveis: Vec<Ocorrencia> = linhas
+                .into_iter()
+                .filter(|o| {
+                    matches!(o.natureza, Natureza::Saida)
+                        && !o.suprimida()
+                        && o.estado != EstadoDaOcorrencia::Dispensada
+                })
+                .collect();
+            visiveis.sort_by(|a, b| {
+                a.vencimento
+                    .cmp(&b.vencimento)
+                    .then_with(|| a.nome.cmp(&b.nome))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+            visiveis
+                .iter()
+                .map(|o| ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes))
+                .collect()
+        };
         Ok(VisaoDoPlano {
             ciclo,
             no_ciclo: montar(controle.linhas)?,
-            em_atraso_de_antes: montar(controle.atrasadas_de_antes)?,
+            em_atraso_de_antes: if e_de_hoje {
+                montar(controle.atrasadas_de_antes)?
+            } else {
+                Vec::new()
+            },
         })
     }
+
+    /// A visão de UM ciclo para o card do Hub: as saídas na ordem de prioridade (grupo →
+    /// subgrupo → linha, a mesma regra da janela), as outras naturezas e o resumo das entradas.
+    /// Nada de "em atraso de antes": uma ocorrência atrasada conta no ciclo dela. Dispensada e
+    /// suprimida ficam fora; adiada vale pelo vencimento novo.
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn visao_do_ciclo(&self, ciclo: Ciclo, hoje: Data) -> Resultado<VisaoDoCicloDoPlano> {
+        let controle = self.controle(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje)?;
+        let c = self.banco.conexao();
+        let pagamentos = banco::ler_pagamentos(c, None, false)?;
+        let conciliacoes = banco::ler_conciliacoes(c, None)?;
+
+        let visiveis: Vec<Ocorrencia> = controle
+            .linhas
+            .into_iter()
+            .filter(|o| !o.suprimida() && o.estado != EstadoDaOcorrencia::Dispensada)
+            .collect();
+        let saidas_cruas: Vec<Ocorrencia> = visiveis
+            .iter()
+            .filter(|o| matches!(o.natureza, Natureza::Saida))
+            .cloned()
+            .collect();
+        let mut saidas = Vec::new();
+        for g in crate::agrupar_por_prioridade(&controle.grupos, &saidas_cruas) {
+            for o in g.linhas() {
+                saidas.push(ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?);
+            }
+        }
+        let mut outras_cruas: Vec<&Ocorrencia> = visiveis
+            .iter()
+            .filter(|o| {
+                matches!(
+                    o.natureza,
+                    Natureza::DescontoEmFolha
+                        | Natureza::Passagem { .. }
+                        | Natureza::DentroDaFatura
+                )
+            })
+            .collect();
+        outras_cruas.sort_by(|a, b| {
+            a.vencimento
+                .cmp(&b.vencimento)
+                .then_with(|| a.nome.cmp(&b.nome))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let mut outras = Vec::new();
+        for o in outras_cruas {
+            outras.push(ocorrencia_do_hub(c, o, &pagamentos, &conciliacoes)?);
+        }
+        let mut entradas = EntradasDoCiclo::default();
+        for o in visiveis
+            .iter()
+            .filter(|o| matches!(o.natureza, Natureza::Entrada))
+        {
+            let previsto = o.previsto.unwrap_or_default();
+            let recebido = o
+                .pago_informado
+                .unwrap_or_default()
+                .max(o.conciliado.unwrap_or_default());
+            if e_salario(c, o)? {
+                entradas.salario_previsto += previsto;
+                entradas.salario_recebido += recebido;
+            } else {
+                entradas.outras_previsto += previsto;
+                entradas.outras_recebido += recebido;
+            }
+        }
+        Ok(VisaoDoCicloDoPlano {
+            ciclo,
+            saidas,
+            outras,
+            entradas,
+        })
+    }
+
+    /// Até onde os ciclos têm o que mostrar: do primeiro (o início do acompanhamento ou a
+    /// primeira competência de algum compromisso) ao último do horizonte de projeção (360
+    /// meses a partir do ciclo de `hoje`).
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn limites_dos_ciclos(&self, hoje: Data) -> Resultado<LimitesDosCiclos> {
+        let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        let primeira_data = match self.inicio_do_acompanhamento()? {
+            Some(d) => Some(d),
+            None => self
+                .recorrentes(false)?
+                .iter()
+                .filter_map(|r| r.versoes.first().map(|v| v.desde))
+                .min()
+                .map(|c| Data {
+                    ano: c.ano,
+                    mes: c.mes,
+                    dia: 1,
+                }),
+        };
+        let primeiro = primeira_data
+            .map_or(corrente, |d| Ciclo::da_data(d, DiaDeCorte::PADRAO))
+            .min(corrente);
+        let fim = Competencia::de_data(hoje).somar_meses(i32::from(HORIZONTE_MESES) - 1);
+        let ultimo = Ciclo::do_mes(fim.ano, fim.mes, DiaDeCorte::PADRAO);
+        Ok(LimitesDosCiclos { primeiro, ultimo })
+    }
+
+    /// "Paguei os marcados", vindo do Hub: informa, numa transação só e uma vez só por
+    /// `acao_id`, o que falta de cada ocorrência de `marcadas` (`(id em texto, revisão da Tela)`). A data
+    /// é o vencimento (limitado a `hoje`) quando o `ciclo` do card já terminou, e `hoje` no ciclo
+    /// corrente: nunca futura. Cada ocorrência é conferida contra a revisão: as que mudaram, as
+    /// que já não faltam nada e as que sumiram ficam de fora e a mensagem diz quantas.
+    ///
+    /// Sem nenhuma aplicada nada é gravado nem guardado (o Hub pode mandar de novo).
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado) ou alteração inválida.
+    pub fn informar_marcados_do_hub(
+        &mut self,
+        acao_id: &str,
+        ciclo: Ciclo,
+        marcadas: &[(String, String)],
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora = rfc3339(self.agora());
+        let calculadora = &self.calculadora;
+        let tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        let ciclo_passou = ciclo.fim < hoje;
+        let (mut aplicadas, mut de_fora) = (0_usize, 0_usize);
+        for (texto, revisao) in marcadas {
+            let Some(id) = IdOcorrencia::de_texto(texto) else {
+                de_fora += 1;
+                continue;
+            };
+            let Some(atual) = ocorrencia_atual(&tx, calculadora, &id, hoje)? else {
+                de_fora += 1;
+                continue;
+            };
+            // O valor leva o informado até o previsto (previsto − informado), não a falta: o
+            // conciliado conta no pago mas não é pagamento informado, e gravar a falta deixaria
+            // o informado aquém do previsto (marcar de novo pagaria a mais).
+            let falta = atual.falta().unwrap_or_default();
+            let valor = atual
+                .previsto
+                .map_or(0, |p| p.0 - atual.pago_informado.unwrap_or_default().0);
+            if revisao_da_ocorrencia(&atual) != *revisao || falta.0 <= 0 || valor <= 0 {
+                de_fora += 1;
+                continue;
+            }
+            let data = if ciclo_passou {
+                atual.vencimento.min(hoje)
+            } else {
+                hoje
+            };
+            let recibo = aplicar_na(
+                &tx,
+                &Alteracao::InformarPagamento {
+                    ocorrencia: id,
+                    valor: Centavos(valor),
+                    data,
+                    prova: None,
+                    ordem: None,
+                    origem: OrigemDoPagamento::Manual,
+                },
+                &autor,
+                &agora,
+            )?;
+            if recibo.alteracao_id.is_empty() {
+                de_fora += 1;
+            } else {
+                aplicadas += 1;
+            }
+        }
+        if aplicadas == 0 {
+            // Nada foi gravado: a transação some sem commit e o id não é guardado.
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let mut mensagem = if aplicadas == 1 {
+            "1 pagamento informado.".to_owned()
+        } else {
+            format!("{aplicadas} pagamentos informados.")
+        };
+        if de_fora > 0 {
+            let verbo = if de_fora == 1 {
+                "mudou e ficou de fora"
+            } else {
+                "mudaram e ficaram de fora"
+            };
+            mensagem.push_str(&format!(" {de_fora} {verbo}: confira e marque de novo."));
+        }
+        guardar_acao(&tx, acao_id, "informar_marcados", &mensagem, None, &agora)?;
+        tx.commit()?;
+        Ok(ResultadoDoHub::Aplicada {
+            mensagem,
+            pagamento_id: None,
+        })
+    }
+}
+
+/// A entrada é salário? A que tem composição de rubricas na competência (contracheque), ou a de
+/// nome com o radical "salari" (casa "salário" e "salarial").
+fn e_salario(c: &Connection, o: &Ocorrencia) -> Resultado<bool> {
+    if banco::ler_composicao(c, &o.id.recorrente, o.id.competencia)?.is_some() {
+        return Ok(true);
+    }
+    Ok(crate::conciliacao::normalizar(&o.nome).contains("salari"))
+}
+
+fn ocorrencia_do_hub(
+    c: &Connection,
+    o: &Ocorrencia,
+    pagamentos: &std::collections::HashMap<String, Vec<crate::PagamentoInformado>>,
+    conciliacoes: &std::collections::HashMap<String, Vec<crate::Conciliacao>>,
+) -> Resultado<OcorrenciaDoHub> {
+    let dono = &o.id.recorrente;
+    let pagamentos_da_ocorrencia = pagamentos
+        .get(dono)
+        .into_iter()
+        .flatten()
+        .filter(|p| p.ocorrencia == o.id)
+        .map(|p| PagamentoDoHub {
+            id: p.id.clone(),
+            valor: p.valor,
+            data: p.data,
+            origem: p.origem,
+            ordem: p.ordem.clone(),
+            desfazivel: true,
+        })
+        .collect();
+    let mut provas: Vec<ProvaDoHub> = banco::ler_documentos(c, dono, Some(&o.id.to_string()))?
+        .into_iter()
+        .filter(|d| matches!(&d.alvo, AlvoDoDocumento::Ocorrencia { id } if *id == o.id))
+        .map(|d| ProvaDoHub::Documento {
+            tipo: d.tipo,
+            nome: d.nome,
+            // Sem data no documento, vale o dia (de São Paulo) em que ele foi ligado: a prova
+            // não se descarta por falta de data.
+            data: d
+                .data
+                .or_else(|| de_rfc3339(&d.quando).map(Data::de_instante_em_sao_paulo)),
+        })
+        .collect();
+    provas.extend(
+        conciliacoes
+            .get(dono)
+            .into_iter()
+            .flatten()
+            .filter(|x| x.confirmada && x.ocorrencia == o.id)
+            .map(|x| ProvaDoHub::Conciliacao {
+                data: x.data,
+                valor: x.valor,
+                pluggy: x.movimento.starts_with("pluggy:"),
+            }),
+    );
+    Ok(OcorrenciaDoHub {
+        id: o.id.to_string(),
+        nome: o.nome.clone(),
+        vencimento: o.vencimento,
+        previsto: o.previsto,
+        informado: o.pago_informado.unwrap_or_default(),
+        conciliado: o.conciliado.unwrap_or_default(),
+        falta: o.falta().unwrap_or_default(),
+        a_conferir: o.a_conferir(),
+        estado: o.estado,
+        centro: o.centro.clone(),
+        grupo: o.grupo.clone(),
+        subgrupo: o.subgrupo.clone(),
+        posicao: o.posicao,
+        natureza: o.natureza,
+        sem_valor_confirmado: o.e_incerta(),
+        revisao: revisao_da_ocorrencia(o),
+        pagamentos: pagamentos_da_ocorrencia,
+        provas,
+    })
 }

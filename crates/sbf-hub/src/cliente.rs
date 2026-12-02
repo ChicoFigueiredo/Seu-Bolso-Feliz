@@ -5,8 +5,7 @@
 //!   não tenta de novo.
 //! - Nunca devolve, nem em erro, o corpo da resposta, o token ou o segredo.
 //!
-//! O Gateway não tem `DELETE` de Tela: um detalhe que saiu do ciclo é substituído por
-//! [`crate::telas::tela_encerrada`], não apagado.
+//! O Gateway 0.8 tem `DELETE /screens/{id}`: o cache de detalhes da ponte apaga o que sai dele.
 
 use std::time::{Duration, Instant};
 
@@ -402,6 +401,20 @@ impl ClienteHub {
         let id = tela["screenId"].as_str().ok_or(ErroDoGateway::Resposta)?;
         let caminho = self.caminho(&format!("screens/{id}"));
         self.enviar(Method::PUT, &caminho, Some(tela), None, Duration::ZERO)
+            .map(|_| ())
+    }
+
+    /// `DELETE /screens/{screenId}`: apaga uma Tela do próprio plugin (204). Uma Tela que já não
+    /// existe é [`ErroDoGateway::NaoEncontrado`]: quem chama costuma ignorar.
+    ///
+    /// # Errors
+    /// [`ErroDoGateway`].
+    pub fn apagar_tela(&mut self, tela_id: &str) -> Result<(), ErroDoGateway> {
+        if tela_id.is_empty() || tela_id.contains(['/', '?', '#']) {
+            return Err(ErroDoGateway::Resposta);
+        }
+        let caminho = self.caminho(&format!("screens/{tela_id}"));
+        self.enviar(Method::DELETE, &caminho, None, None, Duration::ZERO)
             .map(|_| ())
     }
 

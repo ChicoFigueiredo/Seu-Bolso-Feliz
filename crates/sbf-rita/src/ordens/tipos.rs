@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use sbf_ia::NaturezaDoCusto;
-use sbf_planejamento::Data;
+use sbf_planejamento::{Ciclo, Data};
 
 /// Uma ordem à Rita: o que o usuário pediu pelo celular, escrito ou ditado.
 ///
@@ -22,6 +22,9 @@ pub struct Ordem {
     pub dia_do_envio: Data,
     /// A ocorrência que a Tela do usuário mostrava, se ele partiu dela.
     pub ocorrencia: Option<String>,
+    /// O ciclo do card de onde o usuário partiu, se partiu de um: as ferramentas listam as
+    /// ocorrências daquele ciclo, e a data do pagamento de um ciclo já encerrado é o vencimento.
+    pub ciclo: Option<Ciclo>,
     pub documento: Option<DocumentoDaOrdem>,
     /// `(id da pergunta, id da opção escolhida)`, quando a ordem responde a uma pergunta.
     pub responde_a: Option<(String, String)>,
@@ -48,6 +51,7 @@ impl Ordem {
             texto: texto.into(),
             dia_do_envio,
             ocorrencia: None,
+            ciclo: None,
             documento: None,
             responde_a: None,
             pergunta_aberta: None,

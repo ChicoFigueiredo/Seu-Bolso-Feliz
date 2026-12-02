@@ -520,60 +520,34 @@ impl Grade {
 
 /// Agrupa as linhas em grupo → subgrupo → linha, na ordem de prioridade (D12): o grupo pela
 /// sua `posicao`, o subgrupo pela menor `posicao` de suas linhas, a linha por `posicao` e
-/// vencimento. Grupo que não está na lista de grupos vai para o fim, sem perder linha.
+/// vencimento. Grupo que não está na lista de grupos vai para o fim, sem perder linha. A regra
+/// mora em `sbf_planejamento::agrupar_por_prioridade` (o Chico Hub usa a mesma).
 pub fn montar_grade(c: &Controle) -> Grade {
-    let posicao_do_grupo = |nome: &str| {
-        c.grupos
-            .iter()
-            .find(|g| g.nome == nome)
-            .map_or(i64::MAX, |g| g.posicao)
-    };
     let mut grupos: Vec<GrupoVm> = Vec::new();
-    for o in &c.linhas {
-        let i = match grupos.iter().position(|g| g.nome == o.grupo) {
-            Some(i) => i,
-            None => {
-                grupos.push(GrupoVm {
-                    nome: o.grupo.clone(),
-                    posicao: posicao_do_grupo(&o.grupo),
-                    subgrupos: Vec::new(),
-                    total: Subtotais::default(),
-                });
-                grupos.len() - 1
-            }
-        };
-        let g = &mut grupos[i];
-        let j = match g.subgrupos.iter().position(|s| s.nome == o.subgrupo) {
-            Some(j) => j,
-            None => {
-                g.subgrupos.push(SubgrupoVm {
-                    nome: o.subgrupo.clone(),
-                    linhas: Vec::new(),
-                    total: Subtotais::default(),
-                });
-                g.subgrupos.len() - 1
-            }
-        };
-        g.subgrupos[j].linhas.push(o.clone());
-    }
-    let chave_da_linha = |o: &Ocorrencia| (o.posicao, o.vencimento, o.nome.clone());
-    for g in &mut grupos {
-        for s in &mut g.subgrupos {
-            s.linhas.sort_by_key(chave_da_linha);
+    for g in sbf_planejamento::agrupar_por_prioridade(&c.grupos, &c.linhas) {
+        let mut subgrupos: Vec<SubgrupoVm> = Vec::new();
+        for s in g.subgrupos {
+            let mut total = Subtotais::default();
             for o in &s.linhas {
-                s.total.somar_linha(o);
+                total.somar_linha(o);
             }
+            subgrupos.push(SubgrupoVm {
+                nome: s.nome,
+                linhas: s.linhas,
+                total,
+            });
         }
-        // O subgrupo vale pela sua linha mais prioritária.
-        g.subgrupos
-            .sort_by_key(|s| s.linhas.first().map(|o| o.posicao));
-        let mut t = Subtotais::default();
-        for s in &g.subgrupos {
-            t.somar(&s.total);
+        let mut total = Subtotais::default();
+        for s in &subgrupos {
+            total.somar(&s.total);
         }
-        g.total = t;
+        grupos.push(GrupoVm {
+            nome: g.nome,
+            posicao: g.posicao,
+            subgrupos,
+            total,
+        });
     }
-    grupos.sort_by(|a, b| a.posicao.cmp(&b.posicao).then(a.nome.cmp(&b.nome)));
     let mut total = Subtotais::default();
     for g in &grupos {
         total.somar(&g.total);

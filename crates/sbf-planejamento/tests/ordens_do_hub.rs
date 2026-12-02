@@ -18,10 +18,10 @@ fn dia(a: i32, m: u8, d: u8) -> Data {
 }
 
 #[test]
-fn a_versao_do_esquema_e_a_12() {
-    assert_eq!(VERSAO_DO_ESQUEMA, 12);
+fn a_versao_do_esquema_e_a_13() {
+    assert_eq!(VERSAO_DO_ESQUEMA, 13);
     let s = servico();
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 12);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 13);
 }
 
 #[test]
@@ -52,6 +52,7 @@ fn enfileira_uma_ordem_nova_com_o_que_o_envio_trouxe() {
             estado: "nova".to_owned(),
             resposta: None,
             responde_a: None,
+            ciclo: None,
         }]
     );
 }
@@ -218,7 +219,7 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
     }
     let mut s =
         PlanejamentoSqlite::novo(Banco::abrir(&caminho).expect("migrar"), Box::new(SemSaldos));
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 12);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 13);
     let acoes: i64 = s
         .banco
         .conexao()
@@ -248,4 +249,63 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
         .query_row("PRAGMA user_version", [], |l| l.get(0))
         .expect("v");
     assert_eq!(v, 10);
+}
+
+#[test]
+fn a_ordem_guarda_o_ciclo_do_card_de_onde_saiu() {
+    let mut s = servico();
+    assert!(
+        s.enfileirar_ordem_do_hub_no_ciclo(
+            "busca:c1",
+            OrigemDaOrdem::Busca,
+            "paguei a diarista",
+            dia(2026, 12, 2),
+            None,
+            Some("2026-10"),
+            None,
+        )
+        .expect("enfileirar")
+    );
+    // O mesmo id outra vez: a primeira vale, o ciclo não muda.
+    assert!(
+        !s.enfileirar_ordem_do_hub_no_ciclo(
+            "busca:c1",
+            OrigemDaOrdem::Busca,
+            "paguei a diarista",
+            dia(2026, 12, 2),
+            None,
+            Some("2026-11"),
+            None,
+        )
+        .expect("repetida")
+    );
+    let o = s.ordem_do_hub("busca:c1").expect("ler").expect("existe");
+    assert_eq!(o.ciclo.as_deref(), Some("2026-10"));
+    // Sem ciclo continua valendo (ordens do detalhe avulso e dos envios).
+    s.enfileirar_ordem_do_hub(
+        "busca:c2",
+        OrigemDaOrdem::Busca,
+        "x",
+        dia(2026, 12, 2),
+        None,
+        None,
+    )
+    .expect("sem ciclo");
+    assert_eq!(s.ordem_do_hub("busca:c2").unwrap().unwrap().ciclo, None);
+    // A resposta a uma pergunta também leva o ciclo.
+    s.enfileirar_resposta_do_hub_no_ciclo(
+        "escolha:e1",
+        "a primeira",
+        dia(2026, 12, 2),
+        None,
+        Some("2026-10"),
+        ("busca:c1-p1", "oc1"),
+    )
+    .expect("resposta");
+    let r = s.ordem_do_hub("escolha:e1").unwrap().unwrap();
+    assert_eq!(r.ciclo.as_deref(), Some("2026-10"));
+    assert_eq!(
+        r.responde_a,
+        Some(("busca:c1-p1".to_owned(), "oc1".to_owned()))
+    );
 }

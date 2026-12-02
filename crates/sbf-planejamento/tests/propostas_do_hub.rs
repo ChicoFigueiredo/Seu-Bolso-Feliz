@@ -95,10 +95,10 @@ fn aplicada(r: &ResultadoDoHub) -> bool {
 }
 
 #[test]
-fn a_versao_do_esquema_e_a_12_e_a_tabela_nao_deixa_apagar() {
-    assert_eq!(VERSAO_DO_ESQUEMA, 12);
+fn a_versao_do_esquema_e_a_13_e_a_tabela_nao_deixa_apagar() {
+    assert_eq!(VERSAO_DO_ESQUEMA, 13);
     let (s, _, id) = com_proposta();
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 12);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 13);
     let c: &Connection = s.banco.conexao();
     let r = c.execute("DELETE FROM proposta_do_hub WHERE proposta_id = ?1", [&id]);
     assert!(r.is_err(), "o gatilho segura o DELETE");

@@ -7,6 +7,8 @@
 //! sbf hub ativar [--desligar]     liga (ou desliga) hub.ativo em worker.json
 //! sbf hub estado                  o que está ligado, a credencial e o estado da ponte
 //! sbf hub manifesto               imprime o manifesto do plugin (para o registro no Hub)
+//! sbf hub apagar-telas            lê screenIds da entrada (um por linha) e apaga cada Tela do plugin
+//!                                 no Gateway; imprime só as contagens (nunca ids nem conteúdo)
 //! sbf hub telas --inventario <cofre> [--hoje AAAA-MM-DD]
 //!                                 ensaio sem rede: imprime em JSON as Telas que seriam publicadas
 //!                                 (lê uma cópia do banco; nunca escreve nele)
@@ -21,18 +23,19 @@ use std::process::ExitCode;
 
 use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
+use sbf_hub::cliente::{ClienteHub, ErroDoGateway};
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
     AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
-    MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
-    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub,
-    SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, EntradasDoHub, ErroDoPlano,
+    EstadoDaLinha, LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
+    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub, PropostaDoHub,
+    ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
-use sbf_livro::Data;
+use sbf_livro::{Ciclo, Data};
 use sbf_planejamento::{
     Autor, Centavos, ErroDoPlanejamento, EstadoDaOcorrencia, IdOcorrencia,
-    MotivoDaRecusa as MotivoDoPlano, OcorrenciaDoHub, OrigemDaOrdem, OrigemDoPagamento,
+    MotivoDaRecusa as MotivoDoPlano, Natureza, OcorrenciaDoHub, OrigemDaOrdem, OrigemDoPagamento,
     Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano, ResultadoDoHub, TipoDeDocumento,
 };
 use sbf_rita::ordens::NaturezaDaProposta;
@@ -45,7 +48,7 @@ pub const ROTULO_DO_CLIENT_ID: &str = "hub/client_id";
 /// O rótulo (sob `conexao:`) do segredo da credencial M2M.
 pub const ROTULO_DO_SEGREDO: &str = "hub/client_secret";
 
-const USO: &str = "uso: sbf hub credencial [--apagar|--stdin|--id] | ativar [--desligar] | estado | manifesto | telas --inventario <cofre> [--hoje AAAA-MM-DD]";
+const USO: &str = "uso: sbf hub credencial [--apagar|--stdin|--id] | ativar [--desligar] | estado | manifesto | apagar-telas | telas --inventario <cofre> [--hoje AAAA-MM-DD]";
 
 fn ler(c: &Chaveiro, nome: &str) -> Option<String> {
     if !c.tem_segredo_de_conexao(nome) {
@@ -226,6 +229,9 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
         a_conferir: o.a_conferir.0,
         estado: estado_da_linha(o.estado),
         centro: o.centro,
+        grupo: o.grupo,
+        subgrupo: o.subgrupo,
+        natureza: natureza_da_linha(o.natureza),
         sem_valor_confirmado: o.sem_valor_confirmado,
         revisao: o.revisao,
         pagamentos: o
@@ -240,6 +246,17 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
             })
             .collect(),
         provas,
+    }
+}
+
+fn natureza_da_linha(n: Natureza) -> NaturezaDaLinha {
+    match n {
+        Natureza::Saida => NaturezaDaLinha::Saida,
+        Natureza::DescontoEmFolha => NaturezaDaLinha::DescontoEmFolha,
+        Natureza::DentroDaFatura => NaturezaDaLinha::DentroDaFatura,
+        // Uma entrada nunca vira linha do card (o resumo das entradas as soma à parte): se
+        // chegasse, seria só informativa, como o dinheiro de passagem.
+        Natureza::Passagem { .. } | Natureza::Entrada => NaturezaDaLinha::Passagem,
     }
 }
 
@@ -283,17 +300,43 @@ fn nao_encontrada() -> ResultadoDaAcao {
 }
 
 impl PlanoDoHub for PlanoDoHubSqlite {
-    fn visao(&self, hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano> {
+    fn visao_do_ciclo(&self, ciclo: Ciclo, hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano> {
         let v = self
             .abrir()?
-            .visao_para_o_hub(hoje)
+            .visao_do_ciclo(ciclo, hoje)
             .map_err(erro_do_plano)?;
         Ok(VisaoDoCiclo {
-            inicio: v.ciclo.inicio,
-            fim: v.ciclo.fim,
-            linhas: v.no_ciclo.into_iter().map(linha_do_hub).collect(),
-            atrasadas_de_antes: v.em_atraso_de_antes.into_iter().map(linha_do_hub).collect(),
+            ciclo: v.ciclo,
+            linhas: v.saidas.into_iter().map(linha_do_hub).collect(),
+            outras: v.outras.into_iter().map(linha_do_hub).collect(),
+            entradas: EntradasDoHub {
+                salario_previsto: v.entradas.salario_previsto.0,
+                salario_recebido: v.entradas.salario_recebido.0,
+                outras_previsto: v.entradas.outras_previsto.0,
+                outras_recebido: v.entradas.outras_recebido.0,
+            },
         })
+    }
+
+    fn limites_dos_ciclos(&self, hoje: Data) -> Result<LimitesDosCiclos, ErroDoPlano> {
+        let l = self
+            .abrir()?
+            .limites_dos_ciclos(hoje)
+            .map_err(erro_do_plano)?;
+        Ok(LimitesDosCiclos {
+            primeiro: l.primeiro,
+            ultimo: l.ultimo,
+        })
+    }
+
+    fn informar_marcados(
+        &mut self,
+        a: AcaoDeInformarMarcados,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .informar_marcados_do_hub(&a.acao_id, a.ciclo, &a.marcadas, Autor::Hub, a.hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
     }
 
     fn informar_pagamento(&mut self, a: AcaoDeInformar) -> Result<ResultadoDaAcao, ErroDoPlano> {
@@ -482,20 +525,23 @@ impl RitaDoHub for PlanoDoHubSqlite {
             [q] => Some(q.as_str()),
             _ => None,
         };
+        let ciclo = a.ciclo.map(|c| c.nome());
         match resposta_a {
-            Some(pergunta) => p.enfileirar_resposta_do_hub(
+            Some(pergunta) => p.enfileirar_resposta_do_hub_no_ciclo(
                 &id,
                 &a.texto,
                 a.dia_do_envio,
                 a.ocorrencia.as_deref(),
+                ciclo.as_deref(),
                 (pergunta, ""),
             ),
-            None => p.enfileirar_ordem_do_hub(
+            None => p.enfileirar_ordem_do_hub_no_ciclo(
                 &id,
                 OrigemDaOrdem::Busca,
                 &a.texto,
                 a.dia_do_envio,
                 a.ocorrencia.as_deref(),
+                ciclo.as_deref(),
                 None,
             ),
         }
@@ -542,11 +588,12 @@ impl RitaDoHub for PlanoDoHubSqlite {
             origem.texto
         );
         let texto: String = texto.chars().take(1_900).collect();
-        p.enfileirar_resposta_do_hub(
+        p.enfileirar_resposta_do_hub_no_ciclo(
             &id,
             &texto,
             a.dia_do_envio,
             origem.ocorrencia.as_deref(),
+            origem.ciclo.as_deref(),
             (&a.pergunta, &a.opcao),
         )
         .map_err(erro_do_plano)?;
@@ -636,8 +683,8 @@ pub fn rita_do_hub(cofre: &Path) -> Option<Box<dyn RitaDoHub>> {
     })
 }
 
-/// O ensaio sem rede: as Telas que a ponte publicaria hoje, na ordem de publicação (detalhes antes,
-/// inicial por último), como um vetor JSON. **Não escreve nada no cofre**: copia o banco para uma
+/// O ensaio sem rede: as Telas que a ponte publicaria hoje (a janela de 13 cards, os detalhes do
+/// ciclo corrente e a Tela de propostas, o card corrente por último), como um vetor JSON. **Não escreve nada no cofre**: copia o banco para uma
 /// pasta temporária (0700, some ao fim), confere a versão do esquema na cópia, recusa o que pediria
 /// migração (a migração 10 grava) e lê a cópia. A cópia é de um instante: se o worker gravar bem
 /// durante ela, o ensaio pode mostrar o estado de um instante antes. Nada de rede, chaveiro nem
@@ -679,17 +726,17 @@ fn telas_do_ensaio(cofre: &Path, hoje: Data, agora_ms: i64) -> Result<serde_json
     }
     let plano = PlanoDoHubSqlite::novo(cofre.to_path_buf(), move || hoje)
         .com_banco_em(temporaria.path().to_path_buf());
-    let visao = plano.visao(hoje).map_err(|e| e.to_string())?;
     let painel = plano.painel(hoje).map_err(|e| e.to_string())?;
-    let telas = sbf_hub::telas::telas_do_hub(
-        &visao,
+    let telas = sbf_hub::telas::telas_da_janela(
+        &plano,
         &painel,
         hoje,
         sbf_hub::telas::Carimbo {
             versao: agora_ms,
             agora_ms,
         },
-    );
+    )
+    .map_err(|e| e.to_string())?;
     Ok(serde_json::Value::Array(
         telas.into_iter().map(|(_, t)| t).collect(),
     ))
@@ -889,6 +936,96 @@ fn cmd_estado() -> Result<(), String> {
     Ok(())
 }
 
+/// O que o `sbf hub apagar-telas` fez: só números, nunca ids nem conteúdo.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ContagemDeApagar {
+    /// O Gateway apagou (204).
+    pub apagadas: usize,
+    /// O Gateway respondeu 404.
+    pub ja_nao_existiam: usize,
+    /// Linhas fora de `^[a-z][a-z0-9-]{0,63}$`: puladas sem ir à rede.
+    pub invalidas: usize,
+    /// `ciclo-*` (a ponte gerencia sozinha) e as que o Gateway recusou (401/403/outro 4xx).
+    pub recusadas: usize,
+    /// Falhas de rede, 429 e 5xx.
+    pub erros: usize,
+}
+
+impl ContagemDeApagar {
+    fn linhas(&self) -> [String; 5] {
+        [
+            format!("apagadas: {}", self.apagadas),
+            format!("já não existiam: {}", self.ja_nao_existiam),
+            format!("inválidas: {}", self.invalidas),
+            format!("recusadas: {}", self.recusadas),
+            format!("erros: {}", self.erros),
+        ]
+    }
+}
+
+/// O `screenId` cabe no padrão do SDK (`^[a-z][a-z0-9-]{0,63}$`), o que também exclui `/`, `?` e `#`.
+fn id_de_tela_valido(id: &str) -> bool {
+    let b = id.as_bytes();
+    (1..=64).contains(&b.len())
+        && b[0].is_ascii_lowercase()
+        && b[1..]
+            .iter()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+}
+
+/// Apaga no Gateway cada `screenId` de `entrada` (um por linha; linhas vazias não contam). Os de
+/// card de ciclo (`ciclo-`) ficam com a ponte.
+fn apagar_telas_com(
+    cliente: &mut ClienteHub,
+    entrada: impl std::io::BufRead,
+) -> Result<ContagemDeApagar, String> {
+    let mut n = ContagemDeApagar::default();
+    for linha in entrada.lines() {
+        let linha = linha.map_err(|e| format!("leitura da entrada: {e}"))?;
+        let id = linha.trim();
+        if id.is_empty() {
+            continue;
+        }
+        if !id_de_tela_valido(id) {
+            n.invalidas += 1;
+        } else if id.starts_with("ciclo-") {
+            n.recusadas += 1;
+        } else {
+            match cliente.apagar_tela(id) {
+                Ok(()) => n.apagadas += 1,
+                Err(ErroDoGateway::NaoEncontrado) => n.ja_nao_existiam += 1,
+                Err(
+                    ErroDoGateway::NaoAutorizado
+                    | ErroDoGateway::CredencialRecusada
+                    | ErroDoGateway::Recusado(_),
+                ) => n.recusadas += 1,
+                Err(_) => n.erros += 1,
+            }
+        }
+    }
+    Ok(n)
+}
+
+fn cmd_apagar_telas() -> Result<(), String> {
+    let pasta = pasta_de_dados()?;
+    let config = Config::carregar(&pasta.join("worker.json")).map_err(|e| e.to_string())?;
+    let chaveiro = Chaveiro::abrir_na_pasta_padrao().map_err(|e| format!("chaveiro: {e}"))?;
+    let credenciais = credenciais_do_chaveiro(&chaveiro)
+        .ok_or("sem credencial no chaveiro (rode `sbf hub credencial`)")?;
+    let mut cliente = ClienteHub::novo(
+        &config.hub.base,
+        &config.hub.plugin,
+        credenciais,
+        std::time::Duration::from_secs(15),
+    )
+    .map_err(|_| "endereço do Gateway inválido".to_owned())?;
+    let contagem = apagar_telas_com(&mut cliente, std::io::stdin().lock())?;
+    for l in contagem.linhas() {
+        println!("{l}");
+    }
+    Ok(())
+}
+
 /// `sbf hub ...`.
 pub fn rodar(args: &[String]) -> ExitCode {
     let r = match args.first().map(String::as_str) {
@@ -896,6 +1033,7 @@ pub fn rodar(args: &[String]) -> ExitCode {
         Some("estado") => cmd_estado(),
         Some("telas") => cmd_telas(&args[1..]),
         Some("ativar") => cmd_ativar(&args[1..]),
+        Some("apagar-telas") => cmd_apagar_telas(),
         Some("manifesto") => {
             print!("{MANIFESTO}");
             Ok(())
@@ -916,11 +1054,112 @@ mod testes {
     use super::*;
     use sbf_hub::EstadoDaPonte;
 
+    fn cliente_do_falso(g: &crate::hub_envio::comum_do_hub::GatewayFalso) -> ClienteHub {
+        use crate::hub_envio::comum_do_hub::{CLIENT_ID, SEGREDO};
+        ClienteHub::novo(
+            &g.url,
+            "br.chico.seu-bolso-feliz",
+            Credenciais::novas(CLIENT_ID, SEGREDO),
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn apagar_telas_conta_apagadas_inexistentes_invalidas_e_recusadas_sem_imprimir_ids() {
+        let g = crate::hub_envio::comum_do_hub::GatewayFalso::iniciar();
+        for id in [
+            "ocorrencia-a",
+            "ocorrencia-b",
+            "ciclo-2026-11",
+            "oc-202611-aa",
+        ] {
+            g.estado().telas.insert(
+                id.to_owned(),
+                serde_json::json!({"screenId": id, "version": 1}),
+            );
+        }
+        let entrada = "ocorrencia-a\n\n   \nocorrencia-b\nocorrencia-zz\nciclo-2026-11\nMaiuscula\na/b\n9abc\n";
+        let mut cliente = cliente_do_falso(&g);
+        let n = apagar_telas_com(&mut cliente, entrada.as_bytes()).unwrap();
+        assert_eq!(
+            n,
+            ContagemDeApagar {
+                apagadas: 2,
+                ja_nao_existiam: 1,
+                invalidas: 3,
+                recusadas: 1,
+                erros: 0
+            }
+        );
+        // O card de ciclo e o que não estava na entrada seguem lá.
+        assert!(g.tela("ciclo-2026-11").is_some());
+        assert!(g.tela("oc-202611-aa").is_some());
+        assert!(g.tela("ocorrencia-a").is_none() && g.tela("ocorrencia-b").is_none());
+        // Só contagens: nenhum id na saída.
+        let saida = n.linhas().join("\n");
+        assert!(
+            !saida.contains("ocorrencia") && !saida.contains("ciclo-"),
+            "{saida}"
+        );
+        assert!(saida.contains("apagadas: 2"));
+    }
+
+    #[test]
+    fn apagar_telas_com_o_gateway_recusando_conta_recusadas_e_sem_gateway_conta_erros() {
+        let g = crate::hub_envio::comum_do_hub::GatewayFalso::iniciar();
+        g.estado().telas.insert(
+            "ocorrencia-a".to_owned(),
+            serde_json::json!({"screenId": "ocorrencia-a"}),
+        );
+        g.estado().delete_recusado = true;
+        let mut cliente = cliente_do_falso(&g);
+        let n = apagar_telas_com(&mut cliente, "ocorrencia-a\nocorrencia-b\n".as_bytes()).unwrap();
+        assert_eq!((n.apagadas, n.recusadas, n.erros), (0, 2, 0));
+        assert!(g.tela("ocorrencia-a").is_some());
+        // Gateway que não responde: erro de rede, não "recusada".
+        let base_morta = {
+            let porta = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            format!("http://{}", porta.local_addr().unwrap())
+        };
+        let mut sem_rede = ClienteHub::novo(
+            &base_morta,
+            "br.chico.seu-bolso-feliz",
+            Credenciais::novas("x", "y"),
+            std::time::Duration::from_secs(1),
+        )
+        .unwrap();
+        let n = apagar_telas_com(&mut sem_rede, "ocorrencia-a\n".as_bytes()).unwrap();
+        assert_eq!((n.apagadas, n.erros), (0, 1));
+    }
+
+    #[test]
+    fn o_padrao_do_id_de_tela_e_o_do_sdk() {
+        for ok in ["a", "ocorrencia-x1", &"a".repeat(64)] {
+            assert!(id_de_tela_valido(ok), "{ok}");
+        }
+        for ruim in [
+            "",
+            "A",
+            "1a",
+            "-a",
+            "a b",
+            "a/b",
+            "a?b",
+            "a#b",
+            "a_b",
+            &"a".repeat(65),
+        ] {
+            assert!(!id_de_tela_valido(ruim), "{ruim}");
+        }
+    }
+
     #[test]
     fn o_manifesto_impresso_e_o_do_plugin() {
         let m: serde_json::Value = serde_json::from_str(MANIFESTO).unwrap();
         assert_eq!(m["id"], "br.chico.seu-bolso-feliz");
-        assert_eq!(m["homeScreen"], "falta-pagar");
+        assert_eq!(m["homeGroup"], "ciclos");
+        assert_eq!(m["onDemand"]["actionId"], "abrir-tela");
     }
 
     #[test]
@@ -996,8 +1235,15 @@ mod testes {
         PlanoDoHubSqlite::novo(cofre.to_path_buf(), || HOJE)
     }
 
+    fn ciclo_de_hoje() -> sbf_livro::Ciclo {
+        sbf_livro::Ciclo::da_data(HOJE, sbf_livro::DiaDeCorte::PADRAO)
+    }
+
     fn a_ocorrencia(p: &PlanoDoHubSqlite) -> sbf_hub::LinhaDoHub {
-        p.visao(HOJE).unwrap().linhas.remove(0)
+        p.visao_do_ciclo(ciclo_de_hoje(), HOJE)
+            .unwrap()
+            .linhas
+            .remove(0)
     }
 
     fn informar(
@@ -1020,14 +1266,24 @@ mod testes {
     #[test]
     fn a_visao_traz_a_ocorrencia_do_ciclo_com_os_valores_do_plano() {
         let (cofre, _) = cofre_com_diarista();
-        let v = plano(cofre.path()).visao(HOJE).unwrap();
-        assert_eq!(v.inicio, d(2026, 11, 20));
-        assert_eq!(v.fim, d(2026, 12, 19));
-        // O compromisso começa em outubro: a de outubro segue devida, de antes do ciclo.
-        assert_eq!(v.atrasadas_de_antes.len(), 1);
-        assert_eq!(v.atrasadas_de_antes[0].vencimento, d(2026, 10, 28));
-        assert_eq!(v.atrasadas_de_antes[0].estado, EstadoDaLinha::EmAtraso);
+        let v = plano(cofre.path())
+            .visao_do_ciclo(ciclo_de_hoje(), HOJE)
+            .unwrap();
+        assert_eq!(v.inicio(), d(2026, 11, 20));
+        assert_eq!(v.fim(), d(2026, 12, 19));
+        // Só a ocorrência deste ciclo: a de outubro, em atraso, é do ciclo dela (2026-10) e não
+        // volta aqui.
+        assert_eq!(v.linhas.len(), 1);
+        let antes = plano(cofre.path())
+            .visao_do_ciclo(ciclo_de_hoje().anterior(), HOJE)
+            .unwrap();
+        assert_eq!(antes.linhas.len(), 1);
+        assert_eq!(antes.linhas[0].vencimento, d(2026, 10, 28));
+        assert_eq!(antes.linhas[0].estado, EstadoDaLinha::EmAtraso);
         let l = &v.linhas[0];
+        assert_eq!(l.grupo, "Casa");
+        assert_eq!(l.subgrupo, None);
+        assert_eq!(l.natureza, sbf_hub::NaturezaDaLinha::Saida);
         assert_eq!(l.nome, "Diarista");
         assert_eq!(l.vencimento, d(2026, 11, 28));
         assert_eq!(l.previsto, Some(60_000));
@@ -1301,7 +1557,7 @@ mod testes {
     }
 
     #[test]
-    fn o_ensaio_imprime_a_inicial_e_os_detalhes_sem_escrever_no_banco() {
+    fn o_ensaio_imprime_os_cards_e_os_detalhes_do_corrente_sem_escrever_no_banco() {
         let (cofre, _) = cofre_com_diarista();
         let antes = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
         let telas = telas_do_ensaio(cofre.path(), HOJE, 1_796_139_000_000).unwrap();
@@ -1311,12 +1567,14 @@ mod testes {
             .iter()
             .map(|t| t["screenId"].as_str().unwrap())
             .collect();
-        // Um detalhe por ocorrência (a de novembro e a de outubro, em atraso), a Tela de propostas
-        // da Rita e a inicial por último.
-        assert_eq!(ids.len(), 4, "{ids:?}");
-        assert_eq!(*ids.last().unwrap(), "falta-pagar");
-        assert_eq!(ids[2], "propostas");
-        assert!(ids[..2].iter().all(|i| i.starts_with("ocorrencia-")));
+        // O detalhe da ocorrência do ciclo corrente (a de outubro mora num ciclo antigo e abre
+        // sob demanda), a Tela de propostas da Rita e os cards da janela (o compromisso começa em
+        // outubro: o primeiro ciclo com dado é o 2026-09, então só 2 antes do corrente + 6 depois
+        // + ele), o corrente por último.
+        assert_eq!(ids.len(), 1 + 1 + 9, "{ids:?}");
+        assert_eq!(*ids.last().unwrap(), "ciclo-2026-11");
+        assert_eq!(ids[1], "propostas");
+        assert!(ids[0].starts_with("oc-"));
         assert!(telas.to_string().contains("Diarista"));
         // O banco e a pasta ficaram exatamente como estavam (nem `-wal` nem `-shm` sobraram).
         let depois = (bytes_do_banco(cofre.path()), nomes_na_pasta(cofre.path()));
@@ -1402,7 +1660,10 @@ mod testes {
         let d = tempfile::tempdir().unwrap();
         std::fs::write(d.path().join("planejamento.sqlite"), b"isto nao e um banco").unwrap();
         let p = plano(d.path());
-        assert_eq!(p.visao(HOJE).unwrap_err(), ErroDoPlano::Indisponivel);
+        assert_eq!(
+            p.visao_do_ciclo(ciclo_de_hoje(), HOJE).unwrap_err(),
+            ErroDoPlano::Indisponivel
+        );
     }
 
     #[test]
