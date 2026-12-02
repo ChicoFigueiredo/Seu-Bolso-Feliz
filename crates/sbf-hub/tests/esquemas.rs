@@ -9,7 +9,7 @@ use std::path::PathBuf;
 
 use jsonschema::{Resource, Validator};
 use sbf_hub::despacho::{ACAO_DESFAZER, ACAO_NAO_PAGUEI, ACAO_PAGUEI, ACAO_PAGUEI_MARCADOS};
-use sbf_hub::falso::{linha_de_teste, revisao_de};
+use sbf_hub::falso::{linha_de_teste, pausada_de_teste, revisao_de};
 use sbf_hub::manifesto::{MANIFESTO, corpo_do_icone};
 use sbf_hub::plano::{
     AplicadaDoHub, EntradasDoHub, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, OpcaoDoHub,
@@ -137,6 +137,32 @@ fn visao() -> VisaoDoCiclo {
             no_grupo(conciliada, "Lar", None),
         ],
         outras: vec![inss],
+        pausadas: vec![
+            no_grupo(
+                pausada_de_teste(
+                    "oc7",
+                    "Psicóloga",
+                    d("2026-12-08"),
+                    40_000,
+                    "08/2026",
+                    "agora quem paga é ela",
+                ),
+                "Essencial",
+                None,
+            ),
+            no_grupo(
+                pausada_de_teste(
+                    "oc8",
+                    "Revista",
+                    d("2026-12-10"),
+                    3_000,
+                    "12/2026",
+                    "viagem",
+                ),
+                "Lar",
+                None,
+            ),
+        ],
         entradas: EntradasDoHub {
             salario_previsto: 500_000,
             salario_recebido: 500_000,
@@ -151,6 +177,7 @@ fn vazia() -> VisaoDoCiclo {
         ciclo: ciclo(),
         linhas: vec![],
         outras: vec![],
+        pausadas: vec![],
         entradas: EntradasDoHub::default(),
     }
 }
@@ -217,6 +244,73 @@ fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
     let conciliada =
         serde_json::to_string(&tela_ocorrencia(&visao.linhas[4], d("2026-12-01"), C)).unwrap();
     assert!(conciliada.contains(ACAO_NAO_PAGUEI) || conciliada.contains(ACAO_DESFAZER));
+}
+
+#[test]
+fn o_card_com_pausadas_e_o_detalhe_da_pausada_passam_no_esquema() {
+    let v = validador(&esquema("screen"));
+    let hoje = d("2026-12-01");
+    let visao = visao();
+    let card = tela_do_ciclo(&visao, LugarNoCarrossel::default(), hoje, C);
+    conferir(&v, &card, "card com pausadas");
+    // A seção Pausadas é a última, de topo, recolhida e sem seção dentro dela (contrato 0.8: no
+    // máximo uma seção dentro de seção).
+    let componentes = card["components"].as_array().unwrap();
+    let secoes: Vec<&Value> = componentes
+        .iter()
+        .filter(|c| c["type"] == "section")
+        .collect();
+    let pausadas = secoes.last().unwrap();
+    assert_eq!(pausadas["id"], "pausadas");
+    assert_eq!(pausadas["collapsed"], true);
+    assert!(
+        pausadas["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["type"] != "section")
+    );
+    assert_eq!(pausadas["summary"], "2 pausadas · R$ 430,00 previsto");
+    // O toque numa pausada abre um detalhe que também passa no esquema.
+    for l in &visao.pausadas {
+        let tela = tela_ocorrencia(l, hoje, C);
+        assert_eq!(tela["screenId"], id_da_tela_da_linha(l));
+        conferir(&v, &tela, &format!("detalhe da pausada {}", l.nome));
+        assert!(tela.to_string().contains("Pausada desde"));
+        assert!(
+            tela.to_string().contains("\"actionId\":\"retomar\""),
+            "o botão Retomar a partir deste mês"
+        );
+        assert!(
+            tela.to_string().contains("\"type\":\"form\""),
+            "o Paguei fica"
+        );
+    }
+    assert!(
+        card.to_string()
+            .contains(&id_da_tela_da_linha(&visao.pausadas[0]))
+    );
+}
+
+#[test]
+fn o_formulario_pausar_e_o_detalhe_sem_valor_passam_no_esquema() {
+    let v = validador(&esquema("screen"));
+    let hoje = d("2026-12-01");
+    let l = linha_de_teste("oc1", "Luz", d("2026-12-04"), 10_000);
+    let tela = tela_ocorrencia(&l, hoje, C);
+    conferir(&v, &tela, "detalhe com o formulário Pausar");
+    let texto = tela.to_string();
+    assert!(texto.contains("\"actionId\":\"pausar\""));
+    assert!(texto.contains("Pausar daqui para frente"));
+    // Sem valor: a métrica diz "sem valor definido", sem faixa.
+    let mut sem = linha_de_teste("oc2", "Diarista", d("2026-10-04"), 0);
+    sem.previsto = None;
+    sem.falta = 0;
+    sem.estado = EstadoDaLinha::EmAtraso;
+    let tela = tela_ocorrencia(&sem, hoje, C);
+    conferir(&v, &tela, "detalhe sem valor");
+    assert!(tela.to_string().contains("sem valor definido"));
+    assert!(!tela.to_string().contains("\"band\":\"critical\""));
 }
 
 #[test]

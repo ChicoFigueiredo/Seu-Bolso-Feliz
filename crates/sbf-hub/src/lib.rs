@@ -36,10 +36,11 @@ pub mod telas;
 pub use envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 pub use plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, EntradasDoHub, ErroDoPlano,
-    EstadoDaLinha, LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
-    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub, PropostaDoHub,
-    ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar,
+    AplicadaDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub,
+    MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita,
+    PausaDaLinha, PerguntaDoHub, PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub,
+    ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 pub use ponte::{
     Atendimento, Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, ProcessadorDeOrdens,

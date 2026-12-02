@@ -15,7 +15,8 @@ use serde_json::json;
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
 use crate::despacho::{
-    ACAO_ABRIR_TELA, ACAO_ESCOLHER, ACAO_ORDEM, Resposta, despachar, indisponivel,
+    ACAO_ABRIR_TELA, ACAO_ESCOLHER, ACAO_ORDEM, ACAO_PAUSAR, ACAO_RETOMAR, Resposta, despachar,
+    indisponivel,
 };
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
@@ -777,7 +778,7 @@ impl Laco<'_> {
         let ciclo = visao.ciclo;
         // O que o cache tem deste ciclo e a visão nova já não tem (a ocorrência saiu): lido ANTES
         // de reindexar.
-        let vivas: HashSet<String> = visao.linhas.iter().map(id_da_tela_da_linha).collect();
+        let vivas: HashSet<String> = visao.com_detalhe().map(id_da_tela_da_linha).collect();
         let sumidas: Vec<String> = self
             .detalhes
             .iter()
@@ -791,7 +792,7 @@ impl Laco<'_> {
 
         // Detalhes: antes do card, para o toque num item nunca cair numa Tela que não existe.
         let mut protegidos: HashSet<String> = HashSet::new();
-        for l in visao.linhas.iter().take(MAXIMO_DE_DETALHES) {
+        for l in visao.com_detalhe().take(MAXIMO_DE_DETALHES) {
             let tela_id = id_da_tela_da_linha(l);
             if e_corrente {
                 protegidos.insert(tela_id.clone());
@@ -872,7 +873,7 @@ impl Laco<'_> {
         let ciclo = visao.ciclo;
         self.indice.retain(|_, (_, c)| *c != ciclo);
         self.por_ocorrencia.retain(|_, c| *c != ciclo);
-        for l in &visao.linhas {
+        for l in visao.com_detalhe() {
             self.indice
                 .insert(id_da_tela_da_linha(l), (l.id.clone(), ciclo));
             self.por_ocorrencia.insert(l.id.clone(), ciclo);
@@ -1129,6 +1130,13 @@ impl Laco<'_> {
         if let Some(c) = da_ordem {
             ciclos.push(c);
         }
+        // Pausar e retomar valem "daqui para frente": todos os cards publicados do ciclo da
+        // ocorrência em diante mudam (as ocorrências de cada um entram ou saem das Pausadas).
+        if matches!(a.acao.as_str(), ACAO_PAUSAR | ACAO_RETOMAR)
+            && let Some(desde) = ciclos.iter().map(ordem_do_ciclo).min()
+        {
+            ciclos.extend(self.janela.range(desde..).map(|(_, c)| *c));
+        }
         for c in ciclos {
             let o = ordem_do_ciclo(&c);
             // Um card fora da janela (depois de reiniciar a ponte, por exemplo) também é
@@ -1302,8 +1310,7 @@ impl Laco<'_> {
         };
         self.indexar(&visao);
         let Some(linha) = visao
-            .linhas
-            .iter()
+            .com_detalhe()
             .find(|l| id_da_tela_da_linha(l) == tela_id)
         else {
             return Resposta {

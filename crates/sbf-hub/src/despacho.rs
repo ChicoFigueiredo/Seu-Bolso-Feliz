@@ -11,8 +11,8 @@ use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub,
-    ResultadoDaAcao, RitaDoHub,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar,
+    MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao, RitaDoHub,
 };
 use crate::privacidade::mascarar_texto;
 use crate::telas::{ciclo_da_tela, ciclo_do_nome, prefixo_da_ocorrencia, revisao_do_item};
@@ -25,6 +25,10 @@ pub const ACAO_DESFAZER: &str = "desfazer";
 pub const ACAO_NAO_PAGUEI: &str = "nao-paguei";
 /// O `actionId` do checklist "Paguei os marcados" de um card de ciclo.
 pub const ACAO_PAGUEI_MARCADOS: &str = "paguei-marcados";
+/// O `actionId` do formulário "Pausar daqui para frente" do detalhe de uma ocorrência.
+pub const ACAO_PAUSAR: &str = "pausar";
+/// O `actionId` do botão "Retomar a partir deste mês" do detalhe de uma ocorrência pausada.
+pub const ACAO_RETOMAR: &str = "retomar";
 /// O `actionId` que o app manda para abrir uma Tela que não está publicada (`onDemand`). Quem a
 /// atende é a ponte (ela sabe o que está publicado), não o plano.
 pub const ACAO_ABRIR_TELA: &str = "abrir-tela";
@@ -272,6 +276,38 @@ pub fn despachar(
             match plano.informar_pagamento(acao) {
                 Ok(r) => traduzir(r, &format!("Pagamento de {} registrado", brl(valor))),
                 Err(_) => indisponivel(),
+            }
+        }
+        ACAO_PAUSAR | ACAO_RETOMAR => {
+            let (Some(ocorrencia), Some(revisao)) = (texto(p, "ocorrencia"), texto(p, "revisao"))
+            else {
+                return pedido_invalido();
+            };
+            // O "hoje" é o dia em que o celular criou a ação (nunca depois de agora).
+            let hoje = dia_de(a.criada_em_ms.map_or(agora_ms, |c| c.min(agora_ms)));
+            if a.acao == ACAO_PAUSAR {
+                let acao = AcaoDePausar {
+                    acao_id: a.id.clone(),
+                    ocorrencia,
+                    revisao,
+                    motivo: cortar(texto(p, "motivo").unwrap_or_default().trim(), 200),
+                    hoje,
+                };
+                match plano.pausar(acao) {
+                    Ok(r) => traduzir(r, "Pausado daqui para frente"),
+                    Err(_) => indisponivel(),
+                }
+            } else {
+                let acao = AcaoDeRetomar {
+                    acao_id: a.id.clone(),
+                    ocorrencia,
+                    revisao,
+                    hoje,
+                };
+                match plano.retomar(acao) {
+                    Ok(r) => traduzir(r, "Retomado a partir deste mês"),
+                    Err(_) => indisponivel(),
+                }
             }
         }
         ACAO_PAGUEI_MARCADOS => {

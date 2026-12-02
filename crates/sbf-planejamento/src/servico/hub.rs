@@ -471,6 +471,141 @@ impl PlanejamentoSqlite {
         })
     }
 
+    /// "Pausar daqui para frente", vindo do Hub: pausa o compromisso da ocorrência a partir da
+    /// competência dela, sem data para voltar, uma vez só por `acao_id` e só se a ocorrência
+    /// ainda é a da Tela (`revisao_esperada`). A versão de base é a do compromisso lida dentro da
+    /// mesma transação. Sem motivo, vale "pausado pelo celular".
+    ///
+    /// Recusa sem gravar (e sem guardar o id) a ocorrência que não existe, que mudou, que já está
+    /// suprimida (pausada ou cancelada) ou cuja pausa o plano não aceita (já há uma aberta).
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn pausar_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        motivo: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        self.pausa_ou_retomada_do_hub(
+            acao_id,
+            ocorrencia,
+            revisao_esperada,
+            Some(motivo),
+            autor,
+            hoje,
+        )
+    }
+
+    /// "Retomar a partir deste mês", vindo do Hub: encerra a pausa que cobre a ocorrência na
+    /// competência dela (esta volta a gerar o que pagar). Mesmas garantias de
+    /// [`Self::pausar_do_hub`]; só vale para ocorrência pausada.
+    ///
+    /// # Errors
+    /// Falha do SQLite (nada foi gravado).
+    pub fn retomar_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        self.pausa_ou_retomada_do_hub(acao_id, ocorrencia, revisao_esperada, None, autor, hoje)
+    }
+
+    fn pausa_ou_retomada_do_hub(
+        &mut self,
+        acao_id: &str,
+        ocorrencia: &IdOcorrencia,
+        revisao_esperada: &str,
+        motivo: Option<&str>,
+        autor: Autor,
+        hoje: Data,
+    ) -> Resultado<ResultadoDoHub> {
+        let agora = rfc3339(self.agora());
+        let calculadora = &self.calculadora;
+        let mut tx = self
+            .banco
+            .conexao_mut()
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if let Some(mensagem) = acao_ja_aplicada(&tx, acao_id)? {
+            return Ok(ResultadoDoHub::JaAplicada { mensagem });
+        }
+        let Some(atual) = ocorrencia_atual(&tx, calculadora, ocorrencia, hoje)? else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        if revisao_da_ocorrencia(&atual) != revisao_esperada {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaMudou));
+        }
+        let pausada = atual.estado == EstadoDaOcorrencia::SuprimidaPorPausa;
+        // Pausar não vale para o que já está suprimido; retomar só vale para o pausado.
+        if (motivo.is_some() && atual.suprimida()) || (motivo.is_none() && !pausada) {
+            return Ok(recusada(MotivoDaRecusa::NaoAplicavel));
+        }
+        let Some(rec) = banco::ler_recorrentes(&tx, Some(&ocorrencia.recorrente), true)?
+            .into_iter()
+            .next()
+        else {
+            return Ok(recusada(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let competencia = ocorrencia.competencia;
+        let alteracao = match motivo {
+            Some(m) => Alteracao::Pausar {
+                recorrente: rec.id.clone(),
+                desde: competencia,
+                ate: None,
+                motivo: if m.trim().is_empty() {
+                    "pausado pelo celular".to_owned()
+                } else {
+                    m.trim().to_owned()
+                },
+                versao_base: rec.versao_do_registro,
+            },
+            None => Alteracao::Retomar {
+                recorrente: rec.id.clone(),
+                desde: competencia,
+                versao_base: rec.versao_do_registro,
+            },
+        };
+        // A alteração roda num ponto de salvamento: se o plano a recusar, nada dela fica.
+        let savepoint = tx.savepoint()?;
+        match aplicar_na(&savepoint, &alteracao, &autor, &agora) {
+            Ok(_) => savepoint.commit()?,
+            Err(crate::ErroDoPlanejamento::Banco(m)) => {
+                return Err(crate::ErroDoPlanejamento::Banco(m));
+            }
+            Err(_) => {
+                drop(savepoint);
+                return Ok(recusada(MotivoDaRecusa::NaoAplicavel));
+            }
+        }
+        let mensagem = format!(
+            "{} a partir de {:02}/{:04}.",
+            if motivo.is_some() {
+                "Pausado"
+            } else {
+                "Retomado"
+            },
+            competencia.mes,
+            competencia.ano
+        );
+        let tipo = if motivo.is_some() {
+            "pausar"
+        } else {
+            "retomar"
+        };
+        guardar_acao(&tx, acao_id, tipo, &mensagem, None, &agora)?;
+        tx.commit()?;
+        Ok(ResultadoDoHub::Aplicada {
+            mensagem,
+            pagamento_id: None,
+        })
+    }
+
     /// A visão do plano para a Tela "Falta pagar": o ciclo de `hoje` (corte no dia 20), as
     /// saídas que vencem nele e as saídas em atraso de ciclos anteriores. Dispensada e
     /// suprimida ficam fora; adiada vale pelo vencimento novo.
