@@ -20,9 +20,11 @@ use sbf_hub::{Atendimento, ProcessadorDeOrdens};
 use sbf_livro::Data;
 use sbf_mcp::backup::{Backups, Qual};
 use sbf_planejamento::{Banco, OrdemDoHub, PlanejamentoSqlite};
+use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
+use sbf_regras::catalogo::Catalogo;
 use sbf_rita::ordens::{
-    CadeiaDeProvedores, DocumentoDaOrdem, ErroDaOrdem, FerramentasSqlite, Ordem, RespostaDaOrdem,
-    processar,
+    CadeiaDeProvedores, DocumentoDaOrdem, ErroDaOrdem, FerramentasSqlite, NaturezaDaProposta,
+    Ordem, PadroesDoCofre, RespostaDaOrdem, processar,
 };
 use serde_json::{Value, json};
 
@@ -30,9 +32,15 @@ use serde_json::{Value, json};
 pub const SEM_PROVEDOR: &str =
     "a Rita não está configurada (sbf rita ordens chave anthropic|openrouter)";
 const SEM_REGISTRO: &str = "o registro do que sai não abriu; nada foi enviado";
+const SEM_REGRAS: &str = "o catálogo de regras não abriu; nada foi feito";
 const SEM_RESPOSTA: &str = "nenhum provedor respondeu (erro, limite ou tempo esgotado)";
 const ORDEM_INVALIDA: &str = "a ordem não pôde ser lida";
 const INTERROMPIDA: &str = "a ordem foi interrompida";
+
+/// Como a resposta guardada marca a natureza de cada proposta.
+const INDIVIDUAL: &str = "individual";
+const EM_LOTE: &str = "em_lote";
+const RASCUNHO: &str = "rascunho";
 
 /// Estados da ordem na fila (além de `nova`).
 const EM_ANDAMENTO: &str = "em_andamento";
@@ -167,6 +175,11 @@ pub fn resposta_em_json(r: &RespostaDaOrdem) -> Value {
             "id": p.proposta_id,
             "descricao": mascarar_texto(&p.descricao),
             "sugeridos": p.sugeridos,
+            "natureza": match p.natureza {
+                NaturezaDaProposta::Individual => INDIVIDUAL,
+                NaturezaDaProposta::EmLote => EM_LOTE,
+                NaturezaDaProposta::RascunhoDePadrao => RASCUNHO,
+            },
         })).collect::<Vec<_>>(),
         "perguntas": r.perguntas.iter().map(|q| json!({
             "id": q.id,
@@ -206,6 +219,8 @@ pub struct PropostaGuardada {
     pub descricao: String,
     /// Os campos que a Rita sugeriu.
     pub sugeridos: Vec<String>,
+    /// Como a Tela a mostra (uma resposta sem a marca é individual).
+    pub natureza: NaturezaDaProposta,
 }
 
 /// Uma pergunta da resposta guardada.
@@ -254,6 +269,11 @@ pub fn ler_resposta(texto: &str) -> RespostaGuardada {
                             .collect()
                     })
                     .unwrap_or_default(),
+                natureza: match s(p, "natureza").as_str() {
+                    EM_LOTE => NaturezaDaProposta::EmLote,
+                    RASCUNHO => NaturezaDaProposta::RascunhoDePadrao,
+                    _ => NaturezaDaProposta::Individual,
+                },
             })
             .collect(),
         perguntas: lista("perguntas")
@@ -315,23 +335,44 @@ impl ProcessadorDeOrdens for ProcessadorDoCofre {
             Ok(r) => r,
             Err(_) => return falhou(&mut plano, SEM_REGISTRO),
         };
-        // Backup antes da primeira escrita do processo; se falha, a ordem espera (nada se escreve).
+        // Backup antes da primeira escrita do processo (o planejamento, e as regras se já existem:
+        // o rascunho de padrão da Rita é a única escrita ali); se falha, a ordem espera (nada se
+        // escreve).
         if !self.fez_backup {
-            if Backups::novo(&self.cofre)
-                .antes_de_escrever(Qual::Planejamento)
-                .is_err()
-            {
-                return Atendimento::Indisponivel;
+            let backups = Backups::novo(&self.cofre);
+            for (qual, arquivo) in [
+                (Qual::Planejamento, "planejamento.sqlite"),
+                (Qual::Regras, ARQUIVO_DAS_REGRAS),
+            ] {
+                let caminho = self.cofre.join(arquivo);
+                if caminho.is_file() {
+                    backups.registrar(qual, caminho);
+                    if backups.antes_de_escrever(qual).is_err() {
+                        return Atendimento::Indisponivel;
+                    }
+                }
             }
             self.fez_backup = true;
         }
+        // O catálogo de regras do cofre: de onde sai o ID do Pix dos comprovantes já ligados e
+        // onde o rascunho de padrão da Rita é gravado (só rascunho: quem ativa é o usuário, na
+        // janela).
+        let (mut padroes, ids_do_pix) = match (
+            PadroesDoCofre::abrir(&self.cofre),
+            Catalogo::abrir(&self.cofre.join(ARQUIVO_DAS_REGRAS)),
+        ) {
+            (Ok(p), Ok(c)) => (p, c),
+            _ => return falhou(&mut plano, SEM_REGRAS),
+        };
         if plano.marcar_ordem_do_hub(&id, EM_ANDAMENTO, "{}").is_err() {
             return Atendimento::Indisponivel;
         }
         let ordem = self.montar(&ordem_do_hub);
         let centros = FerramentasSqlite::centros_em_uso(&plano).unwrap_or_default();
         let resultado = {
-            let mut ferramentas = FerramentasSqlite::novo(&mut plano, centros);
+            let mut ferramentas = FerramentasSqlite::novo(&mut plano, centros)
+                .com_padroes(&mut padroes)
+                .com_ids_do_pix(&ids_do_pix);
             processar(&ordem, &mut ferramentas, &cadeia, &mut registro)
         };
         match resultado {
@@ -1021,5 +1062,209 @@ mod testes {
         assert_eq!(c.ordem_guardada("busca:x").estado, "respondida");
         assert_eq!(proc.atender_proxima(), Atendimento::SemOrdem);
         let _ = &c.ponte;
+    }
+    /// Deixa no cofre o que uma busca "para trás" deixaria: três conciliações exatas (propostas de
+    /// centro fazem o papel delas) e um rascunho de padrão, numa ordem já respondida. Devolve os
+    /// ids das propostas e os compromissos sobre os quais agem.
+    fn semear_para_tras(c: &Cenario) -> (Vec<String>, Vec<String>) {
+        use sbf_ia::NaturezaDoCusto;
+        use sbf_rita::ordens::{CustoDaOrdem, PropostaDaOrdem};
+        let mut p = c.plano();
+        let mut propostas = Vec::new();
+        let mut recs = Vec::new();
+        for nome in ["Diarista A", "Diarista B", "Diarista C"] {
+            let rec = criar(&mut p, nome, 20_000, 8, "Casa");
+            let proposta = p
+                .propor(
+                    Alteracao::Excecao {
+                        ocorrencia: IdOcorrencia::de_texto(&id_dez(&rec)).unwrap(),
+                        excecao: sbf_planejamento::Excecao::CentroSoDesteMes {
+                            centro: "LG".into(),
+                        },
+                    },
+                    sbf_rita::ordens::sqlite::ORIGEM_DA_PROPOSTA,
+                    &format!("rita:para-tras:{rec}"),
+                )
+                .unwrap();
+            p.registrar_proposta_do_hub(&proposta.id, Some("busca:para-tras"), DIA)
+                .unwrap();
+            propostas.push(proposta.id);
+            recs.push(rec);
+        }
+        let mut lista: Vec<PropostaDaOrdem> = propostas
+            .iter()
+            .map(|id| PropostaDaOrdem {
+                proposta_id: id.clone(),
+                descricao: "Conciliar o Pix de 05/12 com Diarista: R$ 200,00".to_owned(),
+                sugeridos: Vec::new(),
+                natureza: NaturezaDaProposta::EmLote,
+            })
+            .collect();
+        lista.push(PropostaDaOrdem {
+            proposta_id: "rita-pix-do-favorecido-a1b2c3".to_owned(),
+            descricao: "Rascunho de padrão criado; ative na janela.".to_owned(),
+            sugeridos: Vec::new(),
+            natureza: NaturezaDaProposta::RascunhoDePadrao,
+        });
+        let resposta = RespostaDaOrdem {
+            mensagem: "Achei três Pix para trás".to_owned(),
+            aplicadas: Vec::new(),
+            propostas: lista,
+            perguntas: Vec::new(),
+            custo: CustoDaOrdem {
+                tokens_entrada: 0,
+                tokens_saida: 0,
+                custo_dezmilesimos_usd: 0,
+                natureza: NaturezaDoCusto::Zero,
+                provedor: "falso".to_owned(),
+                modelo: "falso-1".to_owned(),
+                usou_reserva: false,
+                chamadas_ao_modelo: 0,
+                chamadas_de_ferramenta: 0,
+            },
+        };
+        p.enfileirar_ordem_do_hub(
+            "busca:para-tras",
+            OrigemDaOrdem::Busca,
+            "procura para trás os outros Pix da Diarista",
+            DIA,
+            None,
+            None,
+        )
+        .unwrap();
+        p.marcar_ordem_do_hub(
+            "busca:para-tras",
+            "respondida",
+            &resposta_em_json(&resposta).to_string(),
+        )
+        .unwrap();
+        (propostas, recs)
+    }
+
+    fn centro_de(c: &Cenario, rec: &str) -> Option<String> {
+        c.plano().proximas(rec, comp(2026, 12), 1, DIA).unwrap()[0]
+            .centro
+            .clone()
+    }
+
+    #[test]
+    fn as_exatas_do_para_tras_aparecem_juntas_e_o_lote_aprova_so_as_que_ainda_valem() {
+        let c = cenario(vec![fim("ok")], true, false);
+        let (propostas, recs) = semear_para_tras(&c);
+        // A terceira ocorrência mudou depois de a proposta nascer.
+        c.plano()
+            .aplicar(
+                Alteracao::InformarPagamento {
+                    ocorrencia: IdOcorrencia::de_texto(&id_dez(&recs[2])).unwrap(),
+                    valor: Centavos(1_000),
+                    data: DIA,
+                    prova: None,
+                    ordem: None,
+                    origem: OrigemDoPagamento::Manual,
+                },
+                Autor::Usuario,
+            )
+            .unwrap();
+        // Uma ordem qualquer faz a ponte publicar as Telas com o que está no cofre.
+        c.ordem("acao-1", "oi");
+        assert!(c.tela_tem("Aprovar as 2 exatas"), "{}", c.tela_propostas());
+        let tela = c.tela_propostas().to_string();
+        assert!(tela.contains("Rascunho de padrão criado; ative na janela"));
+        assert!(
+            !tela.contains("rita-pix-do-favorecido"),
+            "o id do padrão não vai ao celular"
+        );
+        assert!(tela.contains("precisa revisar"), "a terceira mudou: {tela}");
+        // O botão do lote leva o id da ordem de origem, nunca ids de proposta.
+        let params = c.params_de("aprovar-lote");
+        assert_eq!(params, json!({"lote": "busca:para-tras"}));
+
+        let r = c.agir("lt-1", "aprovar-lote", &params);
+        assert_eq!(r["ok"], true, "{r}");
+        assert!(
+            r["message"].as_str().unwrap().contains("2 aprovadas"),
+            "{r}"
+        );
+        assert_eq!(centro_de(&c, &recs[0]).as_deref(), Some("LG"));
+        assert_eq!(centro_de(&c, &recs[1]).as_deref(), Some("LG"));
+        assert_eq!(
+            centro_de(&c, &recs[2]).as_deref(),
+            Some("Casa"),
+            "a desatualizada não foi aplicada"
+        );
+        let plano = c.plano();
+        let pendentes = plano.propostas(true).unwrap();
+        assert_eq!(pendentes.len(), 1);
+        assert_eq!(pendentes[0].id, propostas[2]);
+        let historico = plano.historico(None, 100).unwrap();
+        assert!(historico.iter().filter(|e| e.autor == Autor::Hub).count() >= 2);
+        let antes = historico.len();
+        // O mesmo id outra vez: um efeito só.
+        let mesma = c.g.estado().entregues["lt-1"].clone();
+        c.g.estado().pendentes.push_back(mesma);
+        assert!(c.g.esperar(5000, |e| e.pendentes.is_empty()));
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(c.plano().historico(None, 100).unwrap().len(), antes);
+        // Outro id para o mesmo lote: sobrou só a desatualizada, que segue recusada.
+        let r = c.agir("lt-2", "aprovar-lote", &json!({"lote": "busca:para-tras"}));
+        assert_eq!(r["ok"], false, "{r}");
+        // Um lote que não existe, ou o id de uma proposta no lugar do lote, não aprova nada.
+        let r = c.agir("lt-3", "aprovar-lote", &json!({"lote": "busca:nao-existe"}));
+        assert_eq!(r["ok"], false, "{r}");
+        let r = c.agir("lt-4", "aprovar-lote", &json!({"lote": propostas[2]}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert_eq!(c.plano().propostas(true).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn rascunho_de_padrao_nunca_tem_botao_de_aprovar_no_celular() {
+        let c = cenario(vec![fim("ok")], true, false);
+        let (_, _) = semear_para_tras(&c);
+        c.ordem("acao-1", "oi");
+        assert!(c.tela_tem("Rascunho de padrão criado; ative na janela"));
+        // O id do rascunho não é uma proposta do planejamento: nenhum botão leva a ele.
+        let tela = c.tela_propostas();
+        let mut acoes = Vec::new();
+        fn colher(v: &Value, out: &mut Vec<Value>) {
+            match v {
+                Value::Object(m) => {
+                    if m.get("type").and_then(Value::as_str) == Some("action") {
+                        out.push(v.clone());
+                    }
+                    m.values().for_each(|x| colher(x, out));
+                }
+                Value::Array(a) => a.iter().for_each(|x| colher(x, out)),
+                _ => {}
+            }
+        }
+        colher(&tela, &mut acoes);
+        assert!(!acoes.is_empty());
+        assert!(
+            acoes
+                .iter()
+                .all(|a| !a.to_string().contains("rita-pix-do-favorecido")),
+            "{acoes:?}"
+        );
+    }
+
+    #[test]
+    fn a_primeira_ordem_faz_backup_do_planejamento_e_das_regras_antes_de_escrever() {
+        let c = cenario(vec![fim("ok")], true, false);
+        // As regras já existem (o cofre real as tem): o backup precisa copiá-las também.
+        drop(Catalogo::abrir(&c.cofre.join(ARQUIVO_DAS_REGRAS)).unwrap());
+        c.ordem("acao-1", "oi");
+        // Espera a Rita responder: o backup vem antes de a ordem sair de `nova`.
+        assert!(c.tela_tem("Respondida"), "{}", c.tela_propostas());
+        let pasta = c.cofre.join("backups").join("mcp");
+        let nomes: Vec<String> = std::fs::read_dir(&pasta)
+            .expect("pasta de backups")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            nomes.iter().any(|n| n.starts_with("planejamento-")),
+            "{nomes:?}"
+        );
+        assert!(nomes.iter().any(|n| n.starts_with("regras-")), "{nomes:?}");
     }
 }

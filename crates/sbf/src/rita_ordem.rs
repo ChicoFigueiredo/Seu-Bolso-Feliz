@@ -12,7 +12,7 @@
 //! primeira escrita e o que a Rita aplica ou propõe é gravado de verdade no planejamento do
 //! cofre. Nunca imprime chave nem o conteúdo de documento.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
@@ -248,7 +248,7 @@ fn executar(l: &Linha) -> Result<(), String> {
     };
 
     if !l.seco {
-        Backups::novo(&cofre).antes_de_escrever(Qual::Planejamento)?;
+        backup_antes_de_escrever(&cofre, Qual::Planejamento, "planejamento.sqlite")?;
     }
     let banco = Banco::abrir(&arquivo).map_err(|e| e.to_string())?;
     let mut plano = crate::script::com_calculo(
@@ -268,7 +268,7 @@ fn executar(l: &Linha) -> Result<(), String> {
     let mut padroes;
     let ids_do_pix;
     if !l.seco {
-        Backups::novo(&cofre).antes_de_escrever(Qual::Regras)?;
+        backup_antes_de_escrever(&cofre, Qual::Regras, ARQUIVO_DAS_REGRAS)?;
         padroes = PadroesDoCofre::abrir(&cofre)?;
         ids_do_pix = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).map_err(|e| e.to_string())?;
         ferramentas = ferramentas
@@ -281,6 +281,19 @@ fn executar(l: &Linha) -> Result<(), String> {
         .map_err(|e| e.to_string())?;
     imprimir(&resposta);
     Ok(())
+}
+
+/// Copia `arquivo` do cofre antes da primeira escrita. O `Backups` só copia o que lhe foi
+/// registrado, então o caminho entra aqui (sem ele o pedido não faz nada); um banco que ainda não
+/// existe não tem o que copiar.
+fn backup_antes_de_escrever(cofre: &Path, qual: Qual, arquivo: &str) -> Result<(), String> {
+    let caminho = cofre.join(arquivo);
+    if !caminho.is_file() {
+        return Ok(());
+    }
+    let backups = Backups::novo(cofre);
+    backups.registrar(qual, caminho);
+    backups.antes_de_escrever(qual)
 }
 
 // ---------------------------------------------------------------------------------------
