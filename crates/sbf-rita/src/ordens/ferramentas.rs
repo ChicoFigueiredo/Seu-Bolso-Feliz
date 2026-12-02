@@ -172,10 +172,66 @@ pub struct PedidoDePausa<'a> {
     pub ate: Option<Competencia>,
     /// O motivo, tirado da ordem (já sem dado sensível).
     pub motivo: &'a str,
-    /// O ciclo do card de onde a ordem saiu, se saiu de um: `desde` não passa do último mês que
-    /// começa até o fim dele (sem ciclo, do mês de `hoje`).
+    /// O ciclo do card de onde a ordem saiu, se saiu de um: é de onde sai o mês de referência
+    /// ([`mes_de_referencia`]). `desde` pode estar até 24 meses depois dele.
     pub ciclo: Option<Ciclo>,
     pub hoje: Data,
+}
+
+/// Quantos meses a pausa pode olhar para a frente (do mês de referência) e para trás (de hoje).
+pub const MESES_DA_PAUSA: i32 = 24;
+
+/// O mês de referência de uma ordem: o mês em que o ciclo do card começa, ou o de hoje quando a
+/// ordem não saiu de um card.
+#[must_use]
+pub fn mes_de_referencia(ciclo: Option<Ciclo>, hoje: Data) -> Competencia {
+    Competencia::de_data(ciclo.map_or(hoje, |c| c.inicio))
+}
+
+/// O mês dito sem ano (`mes` de 1 a 12) é a ocorrência dele MAIS PRÓXIMA de `referencia`,
+/// comparando a distância em meses para trás e para frente; empate vai para o futuro. Com
+/// referência em dezembro/2026: agosto é 2026-08 (4 atrás contra 8 à frente), janeiro é 2027-01 e
+/// junho é 2027-06 (empate em 6).
+#[must_use]
+pub fn resolver_mes_sem_ano(mes: u8, referencia: Competencia) -> Option<Competencia> {
+    if !(1..=12).contains(&mes) {
+        return None;
+    }
+    let para_frente = (i32::from(mes) - i32::from(referencia.mes)).rem_euclid(12);
+    let meses = if para_frente <= 12 - para_frente {
+        para_frente
+    } else {
+        para_frente - 12
+    };
+    Some(referencia.somar_meses(meses))
+}
+
+/// O número do mês (1 a 12) de um texto sem ano: `agosto`, `ago`, `8`, `08` (sem acento e sem
+/// distinguir caixa). `None` se não é um mês.
+#[must_use]
+pub fn mes_do_texto(texto: &str) -> Option<u8> {
+    let t = sbf_regras::definicao::normalizar(texto);
+    if let Ok(n) = t.parse::<u8>() {
+        return (1..=12).contains(&n).then_some(n);
+    }
+    const NOMES: [&str; 12] = [
+        "janeiro",
+        "fevereiro",
+        "marco",
+        "abril",
+        "maio",
+        "junho",
+        "julho",
+        "agosto",
+        "setembro",
+        "outubro",
+        "novembro",
+        "dezembro",
+    ];
+    NOMES
+        .iter()
+        .position(|n| *n == t || (t.len() == 3 && n.starts_with(t.as_str())))
+        .and_then(|i| u8::try_from(i + 1).ok())
 }
 
 /// Uma retomada que a ordem pede: o compromisso volta a gerar o que pagar a partir de `desde`.
@@ -515,11 +571,11 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
         ),
         ferramenta(
             "propor_pausa",
-            "PROPÕE (nada vale até o usuário aprovar): pausar um compromisso a partir de um mês, para a ordem de TIRAR, REMOVER, DELETAR, EXCLUIR ou PARAR um compromisso dali em diante. Você nunca exclui nem cancela: a pausa mantém o compromisso, o previsto e o histórico, e o a pagar fica em R$ 0 nos meses pausados; o usuário a desfaz retomando. `compromisso` é o nome (ou o id de `buscar_compromisso`); `desde` é o primeiro mês pausado (AAAA-MM); `ate` (opcional, EXCLUSIVO) é o primeiro mês que volta; `motivo` é o porquê, com as palavras da ordem. Se o mês ou o compromisso forem ambíguos, pergunte antes.",
+            "PROPÕE (nada vale até o usuário aprovar): pausar um compromisso a partir de um mês, para a ordem de TIRAR, REMOVER, DELETAR, EXCLUIR ou PARAR um compromisso dali em diante. Você nunca exclui nem cancela: a pausa mantém o compromisso, o previsto e o histórico, e o a pagar fica em R$ 0 nos meses pausados; o usuário a desfaz retomando. `compromisso` é o nome (ou o id de `buscar_compromisso`); `desde` é o primeiro mês pausado (AAAA-MM, ou só o mês quando o usuário não disse o ano); `ate` (opcional, EXCLUSIVO) é o primeiro mês que volta; `motivo` é o porquê, com as palavras da ordem. Se o mês ou o compromisso forem ambíguos, pergunte antes.",
             objeto(
                 &json!({
                     "compromisso": {"type": "string", "description": "O nome do compromisso, ou o id dele ou de uma ocorrência dele (de `buscar_compromisso`)."},
-                    "desde": {"type": "string", "description": "AAAA-MM: o primeiro mês pausado."},
+                    "desde": {"type": "string", "description": "AAAA-MM: o primeiro mês pausado. Se o usuário disse só o mês, sem ano, passe só o mês (`agosto` ou `08`): a ferramenta escolhe a ocorrência dele mais próxima do mês do ciclo (empate vai para o futuro). Se ele disse o ano, passe AAAA-MM."},
                     "ate": {"type": "string", "description": "AAAA-MM, exclusivo: o primeiro mês que volta a gerar. Omita para pausar até retomar."},
                     "motivo": {"type": "string", "description": "Por que pausar, tirado da ordem (sem CPF, conta nem chave)."}
                 }),
@@ -573,6 +629,7 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod testes {
     use super::*;
 
@@ -617,5 +674,43 @@ mod testes {
         ] {
             assert!(!FERRAMENTAS_DA_ORDEM.contains(&proibida));
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod testes_do_mes {
+    use super::*;
+
+    fn dez_2026() -> Competencia {
+        Competencia::nova(2026, 12).unwrap()
+    }
+
+    #[test]
+    fn mes_sem_ano_e_a_ocorrencia_mais_proxima_e_o_empate_vai_para_o_futuro() {
+        let r = |m| resolver_mes_sem_ano(m, dez_2026()).unwrap().to_string();
+        assert_eq!(r(8), "2026-08"); // 4 atrás contra 8 à frente
+        assert_eq!(r(1), "2027-01");
+        assert_eq!(r(6), "2027-06"); // empate em 6
+        assert_eq!(r(12), "2026-12"); // o próprio mês
+        assert_eq!(r(5), "2027-05"); // 7 atrás contra 5 à frente
+    }
+
+    #[test]
+    fn mes_sem_ano_fora_de_1_a_12_nao_resolve() {
+        assert!(resolver_mes_sem_ano(0, dez_2026()).is_none());
+        assert!(resolver_mes_sem_ano(13, dez_2026()).is_none());
+    }
+
+    #[test]
+    fn o_texto_do_mes_aceita_nome_abreviacao_e_numero() {
+        assert_eq!(mes_do_texto("Agosto"), Some(8));
+        assert_eq!(mes_do_texto("março"), Some(3));
+        assert_eq!(mes_do_texto("mar"), Some(3));
+        assert_eq!(mes_do_texto("08"), Some(8));
+        assert_eq!(mes_do_texto("12"), Some(12));
+        assert_eq!(mes_do_texto("13"), None);
+        assert_eq!(mes_do_texto("2026-08"), None);
+        assert_eq!(mes_do_texto("talvez"), None);
     }
 }

@@ -19,7 +19,7 @@ use sha2::{Digest, Sha256};
 use crate::ordens::ferramentas::{
     AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, FERRAMENTAS_DA_ORDEM,
     FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PedidoDePausa, PedidoDeRetomada,
-    PistaDoDocumento,
+    PistaDoDocumento, mes_de_referencia, mes_do_texto, resolver_mes_sem_ano,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::mascara::mascarar;
@@ -801,7 +801,13 @@ impl<'a> Despacho<'a> {
 
     fn propor_pausa(&mut self, args: &Value) -> Result<Saida, String> {
         let compromisso = texto_do(args, "compromisso")?;
-        let desde = competencia_do(args, "desde")?;
+        // O mês dito sem ano é resolvido AQUI, em código (o mais próximo do mês do ciclo, ou de
+        // hoje); o ano que a Rita passa de fato vale o dela.
+        let desde = match mes_do_texto(&texto_do(args, "desde")?) {
+            Some(mes) => resolver_mes_sem_ano(mes, mes_de_referencia(self.ordem.ciclo, self.hoje))
+                .ok_or("`desde` deve ser um mês no formato AAAA-MM")?,
+            None => competencia_do(args, "desde")?,
+        };
         let ate = match args.get("ate") {
             None | Some(Value::Null) => None,
             Some(Value::String(t)) if t.trim().is_empty() => None,
