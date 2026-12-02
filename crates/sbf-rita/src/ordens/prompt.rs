@@ -59,6 +59,18 @@ pub fn mensagem_da_ordem(ordem: &Ordem) -> String {
             "esta ordem RESPONDE à pergunta {pergunta}: o usuário escolheu a opção com id {opcao}"
         ));
     }
+    if let Some(q) = &ordem.pergunta_aberta {
+        let opcoes: Vec<String> = q
+            .opcoes
+            .iter()
+            .map(|o| format!("- id {}: {}", o.id, o.rotulo))
+            .collect();
+        contexto.push(format!(
+            "há uma pergunta SUA ainda sem resposta, e esta ordem pode ser a resposta do usuário em texto livre: \"{}\"\nopções:\n{}\nSe o texto escolhe claramente UMA das opções, siga a ordem com o id dela; se não, pergunte de novo.",
+            q.texto,
+            opcoes.join("\n")
+        ));
+    }
     let mut partes = vec![
         bloco_de_dados("Contexto da ordem", &mascarar(&contexto.join("\n"))),
         bloco_de_dados("Ordem do usuário", &mascarar(ordem.texto.trim())),

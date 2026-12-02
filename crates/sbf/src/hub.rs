@@ -159,6 +159,34 @@ fn estado_atual_da_ocorrencia(atuais: &[OcorrenciaDoHub], id: Option<&str>) -> S
     }
 }
 
+/// Por quanto tempo uma pergunta da Rita aceita resposta em texto livre.
+const MINUTOS_DA_PERGUNTA_ABERTA: i64 = 30;
+
+/// Os ids das perguntas da Rita sem resposta, de ordens que entraram há menos de 30 minutos.
+fn perguntas_abertas_recentes(p: &PlanejamentoSqlite) -> Result<Vec<String>, ErroDoPlano> {
+    let mut abertas = Vec::new();
+    for o in p.ordens_do_hub_recentes(40).map_err(erro_do_plano)? {
+        if o.estado != "respondida"
+            || !p
+                .ordem_do_hub_e_recente(&o.id, MINUTOS_DA_PERGUNTA_ABERTA)
+                .map_err(erro_do_plano)?
+        {
+            continue;
+        }
+        let guardada = o
+            .resposta
+            .as_deref()
+            .map(crate::hub_ordens::ler_resposta)
+            .unwrap_or_default();
+        for q in guardada.perguntas {
+            if !p.pergunta_ja_respondida(&q.id).map_err(erro_do_plano)? {
+                abertas.push(q.id);
+            }
+        }
+    }
+    Ok(abertas)
+}
+
 fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
     let provas = o
         .provas
@@ -445,16 +473,33 @@ impl RitaDoHub for PlanoDoHubSqlite {
     }
 
     fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        self.abrir()?
-            .enfileirar_ordem_do_hub(
-                &format!("busca:{}", a.acao_id),
+        let mut p = self.abrir()?;
+        let id = format!("busca:{}", a.acao_id);
+        // Texto livre em resposta (F2-CA-03): com UMA pergunta da Rita aberta há pouco, a ordem
+        // a carrega (o motor lê o texto e as opções como contexto); com mais de uma, não liga.
+        let abertas = perguntas_abertas_recentes(&p)?;
+        let resposta_a = match abertas.as_slice() {
+            [q] => Some(q.as_str()),
+            _ => None,
+        };
+        match resposta_a {
+            Some(pergunta) => p.enfileirar_resposta_do_hub(
+                &id,
+                &a.texto,
+                a.dia_do_envio,
+                a.ocorrencia.as_deref(),
+                (pergunta, ""),
+            ),
+            None => p.enfileirar_ordem_do_hub(
+                &id,
                 OrigemDaOrdem::Busca,
                 &a.texto,
                 a.dia_do_envio,
                 a.ocorrencia.as_deref(),
                 None,
-            )
-            .map_err(erro_do_plano)?;
+            ),
+        }
+        .map_err(erro_do_plano)?;
         // Reenvio da mesma ação: a ordem já está (ou já foi atendida); a frase é a mesma.
         Ok(ResultadoDaAcao::Aplicada {
             mensagem: String::new(),

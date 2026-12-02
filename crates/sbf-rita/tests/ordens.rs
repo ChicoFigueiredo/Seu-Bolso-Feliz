@@ -15,7 +15,7 @@ use sbf_planejamento::{
 };
 use sbf_rita::ordens::{
     CadeiaDeProvedores, DocumentoDaOrdem, ErroDaOrdem, FERRAMENTAS_DA_ORDEM, FerramentasDaOrdem,
-    FerramentasSqlite, Ordem, RespostaDaOrdem, TETO_DE_CHAMADAS, processar,
+    FerramentasSqlite, Opcao, Ordem, PerguntaAberta, RespostaDaOrdem, TETO_DE_CHAMADAS, processar,
 };
 use serde_json::{Value, json};
 
@@ -1597,4 +1597,74 @@ fn desfazer_pagamento_de_ocorrencia_conciliada_nao_desfaz_e_abre_para_resolver()
     let itens = p.para_resolver().expect("para resolver");
     assert_eq!(itens.len(), 1);
     assert_eq!(itens[0].motivo, "o banco diz que pagou");
+}
+
+// ------------------------------------------------------------------ texto livre em resposta (F2-CA-03)
+
+#[test]
+fn texto_livre_em_resposta_a_pergunta_aberta_leva_o_contexto_e_a_opcao_citada_vale() {
+    let mut p = plano();
+    let (a, b) = duas_digitalocean(&mut p);
+    let mut o = ordem("a de 12/12");
+    o.pergunta_aberta = Some(PerguntaAberta {
+        id: "busca:o0-p1".to_owned(),
+        texto: "Qual DigitalOcean você pagou?".to_owned(),
+        opcoes: vec![
+            Opcao {
+                id: a.clone(),
+                rotulo: "vence 05/12, R$ 150,00".to_owned(),
+            },
+            Opcao {
+                id: b.clone(),
+                rotulo: "vence 12/12, R$ 90,00".to_owned(),
+            },
+        ],
+    });
+    let prov = falso(vec![
+        chamadas(&[("informar_pagamento", json!({"ocorrencia": b}))]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    assert_eq!(
+        r.expect("resposta").aplicadas.len(),
+        1,
+        "a opção que o texto citou vale"
+    );
+    assert_eq!(pagamentos_de(&p, &b).len(), 1);
+    assert!(pagamentos_de(&p, &a).is_empty(), "só aquela");
+    // O motor viu a pergunta aberta e as opções.
+    let enviado = format!("{:?}", prov.pedidos()[0].mensagens);
+    assert!(
+        enviado.contains("Qual DigitalOcean você pagou?"),
+        "{enviado}"
+    );
+    assert!(enviado.contains("vence 12/12, R$ 90,00"), "{enviado}");
+}
+
+#[test]
+fn texto_livre_fora_das_opcoes_da_pergunta_continua_ambiguo() {
+    let mut p = plano();
+    let (a, b) = duas_digitalocean(&mut p);
+    let mut o = ordem("a outra");
+    o.pergunta_aberta = Some(PerguntaAberta {
+        id: "busca:o0-p1".to_owned(),
+        texto: "Qual DigitalOcean você pagou?".to_owned(),
+        opcoes: vec![
+            Opcao {
+                id: "so-uma-delas".to_owned(),
+                rotulo: "x".to_owned(),
+            },
+            Opcao {
+                id: "outra".to_owned(),
+                rotulo: "y".to_owned(),
+            },
+        ],
+    });
+    let prov = falso(vec![
+        chamadas(&[("informar_pagamento", json!({"ocorrencia": a}))]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    assert!(r.expect("resposta").aplicadas.is_empty());
+    assert!(pagamentos_de(&p, &a).is_empty() && pagamentos_de(&p, &b).is_empty());
 }

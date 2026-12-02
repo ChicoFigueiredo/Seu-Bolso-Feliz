@@ -24,7 +24,7 @@ use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
 use sbf_regras::catalogo::Catalogo;
 use sbf_rita::ordens::{
     CadeiaDeProvedores, DocumentoDaOrdem, ErroDaOrdem, FerramentasSqlite, NaturezaDaProposta,
-    Ordem, PadroesDoCofre, RespostaDaOrdem, processar,
+    Opcao, Ordem, PadroesDoCofre, PerguntaAberta, RespostaDaOrdem, processar,
 };
 use serde_json::{Value, json};
 
@@ -122,10 +122,37 @@ impl ProcessadorDoCofre {
         Ok(())
     }
 
+    /// A pergunta da Rita de id `pergunta` (`<ordem>-pN`), como a resposta guardada da ordem de
+    /// origem a registrou.
+    fn pergunta_guardada(&self, pergunta: &str) -> Option<PerguntaAberta> {
+        let (origem, _) = pergunta.rsplit_once("-p")?;
+        let plano = self.abrir().ok()?;
+        let guardada = ler_resposta(plano.ordem_do_hub(origem).ok()??.resposta.as_deref()?);
+        guardada
+            .perguntas
+            .into_iter()
+            .find(|q| q.id == pergunta)
+            .map(|q| PerguntaAberta {
+                id: q.id,
+                texto: q.texto,
+                opcoes: q
+                    .opcoes
+                    .into_iter()
+                    .map(|(id, rotulo)| Opcao { id, rotulo })
+                    .collect(),
+            })
+    }
+
     fn montar(&self, o: &OrdemDoHub) -> Ordem {
         let mut ordem = Ordem::nova(o.id.clone(), o.texto.clone(), o.dia_do_envio);
         ordem.ocorrencia.clone_from(&o.ocorrencia);
-        ordem.responde_a.clone_from(&o.responde_a);
+        match &o.responde_a {
+            // Resposta em texto livre: a pergunta vai como contexto, sem opção escolhida.
+            Some((pergunta, opcao)) if opcao.is_empty() => {
+                ordem.pergunta_aberta = self.pergunta_guardada(pergunta);
+            }
+            outra => ordem.responde_a.clone_from(outra),
+        }
         ordem.documento = o
             .documento_sha256
             .as_deref()
@@ -1168,6 +1195,125 @@ mod testes {
                 .to_string()
                 .contains("o comprovante não foi lido")
         }));
+    }
+
+    // ---------------------------------------------------- texto livre em resposta (F2-CA-03)
+
+    /// Deixa uma ordem respondida com uma pergunta aberta (`<ordem>-p1`, duas opções).
+    fn pergunta_aberta_em(cofre: &Path, ordem: &str) -> String {
+        let mut p = abrir_plano(cofre);
+        p.enfileirar_ordem_do_hub(
+            ordem,
+            OrigemDaOrdem::Busca,
+            "paguei a digitalocean",
+            DIA,
+            None,
+            None,
+        )
+        .unwrap();
+        let pergunta = format!("{ordem}-p1");
+        p.marcar_ordem_do_hub(
+            ordem,
+            "respondida",
+            &json!({
+                "mensagem": "Qual?",
+                "perguntas": [{
+                    "id": pergunta,
+                    "texto": "Qual DigitalOcean você pagou?",
+                    "opcoes": [
+                        {"id": "oc1", "rotulo": "vence 05/12, R$ 150,00"},
+                        {"id": "oc2", "rotulo": "vence 12/12, R$ 90,00"},
+                    ],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        pergunta
+    }
+
+    fn ordem_do_campo(texto: &str) -> sbf_hub::AcaoDeOrdem {
+        sbf_hub::AcaoDeOrdem {
+            acao_id: "livre-1".to_owned(),
+            texto: texto.to_owned(),
+            dia_do_envio: DIA,
+            ocorrencia: None,
+        }
+    }
+
+    fn cofre_vazio() -> (tempfile::TempDir, PathBuf) {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let cofre = raiz.path().join("cofre");
+        std::fs::create_dir_all(&cofre).expect("cofre");
+        drop(abrir_plano(&cofre));
+        (raiz, cofre)
+    }
+
+    #[test]
+    fn a_ordem_do_campo_com_uma_pergunta_aberta_recente_responde_a_ela() {
+        use sbf_hub::RitaDoHub;
+        let (_raiz, cofre) = cofre_vazio();
+        let pergunta = pergunta_aberta_em(&cofre, "busca:q1");
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, Some((pergunta.clone(), String::new())));
+        // A pergunta não fica mais aberta na Tela.
+        assert!(
+            abrir_plano(&cofre)
+                .pergunta_ja_respondida(&pergunta)
+                .unwrap()
+        );
+        // E o processador monta a ordem com o texto e as opções da pergunta.
+        let cadeia: FonteDaCadeia = Box::new(|| Err("sem chave".to_owned()));
+        let proc = ProcessadorDoCofre::novo(cofre.clone(), cadeia, || DIA);
+        let montada = proc.montar(&o);
+        let q = montada.pergunta_aberta.expect("a pergunta aberta");
+        assert_eq!(q.texto, "Qual DigitalOcean você pagou?");
+        assert_eq!(q.opcoes.len(), 2);
+        assert_eq!(montada.responde_a, None, "nenhuma opção foi tocada");
+    }
+
+    #[test]
+    fn com_mais_de_uma_pergunta_aberta_ou_com_a_pergunta_velha_a_ordem_nao_liga() {
+        use sbf_hub::RitaDoHub;
+        // Duas abertas.
+        let (_r1, cofre) = cofre_vazio();
+        pergunta_aberta_em(&cofre, "busca:q1");
+        pergunta_aberta_em(&cofre, "busca:q2");
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, None);
+        // Uma só, mas de duas horas atrás.
+        let (_r2, cofre) = cofre_vazio();
+        pergunta_aberta_em(&cofre, "busca:q1");
+        rusqlite::Connection::open(cofre.join("planejamento.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE ordem_do_hub SET criada_em = '2020-01-01T00:00:00Z' WHERE id = 'busca:q1'",
+                [],
+            )
+            .unwrap();
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, None, "passou de 30 minutos");
     }
 
     /// Um cofre só com o inventário migrado (a caixa de entrada) e o catálogo de regras.

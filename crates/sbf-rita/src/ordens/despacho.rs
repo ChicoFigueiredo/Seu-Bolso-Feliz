@@ -208,6 +208,17 @@ impl<'a> Despacho<'a> {
         self.ordem.responde_a.as_ref().map(|(_, o)| o.as_str())
     }
 
+    /// `id` é o que o usuário escolheu: o botão que ele tocou, ou uma das opções da pergunta
+    /// aberta que o texto livre dele respondeu (F2-CA-03).
+    fn escolhida(&self, id: &str) -> bool {
+        self.escolha() == Some(id)
+            || self
+                .ordem
+                .pergunta_aberta
+                .as_ref()
+                .is_some_and(|q| q.opcoes.iter().any(|o| o.id == id))
+    }
+
     /// Executa uma chamada. Nome fora da lista: recusa sem tocar em nada.
     pub fn executar(&mut self, nome: &str, args: &Value) -> Saida {
         if nome != PERGUNTAR && !FERRAMENTAS_DA_ORDEM.contains(&nome) {
@@ -341,7 +352,7 @@ impl<'a> Despacho<'a> {
     /// Outra ocorrência aberta com o mesmo nome: a ordem não diz qual. Só passa se o usuário
     /// escolheu esta (resposta a pergunta) ou partiu dela.
     fn conferir_ambiguidade(&mut self, alvo: &str) -> Result<(), Saida> {
-        if self.escolha() == Some(alvo) || self.ordem.ocorrencia.as_deref() == Some(alvo) {
+        if self.escolhida(alvo) || self.ordem.ocorrencia.as_deref() == Some(alvo) {
             return Ok(());
         }
         let visao = self.ferramentas.ocorrencias(self.hoje).map_err(erro)?;
@@ -513,7 +524,7 @@ impl<'a> Despacho<'a> {
             None if da_ordem.len() == 1 => Some(da_ordem[0]),
             None => None,
         };
-        let escolhido = alvo.is_some_and(|p| self.escolha() == Some(p.id.as_str()));
+        let escolhido = alvo.is_some_and(|p| self.escolhida(&p.id));
         let permitido =
             alvo.is_some_and(|p| p.ordem.as_deref() == Some(self.ordem.id.as_str()) || escolhido);
         let (Some(alvo), true) = (alvo, permitido) else {
@@ -908,7 +919,7 @@ impl<'a> Despacho<'a> {
                 recusados.push(json!({"id": alias, "erro": "id desconhecido: use os `id` de `procurar_para_tras`"}));
                 continue;
             };
-            if !exata && self.escolha() != Some(alias) {
+            if !exata && !self.escolhida(alias) {
                 recusados.push(json!({
                     "id": alias,
                     "erro": "ambígua: o usuário ainda não a escolheu. Chame `perguntar` com uma opção por débito (id = este `id`)"
