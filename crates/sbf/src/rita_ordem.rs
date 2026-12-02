@@ -267,6 +267,150 @@ fn executar(l: &Linha) -> Result<(), String> {
     Ok(())
 }
 
+// ---------------------------------------------------------------------------------------
+// `sbf rita ordens chave|estado|claude-cli`: a configuração das ordens do celular
+// ---------------------------------------------------------------------------------------
+
+pub const AJUDA_DAS_ORDENS: &str = "\
+uso: sbf rita ordens chave anthropic|openrouter   guarda a chave no Chaveiro (lida sem eco, da
+                                                  entrada: nunca na linha de comando)
+     sbf rita ordens estado                       quais provedores estão configurados (sem chave)
+     sbf rita ordens claude-cli ligar|desligar    o `claude -p` (assinatura) por último na cadeia
+
+A cadeia das ordens do Hub: Anthropic (Sonnet) -> OpenRouter -> `claude -p` (desligado por padrão).";
+
+/// O id da chave de um provedor das ordens, ou `None` se não é um dos dois.
+fn id_da_chave(qual: &str) -> Option<&'static str> {
+    match qual {
+        "anthropic" => Some("anthropic"),
+        "openrouter" => Some("openrouter"),
+        _ => None,
+    }
+}
+
+/// Lê a chave de `entrada` (uma linha) e a guarda em `guarda`. Nunca ecoa nem devolve a chave.
+fn guardar_chave_de_entrada(
+    guarda: &dyn GuardaDeProvedores,
+    qual: &str,
+    entrada: &mut impl std::io::BufRead,
+) -> Result<(), String> {
+    let id = id_da_chave(qual).ok_or("o provedor é anthropic ou openrouter")?;
+    let mut linha = zeroize::Zeroizing::new(String::new());
+    entrada
+        .read_line(&mut linha)
+        .map_err(|e| format!("leitura da entrada: {}", e.kind()))?;
+    let chave = zeroize::Zeroizing::new(linha.trim().to_owned());
+    if chave.is_empty() {
+        return Err("a chave veio vazia".to_owned());
+    }
+    guarda.guardar_chave(id, sbf_chaveiro::Segredo::novo(chave.as_str()))
+}
+
+/// As linhas de `sbf rita ordens estado`: o que está configurado, nunca a chave.
+fn linhas_do_estado(
+    guarda: &dyn GuardaDeProvedores,
+    config: &ConfiguracaoDasOrdens,
+    claude_encontrado: bool,
+) -> Vec<String> {
+    let sim_nao = |b: bool| if b { "configurada" } else { "sem chave" };
+    vec![
+        format!(
+            "1. Anthropic: {} · modelo {}",
+            sim_nao(guarda.tem_chave("anthropic")),
+            config.anthropic_modelo
+        ),
+        format!(
+            "2. OpenRouter: {} · modelo {}",
+            sim_nao(guarda.tem_chave("openrouter")),
+            config.openrouter_modelo
+        ),
+        format!(
+            "3. claude -p (assinatura): {}{}",
+            if config.claude_cli {
+                "ligado"
+            } else {
+                "desligado"
+            },
+            if config.claude_cli && !claude_encontrado {
+                " · o `claude` não foi encontrado"
+            } else {
+                ""
+            }
+        ),
+    ]
+}
+
+fn rodar_ordens_com(args: &[String]) -> Result<(), String> {
+    let chaveiro =
+        || sbf_chaveiro::Chaveiro::abrir_na_pasta_padrao().map_err(|e| format!("chaveiro: {e}"));
+    match args.first().map(String::as_str) {
+        Some("chave") => {
+            let qual = args.get(1).map_or("", String::as_str);
+            id_da_chave(qual).ok_or("uso: sbf rita ordens chave anthropic|openrouter")?;
+            let chaveiro = chaveiro()?;
+            let stdin = std::io::stdin();
+            let terminal = std::io::IsTerminal::is_terminal(&stdin);
+            if terminal {
+                eprint!("Chave de {qual} (não aparece): ");
+                crate::email::eco(false);
+            }
+            let r = guardar_chave_de_entrada(&chaveiro, qual, &mut stdin.lock());
+            if terminal {
+                crate::email::eco(true);
+                eprintln!();
+            }
+            r?;
+            println!("chave de {qual} guardada no Chaveiro (ia:rita/{qual}).");
+            Ok(())
+        }
+        Some("estado") => {
+            let chaveiro = chaveiro()?;
+            let config = ConfiguracaoDasOrdens::ler(&chaveiro);
+            let claude = sbf_ia::resolver_claude().is_some();
+            for l in linhas_do_estado(&chaveiro, &config, claude) {
+                println!("{l}");
+            }
+            Ok(())
+        }
+        Some("claude-cli") => {
+            let ligar = match args.get(1).map(String::as_str) {
+                Some("ligar") => true,
+                Some("desligar") => false,
+                _ => return Err("uso: sbf rita ordens claude-cli ligar|desligar".to_owned()),
+            };
+            let chaveiro = chaveiro()?;
+            let mut config = ConfiguracaoDasOrdens::ler(&chaveiro);
+            config.claude_cli = ligar;
+            config.gravar(&chaveiro)?;
+            println!(
+                "claude -p {} nas ordens do celular (entra por último na cadeia).",
+                if ligar { "ligado" } else { "desligado" }
+            );
+            Ok(())
+        }
+        _ => Err(format!("falta o que fazer\n{AJUDA_DAS_ORDENS}")),
+    }
+}
+
+/// `sbf rita ordens ...`.
+pub fn rodar_ordens(args: &[String]) -> ExitCode {
+    if args.is_empty()
+        || args
+            .iter()
+            .any(|a| matches!(a.as_str(), "--ajuda" | "--help" | "-h"))
+    {
+        println!("{AJUDA_DAS_ORDENS}");
+        return ExitCode::SUCCESS;
+    }
+    match rodar_ordens_com(args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(m) => {
+            eprintln!("sbf: {m}");
+            ExitCode::from(1)
+        }
+    }
+}
+
 pub fn rodar(args: &[String]) -> ExitCode {
     let l = match separar(args) {
         Ok(l) => l,
@@ -339,5 +483,64 @@ mod testes {
             ..Linha::default()
         };
         executar(&l).expect("ensaio a seco");
+    }
+
+    #[test]
+    fn a_chave_vem_da_entrada_sem_eco_vai_para_o_rotulo_da_cadeia_e_nunca_aparece() {
+        use sbf_rita::GuardaEmMemoria;
+        let guarda = GuardaEmMemoria::default();
+        let chave = "sk-ant-ficticia-1234567890";
+        guardar_chave_de_entrada(
+            &guarda,
+            "anthropic",
+            &mut std::io::Cursor::new(format!("{chave}\n")),
+        )
+        .unwrap();
+        guardar_chave_de_entrada(
+            &guarda,
+            "openrouter",
+            &mut std::io::Cursor::new("sk-or-ficticia\n"),
+        )
+        .unwrap();
+        assert!(guarda.tem_chave("anthropic") && guarda.tem_chave("openrouter"));
+        // Os mesmos ids que `CadeiaDeProvedores::do_chaveiro` procura.
+        let dyn_guarda: Arc<dyn GuardaDeProvedores> = Arc::new(guarda);
+        let cadeia =
+            CadeiaDeProvedores::do_chaveiro(&dyn_guarda, &ConfiguracaoDasOrdens::default())
+                .unwrap();
+        assert_eq!(cadeia.tamanho(), 2);
+        assert!(
+            guardar_chave_de_entrada(&*dyn_guarda, "outro", &mut std::io::Cursor::new("x\n"))
+                .is_err()
+        );
+        assert!(
+            guardar_chave_de_entrada(&*dyn_guarda, "anthropic", &mut std::io::Cursor::new("  \n"))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn o_estado_diz_o_que_esta_configurado_sem_mostrar_chave() {
+        use sbf_rita::GuardaEmMemoria;
+        let guarda = GuardaEmMemoria::default();
+        guarda
+            .guardar_chave(
+                "anthropic",
+                sbf_chaveiro::Segredo::novo("sk-ant-ficticia-1234567890"),
+            )
+            .unwrap();
+        let mut config = ConfiguracaoDasOrdens::default();
+        let linhas = linhas_do_estado(&guarda, &config, false);
+        assert_eq!(linhas.len(), 3);
+        assert!(
+            linhas[0].contains("Anthropic: configurada") && linhas[0].contains("claude-sonnet-5-5")
+        );
+        assert!(linhas[1].contains("OpenRouter: sem chave"));
+        assert!(linhas[2].contains("desligado"));
+        config.claude_cli = true;
+        let ligado = linhas_do_estado(&guarda, &config, false);
+        assert!(ligado[2].contains("ligado") && ligado[2].contains("não foi encontrado"));
+        let tudo = linhas.join("\n") + &ligado.join("\n");
+        assert!(!tudo.contains("sk-ant") && !tudo.contains("7890"));
     }
 }

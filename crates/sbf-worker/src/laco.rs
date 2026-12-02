@@ -1405,7 +1405,7 @@ fn batimento(
             }
             // A cada ~0,5 s confere o arquivo (o laço também o escreve): se o estado da ponte
             // não está lá, põe.
-            if ticks % 5 == 0
+            if ticks.is_multiple_of(5)
                 && let Some(mut e) = EstadoDoWorker::ler(caminho)
                 && e.pid == pid
                 && !parar.load(Ordering::Relaxed)

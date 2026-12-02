@@ -23,14 +23,16 @@ use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
-    AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    PagamentoDoHub, PlanoDoHub, ProvaDoHub, ResultadoDaAcao, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeOrdem,
+    AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
+    OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub,
+    PropostaDoHub, ProvaDoHub, ResultadoDaAcao, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_livro::Data;
 use sbf_planejamento::{
     Autor, Centavos, ErroDoPlanejamento, EstadoDaOcorrencia, IdOcorrencia,
-    MotivoDaRecusa as MotivoDoPlano, OcorrenciaDoHub, OrigemDoPagamento, PlanejamentoSqlite,
-    ProvaDoHub as ProvaDoPlano, ResultadoDoHub, TipoDeDocumento,
+    MotivoDaRecusa as MotivoDoPlano, OcorrenciaDoHub, OrigemDaOrdem, OrigemDoPagamento,
+    Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano, ResultadoDoHub, TipoDeDocumento,
 };
 use sbf_worker::config::Config;
 use sbf_worker::estado::{EstadoDoWorker, agora};
@@ -193,6 +195,11 @@ fn motivo_da_recusa(m: MotivoDoPlano) -> MotivoDaRecusa {
         MotivoDoPlano::DataFutura => MotivoDaRecusa::DataFutura,
         MotivoDoPlano::PagamentoNaoEncontrado => MotivoDaRecusa::PagamentoNaoEncontrado,
         MotivoDoPlano::OcorrenciaNaoEncontrada => MotivoDaRecusa::OcorrenciaNaoEncontrada,
+        MotivoDoPlano::PropostaDesatualizada => MotivoDaRecusa::PropostaDesatualizada,
+        MotivoDoPlano::PropostaNaoEncontrada => MotivoDaRecusa::PropostaNaoEncontrada,
+        MotivoDoPlano::PropostaJaDecidida => MotivoDaRecusa::PropostaJaDecidida,
+        MotivoDoPlano::AlteracaoNaoEncontrada => MotivoDaRecusa::AlteracaoNaoEncontrada,
+        MotivoDoPlano::NaoAplicavel => MotivoDaRecusa::NaoAplicavel,
     }
 }
 
@@ -267,6 +274,194 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             .map(resultado_da_acao)
             .map_err(erro_do_plano)
     }
+
+    fn painel_da_rita(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+        let p = self.abrir()?;
+        let ordens = p.ordens_do_hub_recentes(40).map_err(erro_do_plano)?;
+        let guardadas: Vec<(
+            &sbf_planejamento::OrdemDoHub,
+            crate::hub_ordens::RespostaGuardada,
+        )> = ordens
+            .iter()
+            .map(|o| {
+                (
+                    o,
+                    o.resposta
+                        .as_deref()
+                        .map(crate::hub_ordens::ler_resposta)
+                        .unwrap_or_default(),
+                )
+            })
+            .collect();
+
+        let mut perguntas = Vec::new();
+        for (o, r) in guardadas.iter().filter(|(o, _)| o.estado == "respondida") {
+            for q in &r.perguntas {
+                if p.pergunta_ja_respondida(&q.id).map_err(erro_do_plano)? {
+                    continue;
+                }
+                perguntas.push(PerguntaDoHub {
+                    id: q.id.clone(),
+                    texto: q.texto.clone(),
+                    ordem: o.texto.clone(),
+                    opcoes: q
+                        .opcoes
+                        .iter()
+                        .map(|(id, rotulo)| OpcaoDoHub {
+                            id: id.clone(),
+                            rotulo: rotulo.clone(),
+                        })
+                        .collect(),
+                });
+            }
+        }
+
+        let mut propostas = Vec::new();
+        for prop in p.propostas(true).map_err(erro_do_plano)? {
+            if prop.origem != sbf_rita::ordens::sqlite::ORIGEM_DA_PROPOSTA {
+                continue;
+            }
+            let achada = guardadas
+                .iter()
+                .flat_map(|(o, r)| r.propostas.iter().map(move |x| (*o, x)))
+                .find(|(_, x)| x.id == prop.id);
+            propostas.push(PropostaDoHub {
+                id: prop.id.clone(),
+                descricao: achada.map_or_else(
+                    || "Alteração proposta pela Rita".to_owned(),
+                    |(_, x)| x.descricao.clone(),
+                ),
+                sugeridos: achada.map(|(_, x)| x.sugeridos.clone()).unwrap_or_default(),
+                precisa_revisar: p
+                    .proposta_precisa_revisar(&prop.id, hoje)
+                    .map_err(erro_do_plano)?,
+                ordem: achada.map(|(o, _)| o.texto.clone()),
+            });
+        }
+        // A mais nova primeiro.
+        propostas.reverse();
+
+        let aplicadas = p
+            .alteracoes_desfaziveis_de(&Autor::Rita, 10)
+            .map_err(erro_do_plano)?
+            .into_iter()
+            .map(|e| AplicadaDoHub {
+                alteracao: e.id,
+                descricao: e.resumo,
+            })
+            .collect();
+
+        let ordens_recentes = guardadas
+            .iter()
+            .take(5)
+            .map(|(o, r)| OrdemRecenteDoHub {
+                texto: o.texto.clone(),
+                situacao: match o.estado.as_str() {
+                    "respondida" => SituacaoDaOrdem::Respondida,
+                    "falhou" => SituacaoDaOrdem::Falhou,
+                    _ => SituacaoDaOrdem::Aguardando,
+                },
+                mensagem: r.mensagem.clone(),
+            })
+            .collect();
+        Ok(PainelDaRita {
+            perguntas,
+            propostas,
+            aplicadas,
+            ordens: ordens_recentes,
+        })
+    }
+
+    fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .enfileirar_ordem_do_hub(
+                &format!("busca:{}", a.acao_id),
+                OrigemDaOrdem::Busca,
+                &a.texto,
+                a.dia_do_envio,
+                a.ocorrencia.as_deref(),
+                None,
+            )
+            .map_err(erro_do_plano)?;
+        // Reenvio da mesma ação: a ordem já está (ou já foi atendida); a frase é a mesma.
+        Ok(ResultadoDaAcao::Aplicada {
+            mensagem: String::new(),
+        })
+    }
+
+    fn escolher(&mut self, a: AcaoDeEscolher) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut p = self.abrir()?;
+        let id = format!("escolha:{}", a.acao_id);
+        // O mesmo toque de novo: a ordem já está na fila.
+        if p.ordem_do_hub(&id).map_err(erro_do_plano)?.is_some() {
+            return Ok(ResultadoDaAcao::Aplicada {
+                mensagem: String::new(),
+            });
+        }
+        if p.pergunta_ja_respondida(&a.pergunta)
+            .map_err(erro_do_plano)?
+        {
+            return Ok(ResultadoDaAcao::Recusada {
+                motivo: MotivoDaRecusa::PropostaJaDecidida,
+                mensagem: "Você já respondeu esta pergunta".to_owned(),
+            });
+        }
+        // A pergunta e a ordem de onde veio: o id da pergunta é `<ordem>-p<n>`.
+        let ordens = p.ordens_do_hub_recentes(200).map_err(erro_do_plano)?;
+        let achada = ordens.iter().find_map(|o| {
+            let r = crate::hub_ordens::ler_resposta(o.resposta.as_deref()?);
+            let q = r.perguntas.into_iter().find(|q| q.id == a.pergunta)?;
+            let rotulo = q.opcoes.iter().find(|(i, _)| *i == a.opcao)?.1.clone();
+            Some((o.clone(), rotulo))
+        });
+        let Some((origem, rotulo)) = achada else {
+            return Ok(ResultadoDaAcao::Recusada {
+                motivo: MotivoDaRecusa::PropostaNaoEncontrada,
+                mensagem: "Esta pergunta não existe mais".to_owned(),
+            });
+        };
+        let texto = format!(
+            "Respondendo à sua pergunta sobre a ordem \u{201c}{}\u{201d}: escolho {rotulo}",
+            origem.texto
+        );
+        let texto: String = texto.chars().take(1_900).collect();
+        p.enfileirar_resposta_do_hub(
+            &id,
+            &texto,
+            a.dia_do_envio,
+            origem.ocorrencia.as_deref(),
+            (&a.pergunta, &a.opcao),
+        )
+        .map_err(erro_do_plano)?;
+        Ok(ResultadoDaAcao::Aplicada {
+            mensagem: String::new(),
+        })
+    }
+
+    fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let hoje = (self.hoje)();
+        self.abrir()?
+            .aprovar_proposta_do_hub(&a.acao_id, &a.proposta, hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn descartar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .descartar_proposta_do_hub(&a.acao_id, &a.proposta)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn desfazer_da_rita(
+        &mut self,
+        a: AcaoDeDesfazerDaRita,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .desfazer_alteracao_da_rita_do_hub(&a.acao_id, &a.alteracao)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
 }
 
 /// **Ponto de injeção do plano.** Com o cofre na pasta dada (a que o worker recebeu em
@@ -326,8 +521,10 @@ fn telas_do_ensaio(cofre: &Path, hoje: Data, agora_ms: i64) -> Result<serde_json
     let plano = PlanoDoHubSqlite::novo(cofre.to_path_buf(), move || hoje)
         .com_banco_em(temporaria.path().to_path_buf());
     let visao = plano.visao(hoje).map_err(|e| e.to_string())?;
-    let telas = sbf_hub::telas::telas_do_ciclo(
+    let painel = plano.painel_da_rita(hoje).map_err(|e| e.to_string())?;
+    let telas = sbf_hub::telas::telas_do_hub(
         &visao,
+        &painel,
         hoje,
         sbf_hub::telas::Carimbo {
             versao: agora_ms,
@@ -382,6 +579,14 @@ pub fn preparo(cofre: &Path) -> PreparoDoHub {
             .ok()
             .and_then(|c| credenciais_do_chaveiro(&c)),
         plano: plano_do_hub(cofre),
+        // As ordens à Rita (spec 18, F2): uma por vez, numa thread própria da ponte.
+        ordens: cofre.is_dir().then(|| {
+            Box::new(crate::hub_ordens::ProcessadorDoCofre::novo(
+                cofre.to_path_buf(),
+                crate::hub_ordens::cadeia_do_chaveiro(),
+                Data::hoje_em_sao_paulo,
+            )) as Box<dyn sbf_hub::ProcessadorDeOrdens>
+        }),
         // O comprovante que o celular compartilha (spec 18, F3): grava no cofre e na Caixa de
         // entrada. Sem a pasta do cofre, a ponte nem sobe (o plano também falta).
         recebedor: cofre.is_dir().then(|| {

@@ -346,6 +346,9 @@ pub fn rodar(args: &[String]) -> ExitCode {
     if args.first().map(String::as_str) == Some("ordem") {
         return crate::rita_ordem::rodar(&args[1..]);
     }
+    if args.first().map(String::as_str) == Some("ordens") {
+        return crate::rita_ordem::rodar_ordens(&args[1..]);
+    }
     let l = match separar(args) {
         Ok(l) => l,
         Err(m) => {
