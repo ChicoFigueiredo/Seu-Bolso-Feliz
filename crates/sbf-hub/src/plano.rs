@@ -4,7 +4,7 @@
 //!
 //! Dinheiro é `i64` em centavos. Datas são [`Data`] do `sbf-livro` (dia de São Paulo).
 
-use sbf_livro::Data;
+use sbf_livro::{Ciclo, Data};
 
 /// O autor das alterações que vêm de um toque no Hub (vai para o Rastro).
 pub const AUTOR_HUB: &str = "hub";
@@ -24,6 +24,19 @@ pub enum EstadoDaLinha {
     EmAtraso,
     /// Vencimento movido por exceção; o `vencimento` da linha já é o novo.
     Adiada,
+}
+
+/// Como o dinheiro da linha se move (só as saídas têm o que pagar; as outras são informativas).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NaturezaDaLinha {
+    /// Sai da conta ou do cartão: despesa, assinatura, parcela.
+    Saida,
+    /// Retido no contracheque.
+    DescontoEmFolha,
+    /// Dinheiro de passagem (bolão).
+    Passagem,
+    /// Compra no cartão, já dentro da fatura.
+    DentroDaFatura,
 }
 
 /// Um pagamento informado de uma ocorrência.
@@ -76,6 +89,12 @@ pub struct LinhaDoHub {
     pub estado: EstadoDaLinha,
     /// O centro, se tem.
     pub centro: Option<String>,
+    /// O grupo (nível 1 do controle mensal): o card arruma as saídas por ele.
+    pub grupo: String,
+    /// O subgrupo (nível 2), se tem.
+    pub subgrupo: Option<String>,
+    /// Como o dinheiro se move.
+    pub natureza: NaturezaDaLinha,
     /// O previsto é projeção sem valor confirmado: o total vira estimativa.
     pub sem_valor_confirmado: bool,
     /// Hash do previsto, vencimento, estado, soma informada e conciliado. Volta nas ações.
@@ -86,17 +105,54 @@ pub struct LinhaDoHub {
     pub provas: Vec<ProvaDoHub>,
 }
 
-/// O que a ponte lê do controle mensal.
+/// O que entra no ciclo: previsto e recebido, o salário à parte do resto (centavos).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EntradasDoHub {
+    /// O previsto do salário.
+    pub salario_previsto: i64,
+    /// O salário já recebido.
+    pub salario_recebido: i64,
+    /// O previsto das outras entradas.
+    pub outras_previsto: i64,
+    /// O que já entrou das outras.
+    pub outras_recebido: i64,
+}
+
+/// O que a ponte lê do controle mensal para UM ciclo (um card).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VisaoDoCiclo {
-    /// Primeiro dia do ciclo.
-    pub inicio: Data,
-    /// Último dia do ciclo (inclusive).
-    pub fim: Data,
-    /// As ocorrências do ciclo, por vencimento.
+    /// O ciclo.
+    pub ciclo: Ciclo,
+    /// As saídas do ciclo, na ordem de prioridade da janela: grupo, subgrupo, linha. Uma
+    /// ocorrência em atraso de outro ciclo conta no ciclo dela, nunca neste.
     pub linhas: Vec<LinhaDoHub>,
-    /// As em atraso que vêm de ciclos anteriores, por vencimento.
-    pub atrasadas_de_antes: Vec<LinhaDoHub>,
+    /// Desconto em folha, passagem e compra na fatura: aparecem, mas não são o que falta pagar.
+    pub outras: Vec<LinhaDoHub>,
+    /// O resumo das entradas.
+    pub entradas: EntradasDoHub,
+}
+
+impl VisaoDoCiclo {
+    /// Primeiro dia do ciclo.
+    #[must_use]
+    pub fn inicio(&self) -> Data {
+        self.ciclo.inicio
+    }
+
+    /// Último dia do ciclo (inclusive).
+    #[must_use]
+    pub fn fim(&self) -> Data {
+        self.ciclo.fim
+    }
+}
+
+/// O primeiro e o último ciclo que têm o que mostrar: as bordas do carrossel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LimitesDosCiclos {
+    /// O primeiro ciclo com dado (início do acompanhamento ou primeira ocorrência).
+    pub primeiro: Ciclo,
+    /// O último do horizonte de projeção.
+    pub ultimo: Ciclo,
 }
 
 /// "Paguei": um pagamento informado novo.
@@ -114,6 +170,21 @@ pub struct AcaoDeInformar {
     pub data: Data,
     /// Sempre [`AUTOR_HUB`].
     pub autor: &'static str,
+}
+
+/// "Paguei os marcados": informa o que falta de cada ocorrência marcada de um card, numa
+/// operação só. O valor é o que falta da ocorrência; a data é o vencimento (ciclo passado) ou
+/// hoje (ciclo corrente), nunca futura; o autor é [`AUTOR_HUB`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeInformarMarcados {
+    /// O id da ação do Gateway: a chave de idempotência do conjunto inteiro.
+    pub acao_id: String,
+    /// O ciclo do card de onde veio.
+    pub ciclo: Ciclo,
+    /// `(id da ocorrência, revisão que a Tela mostrava)`. A que mudou fica de fora.
+    pub marcadas: Vec<(String, String)>,
+    /// O "hoje" do pedido (o dia de São Paulo, injetado).
+    pub hoje: Data,
 }
 
 /// "Não paguei" / "Desfazer este": tira um pagamento informado.
@@ -170,6 +241,8 @@ pub struct AcaoDeOrdem {
     pub dia_do_envio: Data,
     /// A ocorrência da Tela de onde o usuário partiu, se partiu de uma.
     pub ocorrencia: Option<String>,
+    /// O ciclo do card de onde o usuário partiu, se partiu de um: a Rita o recebe como contexto.
+    pub ciclo: Option<Ciclo>,
 }
 
 /// A escolha de um botão de pergunta da Rita: vira uma nova ordem que responde à pergunta.
@@ -363,11 +436,28 @@ pub enum ErroDoPlano {
 
 /// O controle mensal visto pela ponte. O adaptador real vive fora deste crate.
 pub trait PlanoDoHub: Send {
-    /// A visão do ciclo de `hoje` (o dia de São Paulo, injetado).
+    /// A visão de UM ciclo (`hoje` é o dia de São Paulo, injetado).
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para ler.
-    fn visao(&self, hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano>;
+    fn visao_do_ciclo(&self, ciclo: Ciclo, hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano>;
+
+    /// As bordas do carrossel: o primeiro ciclo com dado e o último do horizonte.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para ler.
+    fn limites_dos_ciclos(&self, hoje: Data) -> Result<LimitesDosCiclos, ErroDoPlano>;
+
+    /// "Paguei os marcados": uma operação idempotente (o id da ação entra na mesma transação)
+    /// que respeita a revisão de cada ocorrência; as que mudaram ficam de fora e a mensagem diz
+    /// quantas.
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn informar_marcados(
+        &mut self,
+        a: AcaoDeInformarMarcados,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
     /// Grava um pagamento informado. O id da ação entra na mesma transação da alteração: o mesmo
     /// id duas vezes é um efeito só (a segunda devolve [`ResultadoDaAcao::JaAplicada`]).

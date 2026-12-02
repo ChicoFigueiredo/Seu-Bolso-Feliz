@@ -40,10 +40,7 @@ impl Cenario {
             ponte: Ponte::nova(),
             plano: PlanoFalso::novo(
                 d("2026-12-01"),
-                d("2026-11-20"),
-                d("2026-12-19"),
                 vec![linha_de_teste("oc1", "Diarista", d("2026-12-04"), 60_000)],
-                vec![],
             ),
             parar: Arc::new(AtomicBool::new(false)),
             fio: None,
@@ -273,7 +270,7 @@ fn sem_o_escopo_as_acoes_seguem_e_os_envios_esperam() {
     c.g.estado().sem_escopo_de_envios = true;
     let mut c = c;
     c.ligar(true);
-    assert!(c.g.esperar(3000, |e| e.telas.contains_key("falta-pagar")));
+    assert!(c.g.esperar(3000, |e| e.telas.contains_key("ciclo-2026-11")));
     assert!(
         c.g.esperar(3000, |_| {
             c.ponte.colher_eventos().contains(&"envios_nao_autorizado")
@@ -292,7 +289,7 @@ fn sem_recebedor_nenhum_envio_e_consumido() {
     let mut c = Cenario::novo();
     c.ligar(false);
     c.g.enfileirar_envio("envio0000000000001", "a.png", "image/png", PNG, &json!({}));
-    assert!(c.g.esperar(3000, |e| e.telas.contains_key("falta-pagar")));
+    assert!(c.g.esperar(3000, |e| e.telas.contains_key("ciclo-2026-11")));
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(c.g.entregas("envio0000000000001"), 0);
 }
@@ -300,7 +297,7 @@ fn sem_recebedor_nenhum_envio_e_consumido() {
 #[test]
 fn acoes_e_envios_andam_juntos_sem_um_esperar_o_outro() {
     let c = Cenario::iniciar();
-    assert!(c.g.esperar(3000, |e| e.telas.contains_key("falta-pagar")));
+    assert!(c.g.esperar(3000, |e| e.telas.contains_key("ciclo-2026-11")));
     c.g.enfileirar_envio("envio0000000000001", "a.png", "image/png", PNG, &json!({}));
     let rev = c.plano.linha("oc1").unwrap().revisao;
     c.g.enfileirar(

@@ -1,24 +1,32 @@
-//! As Telas do SBF no Hub: funções puras que viram o JSON do contrato do SDK (0.6 mais as
-//! extensões do 0.7: `form`, `list.items[].screenId` e `durable`). Dinheiro entra em centavos e só
-//! o `metric.value` sai em reais. Sem relógio, sem rede, sem banco: o instante vem em [`Carimbo`].
+//! As Telas do SBF no Hub: funções puras que viram o JSON do contrato do SDK (0.7 mais as
+//! extensões do 0.8: `group.order/home/edge/extend`, `section.collapsed/summary` e seção dentro de
+//! seção). Dinheiro entra em centavos e só o `metric.value` sai em reais. Sem relógio, sem rede,
+//! sem banco: o instante vem em [`Carimbo`].
+//!
+//! O SBF publica **um card por ciclo** (`ciclo-AAAA-MM`, todos do grupo `ciclos`) e um detalhe por
+//! ocorrência. "Falta pagar" é de UM ciclo: uma ocorrência em atraso de um ciclo anterior conta
+//! no card dela.
 //!
 //! Nada aqui leva CPF, CNPJ, conta, chave Pix nem ID do Pix: a [`LinhaDoHub`] não tem esses campos
-//! e os textos livres (nome, centro) são o que o usuário escreveu.
+//! e os textos livres (nome, centro, grupo) são o que o usuário escreveu, sempre mascarados.
 
 use serde_json::{Map, Value, json};
 use sha2::{Digest, Sha256};
 
-use sbf_livro::Data;
+use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
+use crate::despacho::ACAO_PAGUEI_MARCADOS;
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
-    EstadoDaLinha, LinhaDoHub, PagamentoDoHub, PainelDaRita, PropostaDoHub, ProvaDoHub,
-    SituacaoDaOrdem, VisaoDoCiclo,
+    EntradasDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, PagamentoDoHub,
+    PainelDaRita, PlanoDoHub, PropostaDoHub, ProvaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use crate::privacidade::mascarar_texto;
 
-/// O `screenId` da Tela inicial.
-pub const TELA_INICIAL: &str = "falta-pagar";
+/// O id do grupo (Submódulo) dos cards de ciclo.
+pub const GRUPO_DOS_CICLOS: &str = "ciclos";
+/// O `actionId` que o app manda perto da borda do carrossel (`group.extend`).
+pub const ACAO_CARREGAR_CICLOS: &str = "carregar-ciclos";
 /// O `screenId` da Tela de propostas da Rita.
 pub const TELA_PROPOSTAS: &str = "propostas";
 /// O `placeholder` do campo de ordem.
@@ -37,8 +45,15 @@ pub const MAXIMO_DE_ORDENS: usize = 5;
 pub const ID_DO_RODAPE: &str = "rodape";
 /// Quantos itens cabem numa lista (limite do SDK).
 pub const MAXIMO_POR_LISTA: usize = 100;
-/// Quantas Telas de detalhe a ponte publica no máximo (o Gateway aceita 300 por plugin).
-pub const MAXIMO_DE_DETALHES: usize = 250;
+/// Quantas Telas de detalhe a ponte mantém publicadas no máximo (cache por uso recente; o Gateway
+/// aceita 300 Telas por plugin).
+pub const MAXIMO_DE_DETALHES: usize = 150;
+/// Quantos itens um checklist de "Paguei os marcados" leva: o param da ação tem 200 caracteres e
+/// cada id tem 14.
+pub const MARCADOS_POR_CHECKLIST: usize = 12;
+/// Quantos ciclos de cada lado do corrente a ponte publica de início, e quantos uma ação
+/// `carregar-ciclos` publica.
+pub const CICLOS_POR_LADO: i32 = 6;
 
 /// De que versão e instante é a Tela.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,12 +64,74 @@ pub struct Carimbo {
     pub agora_ms: i64,
 }
 
-/// A seção de uma linha na Tela inicial.
+/// De que lado do carrossel é a borda de um card.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Borda {
+    /// Não há ciclo antes deste.
+    Primeira,
+    /// Não há ciclo depois deste.
+    Ultima,
+}
+
+/// O lugar de um card no carrossel dos ciclos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LugarNoCarrossel {
+    /// O carrossel abre neste card (só o do ciclo corrente).
+    pub home: bool,
+    /// O card é a borda do carrossel.
+    pub borda: Option<Borda>,
+}
+
+/// A `order` do card de um ciclo: `ano * 12 + (mês - 1)` do início do ciclo.
+#[must_use]
+pub fn ordem_do_ciclo(c: &Ciclo) -> i64 {
+    i64::from(c.inicio.ano) * 12 + i64::from(c.inicio.mes) - 1
+}
+
+/// O ciclo `n` ciclos depois (ou antes, se `n` é negativo) de `base`.
+#[must_use]
+pub fn ciclo_a(base: Ciclo, n: i32) -> Ciclo {
+    let mut c = base;
+    for _ in 0..n.unsigned_abs() {
+        c = if n > 0 { c.seguinte() } else { c.anterior() };
+    }
+    c
+}
+
+/// O ciclo de uma `order` (o inverso de [`ordem_do_ciclo`]).
+#[must_use]
+pub fn ciclo_da_ordem(ordem: i64) -> Option<Ciclo> {
+    let ano = i32::try_from(ordem.div_euclid(12)).ok()?;
+    let mes = u8::try_from(ordem.rem_euclid(12) + 1).ok()?;
+    (1..=9999)
+        .contains(&ano)
+        .then(|| Ciclo::do_mes(ano, mes, DiaDeCorte::PADRAO))
+}
+
+/// O `screenId` do card de um ciclo: `ciclo-AAAA-MM`.
+#[must_use]
+pub fn id_da_tela_do_ciclo(c: &Ciclo) -> String {
+    format!("ciclo-{}", c.nome())
+}
+
+/// O ciclo de um `screenId` `ciclo-AAAA-MM`.
+#[must_use]
+pub fn ciclo_da_tela(id: &str) -> Option<Ciclo> {
+    let c = Ciclo::do_nome(id.strip_prefix("ciclo-")?, DiaDeCorte::PADRAO)?;
+    (id_da_tela_do_ciclo(&c) == id).then_some(c)
+}
+
+/// O ciclo de uma `AAAA-MM` (o param `ciclo` do campo de ordem).
+#[must_use]
+pub fn ciclo_do_nome(nome: &str) -> Option<Ciclo> {
+    let c = Ciclo::do_nome(nome, DiaDeCorte::PADRAO)?;
+    (c.nome() == nome).then_some(c)
+}
+
+/// Onde uma linha cai no card do ciclo.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Secao {
-    /// Em atraso de ciclos anteriores.
-    Anteriores,
-    /// Em atraso dentro do ciclo.
+    /// Em atraso (venceu e falta pagar).
     Atraso,
     /// Vence hoje.
     Hoje,
@@ -65,29 +142,9 @@ pub enum Secao {
 }
 
 impl Secao {
-    const fn id(self) -> &'static str {
-        match self {
-            Self::Anteriores => "anteriores",
-            Self::Atraso => "atraso",
-            Self::Hoje => "hoje",
-            Self::Proximas => "proximas",
-            Self::Pagas => "pagas",
-        }
-    }
-
-    const fn titulo(self) -> &'static str {
-        match self {
-            Self::Anteriores => "Em atraso de ciclos anteriores",
-            Self::Atraso => "Em atraso",
-            Self::Hoje => "Vence hoje",
-            Self::Proximas => "Próximas",
-            Self::Pagas => "Pagas no ciclo",
-        }
-    }
-
     const fn status(self) -> &'static str {
         match self {
-            Self::Anteriores | Self::Atraso => "critical",
+            Self::Atraso => "critical",
             Self::Hoje => "attention",
             Self::Proximas => "neutral",
             Self::Pagas => "ok",
@@ -100,7 +157,12 @@ fn esta_paga(l: &LinhaDoHub) -> bool {
     l.falta == 0 && (l.previsto.is_some() || l.informado > 0 || l.conciliado > 0)
 }
 
-/// Em que seção da Tela inicial cai uma linha **do ciclo**.
+/// O que se pagou da linha: o maior entre o informado e o conciliado.
+fn pago_da_linha(l: &LinhaDoHub) -> i64 {
+    l.informado.max(l.conciliado)
+}
+
+/// Em que seção cai uma linha de um ciclo.
 #[must_use]
 pub fn secao_de(l: &LinhaDoHub, hoje: Data) -> Secao {
     if esta_paga(l) {
@@ -114,10 +176,10 @@ pub fn secao_de(l: &LinhaDoHub, hoje: Data) -> Secao {
     }
 }
 
-/// Os números da Tela inicial (e do resumo das 8h).
+/// Os números do card de um ciclo (e do resumo das 8h, que usa o ciclo corrente).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct Totais {
-    /// Falta pagar de tudo (ciclo e atrasadas de antes), centavos.
+    /// Falta pagar do ciclo, centavos.
     pub falta: i64,
     /// O previsto somado (`max` da barra).
     pub previsto: i64,
@@ -135,26 +197,11 @@ pub struct Totais {
     pub estimativa: bool,
 }
 
-/// As linhas da visão, cada uma com a sua seção. As atrasadas de antes que já não faltam nada
-/// ficam de fora.
-fn classificadas(v: &VisaoDoCiclo, hoje: Data) -> Vec<(Secao, &LinhaDoHub)> {
-    let mut out: Vec<(Secao, &LinhaDoHub)> = v
-        .atrasadas_de_antes
-        .iter()
-        .filter(|l| l.falta > 0)
-        .map(|l| (Secao::Anteriores, l))
-        .collect();
-    out.extend(v.linhas.iter().map(|l| (secao_de(l, hoje), l)));
-    // Cada seção por vencimento (a ordenação é estável: o plano decide o desempate).
-    out.sort_by_key(|(_, l)| l.vencimento);
-    out
-}
-
-/// Soma a visão (D7).
+/// Soma as saídas de UM ciclo (D7, revisão de 2026-12-02: nada de atrasadas de antes).
 #[must_use]
 pub fn totais(v: &VisaoDoCiclo, hoje: Data) -> Totais {
     let mut t = Totais::default();
-    for (secao, l) in classificadas(v, hoje) {
+    for l in &v.linhas {
         t.falta += l.falta;
         t.previsto += l.previsto.unwrap_or(0);
         t.a_conferir += l.a_conferir;
@@ -163,8 +210,8 @@ pub fn totais(v: &VisaoDoCiclo, hoje: Data) -> Totais {
         let em_aberto =
             l.falta > 0 || (l.previsto.is_none() && l.informado == 0 && l.conciliado == 0);
         t.estimativa |= l.sem_valor_confirmado && em_aberto;
-        match secao {
-            Secao::Anteriores | Secao::Atraso => {
+        match secao_de(l, hoje) {
+            Secao::Atraso => {
                 t.em_atraso += l.falta;
                 t.em_atraso_n += 1;
             }
@@ -267,32 +314,6 @@ fn item_da_lista(l: &LinhaDoHub, secao: Secao) -> Value {
     })
 }
 
-fn secao_json(secao: Secao, linhas: &[&LinhaDoHub], truncou: &mut usize) -> Value {
-    let mut itens: Vec<Value> = linhas.iter().map(|l| item_da_lista(l, secao)).collect();
-    if itens.len() > MAXIMO_POR_LISTA {
-        let mais = itens.len() - (MAXIMO_POR_LISTA - 1);
-        itens.truncate(MAXIMO_POR_LISTA - 1);
-        itens.push(json!({
-            "id": "mais",
-            "title": format!("mais {mais}"),
-            "status": "neutral",
-        }));
-        *truncou += mais;
-    }
-    let mut filhos =
-        vec![json!({"type": "list", "id": format!("l-{}", secao.id()), "items": itens})];
-    if secao == Secao::Anteriores {
-        let subtotal: i64 = linhas.iter().map(|l| l.falta).sum();
-        filhos.push(json!({
-            "type": "text",
-            "id": "subtotal-anteriores",
-            "text": format!("Subtotal em atraso: {}", brl(subtotal)),
-            "style": "caption",
-        }));
-    }
-    json!({"type": "section", "id": secao.id(), "title": secao.titulo(), "children": filhos})
-}
-
 fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("schemaVersion".into(), json!(1));
@@ -315,6 +336,13 @@ fn campo_de_ordem(ocorrencia: Option<&str>) -> Value {
     if let Some(o) = ocorrencia {
         c["params"] = json!({"ocorrencia": o});
     }
+    c
+}
+
+/// O campo de ordem de um card de ciclo: a ordem leva o ciclo (`AAAA-MM`) como contexto.
+fn campo_de_ordem_do_ciclo(ciclo: &Ciclo) -> Value {
+    let mut c = campo_de_ordem(None);
+    c["params"] = json!({"ciclo": ciclo.nome()});
     c
 }
 
@@ -359,23 +387,269 @@ fn secao_da_rita(painel: &PainelDaRita) -> Option<Value> {
     }))
 }
 
-/// A Tela inicial, `falta-pagar`, sem nada da Rita para mostrar (só o campo de ordem).
+/// O id curto (14 caracteres) de um item do checklist: 8 hexadecimais do id da ocorrência e 6 da
+/// revisão que a Tela mostrava. A ação volta só com isto (o param tem 200 caracteres): quem a
+/// atende acha a ocorrência pelo prefixo e sabe se ela mudou pela revisão.
 #[must_use]
-pub fn tela_falta_pagar(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Value {
-    tela_falta_pagar_com(v, &PainelDaRita::default(), hoje, c)
+pub fn id_do_item_marcavel(ocorrencia: &str, revisao: &str) -> String {
+    let rev: String = revisao.chars().take(6).collect();
+    format!("{}{rev}", &hash16(ocorrencia)[..8])
 }
 
-/// A Tela inicial, `falta-pagar`, com o campo de ordem e, se a Rita deixou algo, o item que abre
-/// a Tela de propostas.
+/// O mesmo prefixo de 8 hexadecimais do id da ocorrência, para quem resolve o item de volta.
 #[must_use]
-pub fn tela_falta_pagar_com(
+pub fn prefixo_da_ocorrencia(ocorrencia: &str) -> String {
+    hash16(ocorrencia)[..8].to_owned()
+}
+
+/// O que um item de checklist diz sobre a revisão: os 6 últimos caracteres do id.
+#[must_use]
+pub fn revisao_do_item(item: &str) -> &str {
+    item.get(8..).unwrap_or_default()
+}
+
+fn linha_de_apoio(t: &Totais) -> String {
+    format!(
+        "{} em atraso · {} vencem hoje · {} informados, a conferir",
+        brl(t.em_atraso),
+        brl(t.vence_hoje),
+        brl(t.a_conferir)
+    )
+}
+
+/// A linha de entradas do ciclo: o salário à parte do resto, previsto e recebido.
+fn texto_das_entradas(e: &EntradasDoHub) -> String {
+    fn parte(rotulo: &str, previsto: i64, recebido: i64) -> Option<String> {
+        if previsto == 0 && recebido == 0 {
+            None
+        } else if recebido >= previsto {
+            Some(format!("{rotulo} recebido {}", brl(recebido)))
+        } else if recebido == 0 {
+            Some(format!("{rotulo} a receber {}", brl(previsto)))
+        } else {
+            Some(format!(
+                "{rotulo} recebido {} de {}",
+                brl(recebido),
+                brl(previsto)
+            ))
+        }
+    }
+    let partes: Vec<String> = [
+        parte("Salário", e.salario_previsto, e.salario_recebido),
+        parte("outras", e.outras_previsto, e.outras_recebido),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if partes.is_empty() {
+        "Entradas: nada previsto neste ciclo".to_owned()
+    } else {
+        format!("Entradas: {}", partes.join(" · "))
+    }
+}
+
+/// Os itens em aberto de um grupo: um item de lista por linha, com o `screenId` do detalhe.
+fn lista_de_abertas(
+    id: &str,
+    titulo: Option<&str>,
+    linhas: &[&LinhaDoHub],
+    hoje: Data,
+    truncou: &mut usize,
+) -> Value {
+    let mut itens: Vec<Value> = linhas
+        .iter()
+        .map(|l| item_da_lista(l, secao_de(l, hoje)))
+        .collect();
+    if itens.len() > MAXIMO_POR_LISTA {
+        let mais = itens.len() - (MAXIMO_POR_LISTA - 1);
+        itens.truncate(MAXIMO_POR_LISTA - 1);
+        itens.push(json!({"id": "mais", "title": format!("mais {mais}"), "status": "neutral"}));
+        *truncou += mais;
+    }
+    let mut lista = json!({"type": "list", "id": id, "items": itens});
+    if let Some(t) = titulo {
+        lista["title"] = json!(cortar(&mascarar_texto(t), 80));
+    }
+    lista
+}
+
+/// Um checklist "Paguei os marcados" com até [`MARCADOS_POR_CHECKLIST`] itens em aberto, todos
+/// desmarcados. O botão manda `{checklist, approve, reject}` com os ids de [`id_do_item_marcavel`].
+fn checklist_dos_marcados(id: &str, grupo: &str, linhas: &[&LinhaDoHub]) -> Value {
+    let itens: Vec<Value> = linhas
+        .iter()
+        .map(|l| {
+            json!({
+                "id": id_do_item_marcavel(&l.id, &l.revisao),
+                "title": cortar(&mascarar_texto(&l.nome), 120),
+                "subtitle": cortar(
+                    &format!("vence {} · falta {}", dia_mes(l.vencimento), brl(l.falta)),
+                    200,
+                ),
+                "checked": false,
+            })
+        })
+        .collect();
+    json!({
+        "type": "checklist",
+        "id": id,
+        "title": "Paguei os marcados",
+        "groups": [{"title": cortar(&mascarar_texto(grupo), 80), "items": itens}],
+        "actionId": ACAO_PAGUEI_MARCADOS,
+        "label": "Paguei os marcados",
+        "confirm": "Informar o que falta de cada marcada como pago?",
+    })
+}
+
+/// A seção de um grupo de saídas: o que falta (lista por subgrupo, mais o checklist) e, dentro
+/// dela, uma seção recolhida com as pagas. Sem nada em aberto, o grupo inteiro vem recolhido.
+fn secao_do_grupo(nome: &str, linhas: &[&LinhaDoHub], hoje: Data, truncou: &mut usize) -> Value {
+    let chave = hash16(nome);
+    let abertas: Vec<&LinhaDoHub> = linhas.iter().copied().filter(|l| !esta_paga(l)).collect();
+    let pagas: Vec<&LinhaDoHub> = linhas.iter().copied().filter(|l| esta_paga(l)).collect();
+    let falta: i64 = abertas.iter().map(|l| l.falta).sum();
+    let pago: i64 = pagas.iter().map(|l| pago_da_linha(l)).sum();
+    let mut filhos: Vec<Value> = Vec::new();
+
+    // As abertas, uma lista por trecho de mesmo subgrupo (o subgrupo vira o título da lista).
+    let mut trecho: Vec<&LinhaDoHub> = Vec::new();
+    let mut n_listas = 0usize;
+    let fechar = |trecho: &mut Vec<&LinhaDoHub>,
+                  n: &mut usize,
+                  filhos: &mut Vec<Value>,
+                  truncou: &mut usize| {
+        if let Some(primeira) = trecho.first() {
+            filhos.push(lista_de_abertas(
+                &format!("l-{chave}-{n}"),
+                primeira.subgrupo.as_deref(),
+                trecho,
+                hoje,
+                truncou,
+            ));
+            *n += 1;
+            trecho.clear();
+        }
+    };
+    for l in &abertas {
+        if trecho.first().is_some_and(|p| p.subgrupo != l.subgrupo) {
+            fechar(&mut trecho, &mut n_listas, &mut filhos, truncou);
+        }
+        trecho.push(l);
+    }
+    fechar(&mut trecho, &mut n_listas, &mut filhos, truncou);
+
+    for (i, parte) in abertas.chunks(MARCADOS_POR_CHECKLIST).enumerate() {
+        filhos.push(checklist_dos_marcados(
+            &format!("c-{chave}-{i}"),
+            nome,
+            parte,
+        ));
+    }
+
+    if !pagas.is_empty() {
+        let resumo = format!("{} pagas · {}", pagas.len(), brl(pago));
+        let itens: Vec<Value> = pagas
+            .iter()
+            .take(MAXIMO_POR_LISTA)
+            .map(|l| item_da_lista(l, Secao::Pagas))
+            .collect();
+        filhos.push(json!({
+            "type": "section", "id": format!("p-{chave}"), "title": "Pagas",
+            "collapsed": true, "summary": resumo,
+            "children": [{"type": "list", "id": format!("lp-{chave}"), "items": itens}],
+        }));
+    }
+
+    let resumo = if abertas.is_empty() {
+        format!("tudo pago · {}", brl(pago))
+    } else {
+        format!("falta {} · {} em aberto", brl(falta), abertas.len())
+    };
+    json!({
+        "type": "section", "id": format!("g-{chave}"),
+        "title": cortar(&mascarar_texto(nome), 80),
+        "collapsed": abertas.is_empty(),
+        "summary": cortar(&resumo, 80),
+        "children": filhos,
+    })
+}
+
+/// A seção recolhida de uma natureza que não é saída de caixa (desconto em folha, passagem,
+/// dentro da fatura): só informativa, sem toque nem checklist.
+fn secao_de_outras(id: &str, titulo: &str, linhas: &[&LinhaDoHub]) -> Value {
+    let total: i64 = linhas.iter().map(|l| l.previsto.unwrap_or(0)).sum();
+    let itens: Vec<Value> = linhas
+        .iter()
+        .take(MAXIMO_POR_LISTA)
+        .map(|l| {
+            json!({
+                "id": id_de_componente(&l.id),
+                "title": cortar(&mascarar_texto(&l.nome), 120),
+                "subtitle": cortar(
+                    &format!(
+                        "{} · {}",
+                        dia_mes(l.vencimento),
+                        l.previsto.map_or_else(|| "valor a confirmar".to_owned(), brl)
+                    ),
+                    200,
+                ),
+                "status": "neutral",
+            })
+        })
+        .collect();
+    json!({
+        "type": "section", "id": id, "title": titulo, "collapsed": true,
+        "summary": cortar(&format!("{} · {}", linhas.len(), brl(total)), 80),
+        "children": [{"type": "list", "id": format!("l-{id}"), "items": itens}],
+    })
+}
+
+fn agrupar_por_grupo(v: &VisaoDoCiclo) -> Vec<(String, Vec<&LinhaDoHub>)> {
+    let mut grupos: Vec<(String, Vec<&LinhaDoHub>)> = Vec::new();
+    for l in &v.linhas {
+        match grupos.iter_mut().find(|(n, _)| *n == l.grupo) {
+            Some((_, ls)) => ls.push(l),
+            None => grupos.push((l.grupo.clone(), vec![l])),
+        }
+    }
+    grupos
+}
+
+fn group_do_card(ciclo: &Ciclo, lugar: LugarNoCarrossel) -> Value {
+    let mut g = json!({
+        "id": GRUPO_DOS_CICLOS, "label": "Ciclos", "icon": "bolso",
+        "order": ordem_do_ciclo(ciclo),
+        "extend": {"actionId": ACAO_CARREGAR_CICLOS},
+    });
+    if lugar.home {
+        g["home"] = json!(true);
+    }
+    match lugar.borda {
+        Some(Borda::Primeira) => g["edge"] = json!("first"),
+        Some(Borda::Ultima) => g["edge"] = json!("last"),
+        None => {}
+    }
+    g
+}
+
+/// O card de um ciclo, `ciclo-AAAA-MM`, sem nada da Rita para mostrar (só o campo de ordem).
+#[must_use]
+pub fn tela_do_ciclo(v: &VisaoDoCiclo, lugar: LugarNoCarrossel, hoje: Data, c: Carimbo) -> Value {
+    tela_do_ciclo_com(v, &PainelDaRita::default(), lugar, hoje, c)
+}
+
+/// O card de um ciclo, `ciclo-AAAA-MM`: o total que falta pagar DAQUELE ciclo, as entradas, o campo
+/// de ordem (a Rita recebe o ciclo), a Rita se deixou algo e as saídas por grupo na ordem do
+/// usuário.
+#[must_use]
+pub fn tela_do_ciclo_com(
     v: &VisaoDoCiclo,
     painel: &PainelDaRita,
+    lugar: LugarNoCarrossel,
     hoje: Data,
     c: Carimbo,
 ) -> Value {
     let t = totais(v, hoje);
-    let tudo = classificadas(v, hoje);
     let band = if t.em_atraso > 0 {
         "critical"
     } else if t.vence_hoje > 0 {
@@ -395,43 +669,58 @@ pub fn tela_falta_pagar_com(
     if t.previsto > 0 {
         metrica["max"] = json!(reais(t.previsto));
     }
-    let apoio = format!(
-        "{} em atraso · {} vencem hoje · {} informados, a conferir",
-        brl(t.em_atraso),
-        brl(t.vence_hoje),
-        brl(t.a_conferir)
-    );
+    let periodo = format!("{} a {}", dia_mes(v.ciclo.inicio), dia_mes(v.ciclo.fim));
     let mut componentes = vec![
         json!({
             "type": "text", "id": "titulo", "style": "title",
-            "text": format!("Falta pagar · ciclo {} a {}", dia_mes(v.inicio), dia_mes(v.fim)),
+            "text": format!("Ciclo {} · {periodo}", v.ciclo.nome()),
         }),
         metrica,
-        json!({"type": "text", "id": "apoio", "style": "caption", "text": apoio}),
-        campo_de_ordem(None),
+        json!({"type": "text", "id": "apoio", "style": "caption", "text": linha_de_apoio(&t)}),
+        json!({
+            "type": "text", "id": "entradas", "style": "caption",
+            "text": cortar(&texto_das_entradas(&v.entradas), 300),
+        }),
+        campo_de_ordem_do_ciclo(&v.ciclo),
     ];
     componentes.extend(secao_da_rita(painel));
+
     let mut truncou = 0usize;
-    for secao in [
-        Secao::Anteriores,
-        Secao::Atraso,
-        Secao::Hoje,
-        Secao::Proximas,
-        Secao::Pagas,
-    ] {
-        let linhas: Vec<&LinhaDoHub> = tudo
-            .iter()
-            .filter(|(s, _)| *s == secao)
-            .map(|(_, l)| *l)
-            .collect();
-        if !linhas.is_empty() {
-            componentes.push(secao_json(secao, &linhas, &mut truncou));
-        }
-    }
-    if tudo.is_empty() {
+    let grupos = agrupar_por_grupo(v);
+    if grupos.is_empty() {
         componentes.push(
-            json!({"type": "text", "id": "vazio", "text": "Nenhum compromisso em aberto no ciclo"}),
+            json!({"type": "text", "id": "vazio", "text": "Nenhuma saída prevista neste ciclo"}),
         );
+    } else {
+        let filhos: Vec<Value> = grupos
+            .iter()
+            .map(|(nome, linhas)| secao_do_grupo(nome, linhas, hoje, &mut truncou))
+            .collect();
+        componentes.push(
+            json!({"type": "section", "id": "saidas", "title": "Saídas", "children": filhos}),
+        );
+    }
+    for (id, titulo, natureza) in [
+        (
+            "descontos",
+            "Descontos em folha",
+            NaturezaDaLinha::DescontoEmFolha,
+        ),
+        (
+            "passagem",
+            "Dinheiro de passagem",
+            NaturezaDaLinha::Passagem,
+        ),
+        (
+            "fatura",
+            "Compras dentro da fatura",
+            NaturezaDaLinha::DentroDaFatura,
+        ),
+    ] {
+        let linhas: Vec<&LinhaDoHub> = v.outras.iter().filter(|l| l.natureza == natureza).collect();
+        if !linhas.is_empty() {
+            componentes.push(secao_de_outras(id, titulo, &linhas));
+        }
     }
     let mut rodape = format!("lida às {}", hora_minuto(c.agora_ms));
     if truncou > 0 {
@@ -440,8 +729,9 @@ pub fn tela_falta_pagar_com(
     componentes.push(json!({
         "type": "text", "id": ID_DO_RODAPE, "style": "caption", "text": rodape,
     }));
-    let mut tela = cabecalho("Falta pagar", c);
-    tela.insert("screenId".into(), json!(TELA_INICIAL));
+    let mut tela = cabecalho(&format!("Ciclo {}", v.ciclo.nome()), c);
+    tela.insert("screenId".into(), json!(id_da_tela_do_ciclo(&v.ciclo)));
+    tela.insert("group".into(), group_do_card(&v.ciclo, lugar));
     tela.insert("components".into(), Value::Array(componentes));
     Value::Object(tela)
 }
@@ -490,6 +780,14 @@ fn acao_de_desfazer(l: &LinhaDoHub, p: &PagamentoDoHub, rotulo: &str) -> Value {
     })
 }
 
+/// A data que o formulário "Paguei" sugere: o vencimento se o ciclo da ocorrência já terminou,
+/// hoje no ciclo corrente (e a data máxima é sempre hoje).
+#[must_use]
+pub fn data_sugerida(l: &LinhaDoHub, hoje: Data) -> Data {
+    let passou = Ciclo::da_data(l.vencimento, DiaDeCorte::PADRAO).fim < hoje;
+    if passou { l.vencimento.min(hoje) } else { hoje }
+}
+
 fn formulario_paguei(l: &LinhaDoHub, hoje: Data) -> Value {
     let mut valor = json!({
         "name": "valor", "label": "Valor", "kind": "money", "min": 1, "max": 100_000_000,
@@ -506,7 +804,7 @@ fn formulario_paguei(l: &LinhaDoHub, hoje: Data) -> Value {
         "params": {"ocorrencia": l.id, "revisao": l.revisao},
         "fields": [
             valor,
-            {"name": "data", "label": "Data", "kind": "date", "initial": hoje.to_string(), "max": hoje.to_string()},
+            {"name": "data", "label": "Data", "kind": "date", "initial": data_sugerida(l, hoje).to_string(), "max": hoje.to_string()},
         ],
     })
 }
@@ -531,7 +829,7 @@ pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
 pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c: Carimbo) -> Value {
     let secao = secao_de(l, hoje);
     let band = match secao {
-        Secao::Atraso | Secao::Anteriores => "critical",
+        Secao::Atraso => "critical",
         Secao::Hoje => "attention",
         _ => "ok",
     };
@@ -598,7 +896,10 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
     if l.estado != EstadoDaLinha::Conciliada {
         componentes.push(formulario_paguei(l, hoje));
     }
-    componentes.push(campo_de_ordem(Some(&l.id)));
+    let mut ordem = campo_de_ordem(Some(&l.id));
+    // A ordem leva o ciclo da ocorrência: a Rita lista o ciclo dela, também o de um card antigo.
+    ordem["params"]["ciclo"] = json!(Ciclo::da_data(l.vencimento, DiaDeCorte::PADRAO).nome());
+    componentes.push(ordem);
     componentes.extend(secao_da_rita(painel));
 
     if l.estado == EstadoDaLinha::Conciliada {
@@ -624,57 +925,57 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
     Value::Object(tela)
 }
 
-/// A Tela que ocupa o lugar de um detalhe que saiu do ciclo (o Gateway não apaga Telas): sem ação
-/// nenhuma, para o celular não oferecer o que o plano já não reconhece.
-#[must_use]
-pub fn tela_encerrada(tela_id: &str, c: Carimbo) -> Value {
-    let mut tela = cabecalho("Fora do ciclo", c);
-    tela.insert("screenId".into(), json!(tela_id));
-    tela.insert(
-        "components".into(),
-        json!([
-            {"type": "text", "id": "aviso", "text": "Esta ocorrência saiu do ciclo ou já foi resolvida. Volte para a lista."},
-            {"type": "text", "id": ID_DO_RODAPE, "style": "caption", "text": format!("lida às {}", hora_minuto(c.agora_ms))},
-        ]),
-    );
-    Value::Object(tela)
-}
-
-/// A Tela inicial e as de detalhe do que a visão mostra, na ordem de publicação (detalhes antes,
-/// inicial por último: quem toca num item nunca cai numa Tela que ainda não existe). Sem nada da
-/// Rita e sem a Tela de propostas: o `telas_do_hub` faz o conjunto completo.
-#[must_use]
-pub fn telas_do_ciclo(v: &VisaoDoCiclo, hoje: Data, c: Carimbo) -> Vec<(String, Value)> {
-    let mut out: Vec<(String, Value)> = Vec::new();
-    for (_, l) in classificadas(v, hoje).into_iter().take(MAXIMO_DE_DETALHES) {
-        out.push((id_da_tela_da_ocorrencia(&l.id), tela_ocorrencia(l, hoje, c)));
-    }
-    out.push((TELA_INICIAL.to_owned(), tela_falta_pagar(v, hoje, c)));
-    out
-}
-
-/// Todas as Telas do SBF: os detalhes, a Tela de propostas e a inicial por último (quem toca num
-/// item nunca cai numa Tela que ainda não existe).
-#[must_use]
-pub fn telas_do_hub(
-    v: &VisaoDoCiclo,
+/// O conjunto que a ponte publica de início, para o ensaio sem rede (`sbf hub telas`): os detalhes
+/// das saídas do ciclo corrente (até [`MAXIMO_DE_DETALHES`]), a Tela de propostas e os 13 cards
+/// (6 antes, o corrente e 6 depois, dentro dos limites), o corrente por último.
+///
+/// # Errors
+/// [`ErroDoPlano`] se o plano não deu para ler.
+pub fn telas_da_janela(
+    plano: &dyn PlanoDoHub,
     painel: &PainelDaRita,
     hoje: Data,
     c: Carimbo,
-) -> Vec<(String, Value)> {
-    let mut out: Vec<(String, Value)> = Vec::new();
-    for (_, l) in classificadas(v, hoje).into_iter().take(MAXIMO_DE_DETALHES) {
-        out.push((
-            id_da_tela_da_ocorrencia(&l.id),
-            tela_ocorrencia_com(l, painel, hoje, c),
+) -> Result<Vec<(String, Value)>, ErroDoPlano> {
+    let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+    let limites = plano.limites_dos_ciclos(hoje)?;
+    let mut ciclos: Vec<Ciclo> = (-CICLOS_POR_LADO..=CICLOS_POR_LADO)
+        .map(|i| ciclo_a(corrente, i))
+        .filter(|x| *x >= limites.primeiro && *x <= limites.ultimo)
+        .collect();
+    ciclos
+        .sort_by_key(|x| std::cmp::Reverse((ordem_do_ciclo(x) - ordem_do_ciclo(&corrente)).abs()));
+    let mut detalhes: Vec<(String, Value)> = Vec::new();
+    let mut cards: Vec<(String, Value)> = Vec::new();
+    for ciclo in ciclos {
+        let v = plano.visao_do_ciclo(ciclo, hoje)?;
+        if ciclo == corrente {
+            for l in v.linhas.iter().take(MAXIMO_DE_DETALHES) {
+                detalhes.push((
+                    id_da_tela_da_ocorrencia(&l.id),
+                    tela_ocorrencia_com(l, painel, hoje, c),
+                ));
+            }
+        }
+        let lugar = LugarNoCarrossel {
+            home: ciclo == corrente,
+            borda: if ciclo == limites.primeiro {
+                Some(Borda::Primeira)
+            } else if ciclo == limites.ultimo {
+                Some(Borda::Ultima)
+            } else {
+                None
+            },
+        };
+        cards.push((
+            id_da_tela_do_ciclo(&ciclo),
+            tela_do_ciclo_com(&v, painel, lugar, hoje, c),
         ));
     }
+    let mut out = detalhes;
     out.push((TELA_PROPOSTAS.to_owned(), tela_propostas(painel, c)));
-    out.push((
-        TELA_INICIAL.to_owned(),
-        tela_falta_pagar_com(v, painel, hoje, c),
-    ));
-    out
+    out.extend(cards);
+    Ok(out)
 }
 
 /// Um texto da Rita ou do plano: sempre mascarado e cortado.
@@ -999,13 +1300,58 @@ mod testes {
         agora_ms: 1_796_139_000_000,
     };
 
-    fn visao(linhas: Vec<LinhaDoHub>, antes: Vec<LinhaDoHub>) -> VisaoDoCiclo {
+    fn ciclo_de(t: &str) -> Ciclo {
+        Ciclo::da_data(d(t), DiaDeCorte::PADRAO)
+    }
+
+    /// A visão do ciclo de 2026-12-01 (20/11 a 19/12) com estas saídas.
+    fn visao(linhas: Vec<LinhaDoHub>) -> VisaoDoCiclo {
         VisaoDoCiclo {
-            inicio: d("2026-11-20"),
-            fim: d("2026-12-19"),
+            ciclo: ciclo_de("2026-12-01"),
             linhas,
-            atrasadas_de_antes: antes,
+            outras: vec![],
+            entradas: EntradasDoHub::default(),
         }
+    }
+
+    /// Todas as Telas que a ponte publicaria para este ciclo (os detalhes de cada saída, a de
+    /// propostas e o card por último), para os testes de privacidade e de forma.
+    fn todas_as_telas(v: &VisaoDoCiclo, painel: &PainelDaRita, hoje: Data) -> Vec<(String, Value)> {
+        let mut out: Vec<(String, Value)> = v
+            .linhas
+            .iter()
+            .map(|l| {
+                (
+                    id_da_tela_da_ocorrencia(&l.id),
+                    tela_ocorrencia_com(l, painel, hoje, C),
+                )
+            })
+            .collect();
+        out.push((TELA_PROPOSTAS.to_owned(), tela_propostas(painel, C)));
+        out.push((
+            id_da_tela_do_ciclo(&v.ciclo),
+            tela_do_ciclo_com(v, painel, LugarNoCarrossel::default(), hoje, C),
+        ));
+        out
+    }
+
+    fn card(v: &VisaoDoCiclo, hoje: Data) -> Value {
+        tela_do_ciclo(v, LugarNoCarrossel::default(), hoje, C)
+    }
+
+    fn no_grupo(mut l: LinhaDoHub, grupo: &str, subgrupo: Option<&str>) -> LinhaDoHub {
+        l.grupo = grupo.to_owned();
+        l.subgrupo = subgrupo.map(str::to_owned);
+        l
+    }
+
+    fn paga_de_teste(id: &str, nome: &str, dia: &str, valor: i64) -> LinhaDoHub {
+        let mut l = linha_de_teste(id, nome, d(dia), valor);
+        l.informado = valor;
+        l.falta = 0;
+        l.a_conferir = valor;
+        l.estado = EstadoDaLinha::PagoInformado;
+        l
     }
 
     fn texto_de(tela: &Value, id: &str) -> Option<String> {
@@ -1032,21 +1378,59 @@ mod testes {
             .find(|c| c["type"] == "section" && c["id"] == id)
     }
 
+    /// A seção filha (de qualquer profundidade) com este id.
+    fn secao_filha<'a>(pai: &'a Value, id: &str) -> Option<&'a Value> {
+        for f in pai["children"].as_array()? {
+            if f["type"] == "section" {
+                if f["id"] == id {
+                    return Some(f);
+                }
+                if let Some(x) = secao_filha(f, id) {
+                    return Some(x);
+                }
+            }
+        }
+        None
+    }
+
+    fn secao_do_grupo_de<'a>(tela: &'a Value, nome: &str) -> &'a Value {
+        secao(tela, "saidas").unwrap()["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|g| g["title"] == nome)
+            .unwrap_or_else(|| panic!("grupo {nome}"))
+    }
+
     #[test]
-    fn home_titulo_total_e_caption() {
+    fn card_titulo_total_apoio_entradas_ordem_e_grupo_do_carrossel() {
         let hoje = d("2026-12-01");
         let mut atrasada = linha_de_teste("a1", "Luz", d("2026-11-25"), 12_000);
         atrasada.estado = EstadoDaLinha::EmAtraso;
         let vence_hoje = linha_de_teste("h1", "Internet", hoje, 8_000);
         let proxima = linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100_000);
-        let v = visao(vec![atrasada, vence_hoje, proxima], vec![]);
-        let tela = tela_falta_pagar(&v, hoje, C);
+        let mut v = visao(vec![atrasada, vence_hoje, proxima]);
+        v.entradas = EntradasDoHub {
+            salario_previsto: 500_000,
+            salario_recebido: 500_000,
+            outras_previsto: 30_000,
+            outras_recebido: 0,
+        };
+        let tela = tela_do_ciclo(
+            &v,
+            LugarNoCarrossel {
+                home: true,
+                borda: None,
+            },
+            hoje,
+            C,
+        );
 
-        assert_eq!(tela["screenId"], "falta-pagar");
+        assert_eq!(tela["screenId"], "ciclo-2026-11");
         assert_eq!(tela["version"], 1_000);
         assert_eq!(
             texto_de(&tela, "titulo").unwrap(),
-            "Falta pagar · ciclo 20/11 a 19/12"
+            "Ciclo 2026-11 · 20/11 a 19/12"
         );
         let total = &tela["components"][1];
         assert_eq!(total["label"], "Falta pagar");
@@ -1058,107 +1442,359 @@ mod testes {
             texto_de(&tela, "apoio").unwrap(),
             "R$ 120,00 em atraso · R$ 80,00 vencem hoje · R$ 0,00 informados, a conferir"
         );
+        assert_eq!(
+            texto_de(&tela, "entradas").unwrap(),
+            "Entradas: Salário recebido R$ 5.000,00 · outras a receber R$ 300,00"
+        );
         assert_eq!(texto_de(&tela, ID_DO_RODAPE).unwrap(), "lida às 12:30");
-        // O campo de ordem, com ditado e durável (F2).
-        let ordem = &tela["components"][3];
+        // O campo de ordem leva o ciclo do card (a Rita o recebe como contexto).
+        let ordem = &tela["components"][4];
         assert_eq!(ordem["type"], "search");
         assert_eq!(ordem["actionId"], "ordem");
         assert_eq!(ordem["placeholder"], "Diga o que pagou ou pergunte");
         assert_eq!(ordem["dictation"], true);
         assert_eq!(ordem["durable"], true);
-        assert!(ordem.get("params").is_none());
+        assert_eq!(ordem["params"], json!({"ciclo": "2026-11"}));
+        // O lugar no carrossel: order = ano * 12 + (mês - 1) do início do ciclo, home só aqui.
+        assert_eq!(
+            tela["group"],
+            json!({
+                "id": "ciclos", "label": "Ciclos", "icon": "bolso",
+                "order": 2026 * 12 + 10, "home": true,
+                "extend": {"actionId": "carregar-ciclos"},
+            })
+        );
+    }
+
+    #[test]
+    fn so_o_corrente_e_home_e_as_pontas_levam_edge() {
+        let hoje = d("2026-12-01");
+        let v = visao(vec![]);
+        let g = |lugar| tela_do_ciclo(&v, lugar, hoje, C)["group"].clone();
+        let meio = g(LugarNoCarrossel::default());
+        assert!(meio.get("home").is_none() && meio.get("edge").is_none());
+        let primeira = g(LugarNoCarrossel {
+            home: false,
+            borda: Some(Borda::Primeira),
+        });
+        assert_eq!(primeira["edge"], "first");
+        let ultima = g(LugarNoCarrossel {
+            home: false,
+            borda: Some(Borda::Ultima),
+        });
+        assert_eq!(ultima["edge"], "last");
+        // O `order` anda um por ciclo, também na virada do ano.
+        let dez = Ciclo::do_mes(2026, 12, DiaDeCorte::PADRAO);
+        let jan = dez.seguinte();
+        assert_eq!(ordem_do_ciclo(&jan), ordem_do_ciclo(&dez) + 1);
+        assert_eq!(ciclo_da_ordem(ordem_do_ciclo(&jan)), Some(jan));
+        assert_eq!(ciclo_da_tela("ciclo-2027-01"), Some(jan));
+        assert_eq!(ciclo_da_tela("ciclo-2027-1"), None);
+        assert_eq!(ciclo_da_tela("ocorrencia-x"), None);
+        assert_eq!(ciclo_do_nome("2027-01"), Some(jan));
+        assert_eq!(ciclo_do_nome("2027-13"), None);
+    }
+
+    #[test]
+    fn o_ensaio_traz_13_cards_o_corrente_por_ultimo_e_so_os_detalhes_dele() {
+        use crate::falso::PlanoFalso;
+        let plano = PlanoFalso::novo(
+            d("2026-12-01"),
+            vec![
+                linha_de_teste("a1", "Aluguel", d("2026-12-10"), 100_000),
+                linha_de_teste("v1", "Antiga", d("2026-09-10"), 5_000),
+            ],
+        );
+        let telas = telas_da_janela(&plano, &PainelDaRita::default(), d("2026-12-01"), C).unwrap();
+        let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
+        assert_eq!(ids[0], "ocorrencia-a1");
+        assert_eq!(ids[1], "propostas");
+        assert_eq!(ids.len(), 1 + 1 + 13);
+        assert_eq!(*ids.last().unwrap(), "ciclo-2026-11");
+        assert!(
+            !ids.contains(&"ocorrencia-v1"),
+            "detalhe de ciclo antigo é sob demanda"
+        );
+        assert!(ids.contains(&"ciclo-2026-08"), "a Antiga mora no card dela");
+    }
+
+    #[test]
+    fn entradas_com_texto_para_cada_situacao() {
+        let t = |e: EntradasDoHub| texto_das_entradas(&e);
+        assert_eq!(
+            t(EntradasDoHub::default()),
+            "Entradas: nada previsto neste ciclo"
+        );
+        assert_eq!(
+            t(EntradasDoHub {
+                salario_previsto: 500_000,
+                salario_recebido: 200_000,
+                ..EntradasDoHub::default()
+            }),
+            "Entradas: Salário recebido R$ 2.000,00 de R$ 5.000,00"
+        );
+        assert_eq!(
+            t(EntradasDoHub {
+                outras_previsto: 0,
+                outras_recebido: 5_000,
+                ..EntradasDoHub::default()
+            }),
+            "Entradas: outras recebido R$ 50,00"
+        );
     }
 
     #[test]
     fn band_attention_so_com_vencimento_hoje_e_ok_sem_nada() {
         let hoje = d("2026-12-01");
-        let v = visao(vec![linha_de_teste("h1", "Internet", hoje, 8_000)], vec![]);
-        assert_eq!(
-            tela_falta_pagar(&v, hoje, C)["components"][1]["band"],
-            "attention"
-        );
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
-        );
-        assert_eq!(tela_falta_pagar(&v, hoje, C)["components"][1]["band"], "ok");
+        let v = visao(vec![linha_de_teste("h1", "Internet", hoje, 8_000)]);
+        assert_eq!(card(&v, hoje)["components"][1]["band"], "attention");
+        let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
+        assert_eq!(card(&v, hoje)["components"][1]["band"], "ok");
     }
 
     #[test]
-    fn secoes_na_ordem_com_itens_que_apontam_para_o_detalhe() {
+    fn as_saidas_vem_por_grupo_na_ordem_do_usuario_com_o_pago_recolhido() {
         let hoje = d("2026-12-01");
-        let mut antes = linha_de_teste("antiga", "IPTU", d("2026-10-15"), 30_000);
-        antes.estado = EstadoDaLinha::EmAtraso;
         let mut atraso = linha_de_teste("a1", "Luz", d("2026-11-25"), 12_000);
         atraso.estado = EstadoDaLinha::EmAtraso;
-        let mut paga = linha_de_teste("g1", "Gás", d("2026-11-28"), 9_000);
-        paga.informado = 9_000;
-        paga.falta = 0;
-        paga.a_conferir = 9_000;
-        paga.estado = EstadoDaLinha::PagoInformado;
-        let v = visao(
-            vec![
-                atraso,
-                linha_de_teste("h1", "Internet", hoje, 8_000),
+        let v = visao(vec![
+            no_grupo(atraso, "Essencial", None),
+            no_grupo(
                 linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100_000),
-                paga,
-            ],
-            vec![antes],
-        );
-        let tela = tela_falta_pagar(&v, hoje, C);
-        let ids: Vec<&str> = tela["components"]
+                "Essencial",
+                None,
+            ),
+            no_grupo(
+                paga_de_teste("g1", "Gás", "2026-11-28", 9_000),
+                "Essencial",
+                None,
+            ),
+            no_grupo(
+                paga_de_teste("n1", "Streaming", "2026-12-02", 4_000),
+                "Lazer",
+                Some("Telas"),
+            ),
+            no_grupo(
+                linha_de_teste("n2", "Jogos", d("2026-12-15"), 3_000),
+                "Parcial",
+                None,
+            ),
+        ]);
+        let tela = card(&v, hoje);
+        let saidas = secao(&tela, "saidas").unwrap();
+        assert_eq!(saidas["title"], "Saídas");
+        assert!(saidas.get("collapsed").is_none(), "Saídas vem expandida");
+        let titulos: Vec<&str> = saidas["children"]
             .as_array()
             .unwrap()
             .iter()
-            .filter(|c| c["type"] == "section")
-            .map(|c| c["id"].as_str().unwrap())
+            .map(|g| g["title"].as_str().unwrap())
             .collect();
-        assert_eq!(ids, ["anteriores", "atraso", "hoje", "proximas", "pagas"]);
-
-        let anteriores = secao(&tela, "anteriores").unwrap();
-        assert_eq!(anteriores["title"], "Em atraso de ciclos anteriores");
         assert_eq!(
-            anteriores["children"][1]["text"],
-            "Subtotal em atraso: R$ 300,00"
+            titulos,
+            ["Essencial", "Lazer", "Parcial"],
+            "a ordem do usuário"
         );
-        let item = &anteriores["children"][0]["items"][0];
-        assert_eq!(item["id"], "antiga");
-        assert_eq!(item["screenId"], "ocorrencia-antiga");
+
+        // Com algo em aberto: expandido, a lista do que falta, o checklist e as pagas recolhidas.
+        let essencial = secao_do_grupo_de(&tela, "Essencial");
+        assert_eq!(essencial["collapsed"], false);
+        assert_eq!(essencial["summary"], "falta R$ 1.120,00 · 2 em aberto");
+        let tipos: Vec<&str> = essencial["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["type"].as_str().unwrap())
+            .collect();
+        assert_eq!(tipos, ["list", "checklist", "section"]);
+        let lista = &essencial["children"][0];
+        let item = &lista["items"][0];
+        assert_eq!(item["id"], "a1");
+        assert_eq!(item["screenId"], "ocorrencia-a1");
         assert_eq!(item["status"], "critical");
+        assert_eq!(item["trailing"], "R$ 120,00");
         assert_eq!(
             item["subtitle"],
-            "vence 15/10 · previsto R$ 300,00 · falta R$ 300,00"
+            "vence 25/11 · previsto R$ 120,00 · falta R$ 120,00"
         );
-
-        let hoje_item = &secao(&tela, "hoje").unwrap()["children"][0]["items"][0];
-        assert_eq!(hoje_item["status"], "attention");
-        let proxima = &secao(&tela, "proximas").unwrap()["children"][0]["items"][0];
-        assert_eq!(proxima["status"], "neutral");
-        let paga = &secao(&tela, "pagas").unwrap()["children"][0]["items"][0];
+        assert_eq!(lista["items"][1]["status"], "neutral");
+        let pagas = &essencial["children"][2];
+        assert_eq!(pagas["collapsed"], true);
+        assert_eq!(pagas["summary"], "1 pagas · R$ 90,00");
+        let paga = &pagas["children"][0]["items"][0];
         assert_eq!(paga["status"], "ok");
         assert_eq!(
             paga["subtitle"],
             "vence 28/11 · previsto R$ 90,00 · pago · a conferir"
         );
-        // Totais: o atraso soma as de antes e as do ciclo; o a conferir vem das linhas.
-        assert_eq!(
-            texto_de(&tela, "apoio").unwrap(),
-            "R$ 420,00 em atraso · R$ 80,00 vencem hoje · R$ 90,00 informados, a conferir"
+
+        // Sem nada em aberto: o grupo vem recolhido e diz "tudo pago".
+        let lazer = secao_do_grupo_de(&tela, "Lazer");
+        assert_eq!(lazer["collapsed"], true);
+        assert_eq!(lazer["summary"], "tudo pago · R$ 40,00");
+        assert!(secao_filha(lazer, &format!("p-{}", hash16("Lazer"))).is_some());
+        assert!(
+            !lazer["children"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["type"] == "checklist"),
+            "sem nada em aberto não há o que marcar"
         );
+        // Só as saídas deste ciclo entram no total: 120 + 1.000 + 30.
+        assert_eq!(tela["components"][1]["value"], 1_150.0);
+    }
+
+    #[test]
+    fn o_subgrupo_vira_titulo_de_lista_dentro_da_secao_do_grupo() {
+        let hoje = d("2026-12-01");
+        let v = visao(vec![
+            no_grupo(
+                linha_de_teste("a", "Aluguel", d("2026-12-10"), 100_000),
+                "Lar",
+                None,
+            ),
+            no_grupo(
+                linha_de_teste("b", "Streaming", d("2026-12-11"), 4_000),
+                "Lar",
+                Some("Telas"),
+            ),
+            no_grupo(
+                linha_de_teste("c", "Internet", d("2026-12-12"), 9_000),
+                "Lar",
+                Some("Telas"),
+            ),
+        ]);
+        let tela = card(&v, hoje);
+        let lar = secao_do_grupo_de(&tela, "Lar");
+        let listas: Vec<&Value> = lar["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "list")
+            .collect();
+        assert_eq!(listas.len(), 2);
+        assert!(listas[0].get("title").is_none(), "sem subgrupo, sem título");
+        assert_eq!(listas[1]["title"], "Telas");
+        assert_eq!(listas[1]["items"].as_array().unwrap().len(), 2);
+        // Nunca um terceiro nível de seção: dentro de Saídas, o grupo e dentro dele só "Pagas".
+        fn fundura(c: &Value) -> usize {
+            1 + c["children"].as_array().map_or(0, |f| {
+                f.iter()
+                    .filter(|x| x["type"] == "section")
+                    .map(fundura)
+                    .max()
+                    .unwrap_or(0)
+            })
+        }
+        assert!(
+            fundura(secao(&tela, "saidas").unwrap()) <= 3,
+            "Saídas > grupo > Pagas"
+        );
+    }
+
+    #[test]
+    fn o_checklist_marca_so_o_que_esta_em_aberto_com_ids_curtos_e_no_maximo_12() {
+        let hoje = d("2026-12-01");
+        let mut linhas: Vec<LinhaDoHub> = (0..30)
+            .map(|i| {
+                linha_de_teste(
+                    &format!("recorrente-bem-longo-{i}:2026-12"),
+                    "Conta",
+                    d("2026-12-10"),
+                    100 + i,
+                )
+            })
+            .collect();
+        linhas.push(paga_de_teste("paga:2026-12", "Paga", "2026-12-02", 500));
+        let tela = card(&visao(linhas.clone()), hoje);
+        let essencial = secao_do_grupo_de(&tela, "Essencial");
+        let checklists: Vec<&Value> = essencial["children"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["type"] == "checklist")
+            .collect();
+        assert_eq!(checklists.len(), 3, "30 em aberto: 12 + 12 + 6");
+        let tamanhos: Vec<usize> = checklists
+            .iter()
+            .map(|c| c["groups"][0]["items"].as_array().unwrap().len())
+            .collect();
+        assert_eq!(tamanhos, [12, 12, 6]);
+        let ids_dos_checklists: Vec<&str> = checklists
+            .iter()
+            .map(|c| c["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(
+            ids_dos_checklists
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3
+        );
+        let c = checklists[0];
+        assert_eq!(c["actionId"], "paguei-marcados");
+        assert_eq!(c["label"], "Paguei os marcados");
+        assert_eq!(c["groups"][0]["title"], "Essencial");
+        let mut todos_os_ids = std::collections::HashSet::new();
+        for ck in &checklists {
+            for item in ck["groups"][0]["items"].as_array().unwrap() {
+                let id = item["id"].as_str().unwrap();
+                assert_eq!(id.len(), 14, "8 do id + 6 da revisão");
+                assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+                assert_eq!(item["checked"], false, "nada vem marcado");
+                todos_os_ids.insert(id.to_owned());
+            }
+        }
+        assert_eq!(todos_os_ids.len(), 30, "a paga não entra no checklist");
+        // O param `approve` de um checklist de 12 cabe nos 200 caracteres da ação.
+        assert!(12 * 14 + 11 <= 200);
+        // O item volta com o prefixo do id e a revisão que a Tela mostrava.
+        let l = &linhas[0];
+        let item = id_do_item_marcavel(&l.id, &l.revisao);
+        assert_eq!(&item[..8], prefixo_da_ocorrencia(&l.id));
+        assert_eq!(revisao_do_item(&item), &l.revisao[..6]);
+    }
+
+    #[test]
+    fn descontos_passagem_e_fatura_ficam_em_secoes_recolhidas_sem_toque() {
+        let hoje = d("2026-12-01");
+        let mut v = visao(vec![linha_de_teste(
+            "p1",
+            "Aluguel",
+            d("2026-12-10"),
+            100_000,
+        )]);
+        let mut inss = linha_de_teste("d1", "INSS", d("2026-11-25"), 50_000);
+        inss.natureza = NaturezaDaLinha::DescontoEmFolha;
+        let mut bolao = linha_de_teste("b1", "Bolão", d("2026-12-05"), 2_000);
+        bolao.natureza = NaturezaDaLinha::Passagem;
+        v.outras = vec![inss, bolao];
+        let tela = card(&v, hoje);
+        let descontos = secao(&tela, "descontos").unwrap();
+        assert_eq!(descontos["title"], "Descontos em folha");
+        assert_eq!(descontos["collapsed"], true);
+        assert_eq!(descontos["summary"], "1 · R$ 500,00");
+        assert!(
+            descontos["children"][0]["items"][0]
+                .get("screenId")
+                .is_none()
+        );
+        assert!(secao(&tela, "passagem").is_some());
+        assert!(secao(&tela, "fatura").is_none(), "só se houver");
+        // Não entram no que falta pagar.
+        assert_eq!(tela["components"][1]["value"], 1_000.0);
     }
 
     #[test]
     fn ocorrencias_homonimas_ficam_separadas_pelo_id() {
         let hoje = d("2026-12-01");
-        let v = visao(
-            vec![
-                linha_de_teste("oc-1", "Diarista", d("2026-12-04"), 15_000),
-                linha_de_teste("oc-2", "Diarista", d("2026-12-11"), 15_000),
-            ],
-            vec![],
-        );
-        let tela = tela_falta_pagar(&v, hoje, C);
-        let itens = secao(&tela, "proximas").unwrap()["children"][0]["items"]
+        let v = visao(vec![
+            linha_de_teste("oc-1", "Diarista", d("2026-12-04"), 15_000),
+            linha_de_teste("oc-2", "Diarista", d("2026-12-11"), 15_000),
+        ]);
+        let tela = card(&v, hoje);
+        let itens = secao_do_grupo_de(&tela, "Essencial")["children"][0]["items"]
             .as_array()
             .unwrap()
             .clone();
@@ -1169,11 +1805,11 @@ mod testes {
     }
 
     #[test]
-    fn ciclo_sem_ocorrencias_diz_nada_a_pagar() {
-        let tela = tela_falta_pagar(&visao(vec![], vec![]), d("2026-12-01"), C);
+    fn ciclo_sem_saidas_diz_que_nao_ha_o_que_pagar() {
+        let tela = card(&visao(vec![]), d("2026-12-01"));
         assert_eq!(
             texto_de(&tela, "vazio").unwrap(),
-            "Nenhum compromisso em aberto no ciclo"
+            "Nenhuma saída prevista neste ciclo"
         );
         assert_eq!(tela["components"][1]["value"], 0.0);
         assert_eq!(tela["components"][1]["band"], "ok");
@@ -1186,9 +1822,9 @@ mod testes {
         l.previsto = None;
         l.sem_valor_confirmado = true;
         l.falta = 0;
-        let tela = tela_falta_pagar(&visao(vec![l], vec![]), d("2026-12-01"), C);
+        let tela = card(&visao(vec![l]), d("2026-12-01"));
         assert_eq!(tela["components"][1]["label"], "Falta pagar (estimativa)");
-        let item = &secao(&tela, "proximas").unwrap()["children"][0]["items"][0];
+        let item = &secao_do_grupo_de(&tela, "Essencial")["children"][0]["items"][0];
         assert!(
             item["subtitle"]
                 .as_str()
@@ -1206,16 +1842,12 @@ mod testes {
         paga.falta = 0;
         paga.estado = EstadoDaLinha::PagoInformado;
         let aberta = linha_de_teste("a1", "Aluguel", d("2026-12-10"), 100_000);
-        let tela = tela_falta_pagar(
-            &visao(vec![paga.clone(), aberta], vec![]),
-            d("2026-12-01"),
-            C,
-        );
+        let tela = card(&visao(vec![paga.clone(), aberta]), d("2026-12-01"));
         assert_eq!(tela["components"][1]["label"], "Falta pagar");
         // Em aberto (falta > 0) e só estimada: o total é estimativa.
         let mut estimada = linha_de_teste("e1", "Luz", d("2026-12-12"), 20_000);
         estimada.sem_valor_confirmado = true;
-        let tela = tela_falta_pagar(&visao(vec![paga, estimada], vec![]), d("2026-12-01"), C);
+        let tela = card(&visao(vec![paga, estimada]), d("2026-12-01"));
         assert_eq!(tela["components"][1]["label"], "Falta pagar (estimativa)");
     }
 
@@ -1224,8 +1856,8 @@ mod testes {
         let linhas: Vec<LinhaDoHub> = (0..130)
             .map(|i| linha_de_teste(&format!("o{i}"), "Conta", d("2026-12-10"), 100))
             .collect();
-        let tela = tela_falta_pagar(&visao(linhas, vec![]), d("2026-12-01"), C);
-        let itens = secao(&tela, "proximas").unwrap()["children"][0]["items"]
+        let tela = card(&visao(linhas), d("2026-12-01"));
+        let itens = secao_do_grupo_de(&tela, "Essencial")["children"][0]["items"]
             .as_array()
             .unwrap()
             .clone();
@@ -1304,6 +1936,29 @@ mod testes {
         for campo in f["fields"].as_array().unwrap() {
             assert!(f["params"].get(campo["name"].as_str().unwrap()).is_none());
         }
+    }
+
+    #[test]
+    fn a_data_sugerida_do_paguei_e_o_vencimento_se_o_ciclo_passou_e_hoje_no_corrente() {
+        let hoje = d("2026-12-01");
+        // Ciclo 2026-09 (20/09 a 19/10): já passou; vence 05/10.
+        let antiga = linha_de_teste("o1", "Diarista", d("2026-10-05"), 60_000);
+        let tela = tela_ocorrencia(&antiga, hoje, C);
+        let f = componentes_de(&tela, "form")[0].clone();
+        assert_eq!(f["fields"][1]["initial"], "2026-10-05");
+        assert_eq!(
+            f["fields"][1]["max"], "2026-12-01",
+            "o máximo é sempre hoje"
+        );
+        // Ciclo corrente, vencimento depois de hoje: hoje (nunca futura).
+        let corrente = linha_de_teste("o2", "Aluguel", d("2026-12-10"), 100_000);
+        let f = componentes_de(&tela_ocorrencia(&corrente, hoje, C), "form")[0].clone();
+        assert_eq!(f["fields"][1]["initial"], "2026-12-01");
+        // Ciclo corrente com vencimento já passado dentro dele: também hoje.
+        let atrasada = linha_de_teste("o3", "Luz", d("2026-11-25"), 12_000);
+        let f = componentes_de(&tela_ocorrencia(&atrasada, hoje, C), "form")[0].clone();
+        assert_eq!(f["fields"][1]["initial"], "2026-12-01");
+        assert_eq!(data_sugerida(&antiga, hoje), d("2026-10-05"));
     }
 
     #[test]
@@ -1404,13 +2059,11 @@ mod testes {
     #[test]
     fn chave_ignora_versao_hora_e_rodape() {
         let hoje = d("2026-12-01");
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
-        );
-        let a = tela_falta_pagar(&v, hoje, C);
-        let b = tela_falta_pagar(
+        let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
+        let a = card(&v, hoje);
+        let b = tela_do_ciclo(
             &v,
+            LugarNoCarrossel::default(),
             hoje,
             Carimbo {
                 versao: 5,
@@ -1419,25 +2072,28 @@ mod testes {
         );
         assert_ne!(a, b);
         assert_eq!(chave_de_conteudo(&a), chave_de_conteudo(&b));
-        let v2 = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 200)],
-            vec![],
-        );
-        assert_ne!(
-            chave_de_conteudo(&a),
-            chave_de_conteudo(&tela_falta_pagar(&v2, hoje, C))
-        );
+        let v2 = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 200)]);
+        assert_ne!(chave_de_conteudo(&a), chave_de_conteudo(&card(&v2, hoje)));
     }
 
     #[test]
-    fn telas_do_ciclo_publicam_detalhes_antes_da_inicial() {
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
-        );
-        let telas = telas_do_ciclo(&v, d("2026-12-01"), C);
+    fn o_card_do_ciclo_vem_depois_dos_detalhes_e_do_lugar_do_carrossel_so_muda_a_chave_no_group() {
+        let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
+        let telas = todas_as_telas(&v, &PainelDaRita::default(), d("2026-12-01"));
         let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids, ["ocorrencia-p1", "falta-pagar"]);
+        assert_eq!(ids, ["ocorrencia-p1", "propostas", "ciclo-2026-11"]);
+        // Virar `home` muda o conteúdo (o card tem de ser republicado).
+        let hoje = d("2026-12-01");
+        let casa = tela_do_ciclo(
+            &v,
+            LugarNoCarrossel {
+                home: true,
+                borda: None,
+            },
+            hoje,
+            C,
+        );
+        assert_ne!(chave_de_conteudo(&casa), chave_de_conteudo(&card(&v, hoje)));
     }
 
     /// Só o texto livre: sem chaves de id, params nem números (o `max` do formulário é centavos).
@@ -1490,8 +2146,8 @@ mod testes {
             data: d("2026-11-27"),
             valor: Some(15_000),
         });
-        let v = visao(vec![l], vec![]);
-        for (_, tela) in telas_do_ciclo(&v, hoje, C) {
+        let v = visao(vec![l]);
+        for (_, tela) in todas_as_telas(&v, &PainelDaRita::default(), hoje) {
             let mut texto = String::new();
             textos_livres(&tela, &mut texto);
             for padrao in sensiveis {
@@ -1532,7 +2188,7 @@ mod testes {
             });
             linhas.push(l);
         }
-        let v = visao(linhas, vec![]);
+        let v = visao(linhas);
         let proibidos = [
             r"\d{9,}",
             r"\d{5}-?\d{4}",
@@ -1542,7 +2198,7 @@ mod testes {
             r"\d{3}\.\d{3}",
             r"\d{2}\.\d{3}\.",
         ];
-        for (_, tela) in telas_do_ciclo(&v, hoje, C) {
+        for (_, tela) in todas_as_telas(&v, &PainelDaRita::default(), hoje) {
             let mut texto = String::new();
             textos_livres(&tela, &mut texto);
             for p in proibidos {
@@ -1646,19 +2302,25 @@ mod testes {
         assert_eq!(buscas[0]["actionId"], "ordem");
         assert_eq!(buscas[0]["dictation"], true);
         assert_eq!(buscas[0]["durable"], true);
-        assert_eq!(buscas[0]["params"], json!({"ocorrencia": "oc1"}));
+        assert_eq!(
+            buscas[0]["params"],
+            json!({"ocorrencia": "oc1", "ciclo": "2026-11"})
+        );
     }
 
     #[test]
     fn o_item_da_rita_so_aparece_quando_ha_algo_e_abre_a_tela_de_propostas() {
         let hoje = d("2026-12-01");
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
+        let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
+        let sem = tela_do_ciclo_com(
+            &v,
+            &PainelDaRita::default(),
+            LugarNoCarrossel::default(),
+            hoje,
+            C,
         );
-        let sem = tela_falta_pagar_com(&v, &PainelDaRita::default(), hoje, C);
         assert!(!sem.to_string().contains("\"screenId\":\"propostas\""));
-        let com = tela_falta_pagar_com(&v, &painel_cheio(), hoje, C);
+        let com = tela_do_ciclo_com(&v, &painel_cheio(), LugarNoCarrossel::default(), hoje, C);
         let secao_rita = secao(&com, "rita").unwrap();
         let item = &secao_rita["children"][0]["items"][0];
         assert_eq!(item["screenId"], "propostas");
@@ -1666,7 +2328,7 @@ mod testes {
         let mut um = painel_cheio();
         um.propostas.truncate(1);
         um.perguntas.clear();
-        let com_um = tela_falta_pagar_com(&v, &um, hoje, C);
+        let com_um = tela_do_ciclo_com(&v, &um, LugarNoCarrossel::default(), hoje, C);
         assert_eq!(
             secao(&com_um, "rita").unwrap()["children"][0]["items"][0]["title"],
             "1 proposta e 0 perguntas da Rita"
@@ -1679,7 +2341,7 @@ mod testes {
             ordens: painel_cheio().ordens,
             ..PainelDaRita::default()
         };
-        let t = tela_falta_pagar_com(&v, &so_ordens, hoje, C);
+        let t = tela_do_ciclo_com(&v, &so_ordens, LugarNoCarrossel::default(), hoje, C);
         assert_eq!(
             secao(&t, "rita").unwrap()["children"][0]["items"][0]["title"],
             "Respostas da Rita"
@@ -1811,11 +2473,8 @@ mod testes {
                 mensagem: sujo.to_owned(),
             }],
         };
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
-        );
-        for (_, tela) in telas_do_hub(&v, &painel, d("2026-12-01"), C) {
+        let v = visao(vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)]);
+        for (_, tela) in todas_as_telas(&v, &painel, d("2026-12-01")) {
             let mut texto = String::new();
             textos_livres(&tela, &mut texto);
             for p in [r"\d{9,}", r"@", r"\b[ED][A-Za-z0-9]{31,32}\b"] {
@@ -1920,7 +2579,13 @@ mod testes {
         assert!(!texto.contains("\"type\":\"action\""), "sem botão: {texto}");
         assert!(componentes_de(&tela, "action").is_empty());
         // Só o rascunho: o item da Tela inicial leva às respostas, sem contar como proposta.
-        let inicial = tela_falta_pagar_com(&visao(vec![], vec![]), &painel, d("2026-12-01"), C);
+        let inicial = tela_do_ciclo_com(
+            &visao(vec![]),
+            &painel,
+            LugarNoCarrossel::default(),
+            d("2026-12-01"),
+            C,
+        );
         assert_eq!(
             inicial
                 .to_string()
@@ -1958,16 +2623,5 @@ mod testes {
             let re = regex::Regex::new(p).unwrap();
             assert!(!re.is_match(&texto), "{p} casou em {texto}");
         }
-    }
-
-    #[test]
-    fn telas_do_hub_publicam_detalhes_propostas_e_a_inicial_por_ultimo() {
-        let v = visao(
-            vec![linha_de_teste("p1", "Aluguel", d("2026-12-10"), 100)],
-            vec![],
-        );
-        let telas = telas_do_hub(&v, &PainelDaRita::default(), d("2026-12-01"), C);
-        let ids: Vec<&str> = telas.iter().map(|(i, _)| i.as_str()).collect();
-        assert_eq!(ids, ["ocorrencia-p1", "propostas", "falta-pagar"]);
     }
 }

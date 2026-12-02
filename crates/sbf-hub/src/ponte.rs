@@ -4,7 +4,7 @@
 //! Só conexões de saída. O estado é observável ([`Ponte::estado`]) e o log sai por eventos curtos
 //! de rótulo fixo ([`Ponte::colher_eventos`]): nunca valor, nome, token nem texto de resposta.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -14,14 +14,24 @@ use serde_json::json;
 
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
-use crate::despacho::{ACAO_ESCOLHER, ACAO_ORDEM, Resposta, despachar};
+use crate::despacho::{
+    ACAO_ABRIR_TELA, ACAO_ESCOLHER, ACAO_ORDEM, Resposta, despachar, indisponivel,
+};
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
-use crate::plano::{PainelDaRita, PlanoDoHub, RitaDoHub, VisaoDoCiclo};
+use crate::plano::{
+    LimitesDosCiclos, LinhaDoHub, PainelDaRita, PlanoDoHub, RitaDoHub, VisaoDoCiclo,
+};
 use crate::recebimento::Recebimento;
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
-use crate::telas::{Carimbo, TELA_INICIAL, chave_de_conteudo, tela_encerrada, telas_do_hub};
+use crate::telas::{
+    ACAO_CARREGAR_CICLOS, Borda, CICLOS_POR_LADO, Carimbo, GRUPO_DOS_CICLOS, LugarNoCarrossel,
+    MAXIMO_DE_DETALHES, TELA_PROPOSTAS, chave_de_conteudo, ciclo_a, ciclo_da_ordem, ciclo_da_tela,
+    ciclo_do_nome, id_da_tela_da_ocorrencia, id_da_tela_do_ciclo, ordem_do_ciclo,
+    tela_do_ciclo_com, tela_ocorrencia_com, tela_propostas,
+};
+use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
 /// O relógio da ponte (instante Unix em milissegundos). Injetado nos testes.
 pub trait Relogio: Send + Sync {
@@ -50,7 +60,8 @@ pub struct Config {
     pub plugin: String,
     /// Quanto o long-poll espera no Gateway (máximo 30 000).
     pub espera_ms: u64,
-    /// De quanto em quanto tempo a Tela inicial é republicada só para a hora de leitura andar.
+    /// De quanto em quanto tempo o card do ciclo corrente é republicado só para a hora de leitura
+    /// andar, e a janela inteira de cards é relida.
     pub republicar_ms: i64,
     /// O primeiro recuo depois de uma falha de rede.
     pub recuo_inicial_ms: u64,
@@ -228,7 +239,36 @@ struct Laco<'a> {
     falhas: u32,
     /// Quanto esta volta do long-poll espera.
     espera_do_poll: u64,
+    /// Os cards publicados: `order` → ciclo. O Gateway guarda até 60 páginas por grupo; a ponte
+    /// espelha a poda por proximidade para saber o que ainda está lá.
+    janela: BTreeMap<i64, Ciclo>,
+    /// O ciclo de hoje na última passada (quando vira, o card `home` muda de lugar).
+    corrente: Option<Ciclo>,
+    /// As bordas do carrossel, lidas na última varredura completa.
+    limites: Option<LimitesDosCiclos>,
+    /// Quando a janela inteira foi relida pela última vez.
+    ultima_completa_ms: Option<i64>,
+    /// Ciclos a republicar na próxima passada (uma ação mexeu neles).
+    sujos: BTreeSet<i64>,
+    /// Ciclos com uma ordem da Rita em andamento: relidos enquanto ela trabalha.
+    acompanhados: BTreeSet<i64>,
+    /// A `order` da última página de grupo publicada (a âncora da poda do Gateway).
+    ancora: i64,
+    /// O cache de Telas de detalhe publicadas, a mais antiga primeiro.
+    detalhes: Vec<String>,
+    /// Do `screenId` de um detalhe à ocorrência e ao ciclo dela (o que já foi lido).
+    indice: HashMap<String, (String, Ciclo)>,
+    /// Do id da ocorrência ao ciclo dela.
+    por_ocorrencia: HashMap<String, Ciclo>,
+    /// Telas de versões antigas a apagar (`falta-pagar` e detalhes fora do cache).
+    limpeza: Vec<String>,
+    limpeza_montada: bool,
 }
+
+/// Quantos detalhes antigos a ponte apaga por passada.
+const APAGAR_POR_PASSADA: usize = 40;
+/// Quantas páginas por grupo o Gateway guarda.
+const PAGINAS_POR_GRUPO: usize = 60;
 
 impl Ponte {
     /// Uma ponte nova, `Desligada`.
@@ -412,6 +452,18 @@ impl Ponte {
             ultima_tela_em: None,
             falhas: 0,
             espera_do_poll: config.espera_ms,
+            janela: BTreeMap::new(),
+            corrente: None,
+            limites: None,
+            ultima_completa_ms: None,
+            sujos: BTreeSet::new(),
+            acompanhados: BTreeSet::new(),
+            ancora: 0,
+            detalhes: Vec::new(),
+            indice: HashMap::new(),
+            por_ocorrencia: HashMap::new(),
+            limpeza: Vec::new(),
+            limpeza_montada: false,
         };
         let encerrar = AtomicBool::new(false);
         std::thread::scope(|escopo| {
@@ -567,80 +619,376 @@ impl Laco<'_> {
             self.conectada();
         }
         self.reenviar_resultados();
-        let agora = self.relogio.agora_ms();
-        let hoje = dia_de(agora);
-        let visao = match self.plano.visao(hoje) {
-            Ok(v) => v,
-            Err(_) => {
-                self.ponte.evento("plano_indisponivel");
-                return Ok(());
-            }
+        let Some(corrente) = self.publicar_telas()? else {
+            return Ok(());
         };
-        self.publicar_telas(&visao)?;
-        self.passo_do_resumo(&visao)
+        self.passo_do_resumo(&corrente)?;
+        self.apagar_antigas()
     }
 
-    /// Publica o que mudou desde a última vez (e a inicial a cada `republicar_ms`, para a hora de
-    /// leitura andar).
-    fn publicar_telas(&mut self, visao: &VisaoDoCiclo) -> Result<(), ErroDoGateway> {
+    fn agora_e_hoje(&self) -> (i64, Data) {
         let agora = self.relogio.agora_ms();
-        let hoje = dia_de(agora);
+        (agora, dia_de(agora))
+    }
+
+    /// Põe em `janela` os ciclos de `corrente - 6` a `corrente + 6` que estão dentro dos limites.
+    fn abrir_janela_em_volta(&mut self, corrente: Ciclo, limites: &LimitesDosCiclos) {
+        for i in -CICLOS_POR_LADO..=CICLOS_POR_LADO {
+            let c = ciclo_a(corrente, i);
+            if c >= limites.primeiro && c <= limites.ultimo {
+                self.janela.insert(ordem_do_ciclo(&c), c);
+            }
+        }
+        self.podar_janela();
+    }
+
+    /// Espelha a poda do Gateway (§3 do contrato): passando de 60 páginas, sai a mais distante da
+    /// âncora, nunca a do ciclo corrente.
+    fn podar_janela(&mut self) {
+        let home = self.corrente.map(|c| ordem_do_ciclo(&c));
+        while self.janela.len() > PAGINAS_POR_GRUPO {
+            let ancora = self.ancora;
+            let Some(longe) = self
+                .janela
+                .keys()
+                .copied()
+                .filter(|o| Some(*o) != home)
+                .max_by_key(|o| (o - ancora).abs())
+            else {
+                break;
+            };
+            self.janela.remove(&longe);
+            self.publicadas.remove(&id_da_tela_do_ciclo(
+                &ciclo_da_ordem(longe).unwrap_or(Ciclo::do_mes(1970, 1, DiaDeCorte::PADRAO)),
+            ));
+        }
+    }
+
+    /// Publica o que mudou desde a última vez e devolve a visão do ciclo corrente (para o resumo).
+    ///
+    /// Em cada passada: o card do ciclo corrente e os dois vizinhos, os ciclos que uma ação mexeu
+    /// e os que a Rita está atendendo. A janela inteira só é relida na primeira passada, quando o
+    /// ciclo vira e a cada `republicar_ms`. Os detalhes do ciclo corrente são pré-publicados; os
+    /// dos outros só entram (e ficam num cache de 150) quando o celular os pede.
+    fn publicar_telas(&mut self) -> Result<Option<VisaoDoCiclo>, ErroDoGateway> {
+        let (agora, hoje) = self.agora_e_hoje();
+        let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        let virou = self.corrente != Some(corrente);
+        let completa = virou
+            || self.limites.is_none()
+            || self
+                .ultima_completa_ms
+                .is_none_or(|t| agora - t >= self.cfg.republicar_ms);
+        if completa {
+            match self.plano.limites_dos_ciclos(hoje) {
+                Ok(l) => self.limites = Some(l),
+                Err(_) => {
+                    self.ponte.evento("plano_indisponivel");
+                    return Ok(None);
+                }
+            }
+        }
+        let Some(limites) = self.limites else {
+            return Ok(None);
+        };
         let painel = match self.rita.as_ref().map(|r| r.painel(hoje)) {
             None => PainelDaRita::default(),
             Some(Ok(p)) => p,
             Some(Err(_)) => {
                 self.ponte.evento("plano_indisponivel");
-                return Ok(());
+                return Ok(None);
             }
         };
-        let telas = telas_do_hub(
-            visao,
+        if virou || self.janela.is_empty() {
+            self.corrente = Some(corrente);
+            self.abrir_janela_em_volta(corrente, &limites);
+        }
+
+        let ordem_corrente = ordem_do_ciclo(&corrente);
+        let rita_ativa = {
+            let sinais = &self.ponte.ordens;
+            sinais.ocupada.load(Ordering::SeqCst) || sinais.chegou.load(Ordering::SeqCst)
+        };
+        let mut alvo: BTreeSet<i64> = BTreeSet::new();
+        if completa {
+            alvo.extend(self.janela.keys().copied());
+        } else {
+            alvo.extend((-1..=1).map(|i| ordem_corrente + i));
+            alvo.extend(self.sujos.iter().copied());
+            alvo.extend(self.acompanhados.iter().copied());
+        }
+        alvo.retain(|o| self.janela.contains_key(o));
+        alvo.insert(ordem_corrente);
+        self.sujos.clear();
+        if !rita_ativa {
+            self.acompanhados.clear();
+        }
+
+        // A Tela de propostas e depois os cards, o corrente por último (a âncora da poda do
+        // Gateway é a última página publicada): quem toca num item nunca cai numa Tela que ainda
+        // não existe.
+        let propostas = tela_propostas(
             &painel,
+            Carimbo {
+                versao: 1,
+                agora_ms: agora,
+            },
+        );
+        self.publicar_simples(TELA_PROPOSTAS, propostas)?;
+        let mut ordenados: Vec<i64> = alvo.into_iter().collect();
+        ordenados.sort_by_key(|o| std::cmp::Reverse((o - ordem_corrente).abs()));
+        let mut visao_corrente = None;
+        for ordem in ordenados {
+            let Some(ciclo) = self.janela.get(&ordem).copied() else {
+                continue;
+            };
+            let visao = match self.plano.visao_do_ciclo(ciclo, hoje) {
+                Ok(v) => v,
+                Err(_) => {
+                    self.ponte.evento("plano_indisponivel");
+                    continue;
+                }
+            };
+            self.publicar_ciclo(&visao, &painel, &limites, corrente, false)?;
+            if ciclo == corrente {
+                visao_corrente = Some(visao);
+            }
+        }
+        if completa {
+            self.ultima_completa_ms = Some(agora);
+            self.montar_limpeza();
+        }
+        Ok(visao_corrente)
+    }
+
+    /// Publica o card de `visao`, os detalhes dela (todos se é o ciclo corrente; só os que já estão
+    /// no cache nos outros) e apara o cache. `forcar` ignora a comparação com o que já foi
+    /// publicado (o celular pediu a Tela: ela pode ter sido apagada do Gateway).
+    fn publicar_ciclo(
+        &mut self,
+        visao: &VisaoDoCiclo,
+        painel: &PainelDaRita,
+        limites: &LimitesDosCiclos,
+        corrente: Ciclo,
+        forcar: bool,
+    ) -> Result<(), ErroDoGateway> {
+        let (agora, hoje) = self.agora_e_hoje();
+        let ciclo = visao.ciclo;
+        // O que o cache tem deste ciclo e a visão nova já não tem (a ocorrência saiu): lido ANTES
+        // de reindexar.
+        let vivas: HashSet<String> = visao
+            .linhas
+            .iter()
+            .map(|l| id_da_tela_da_ocorrencia(&l.id))
+            .collect();
+        let sumidas: Vec<String> = self
+            .detalhes
+            .iter()
+            .filter(|t| {
+                !vivas.contains(*t) && self.indice.get(*t).is_some_and(|(_, c)| *c == ciclo)
+            })
+            .cloned()
+            .collect();
+        self.indexar(visao);
+        let e_corrente = ciclo == corrente;
+
+        // Detalhes: antes do card, para o toque num item nunca cair numa Tela que não existe.
+        let mut protegidos: HashSet<String> = HashSet::new();
+        for l in visao.linhas.iter().take(MAXIMO_DE_DETALHES) {
+            let tela_id = id_da_tela_da_ocorrencia(&l.id);
+            if e_corrente {
+                protegidos.insert(tela_id.clone());
+            }
+            if e_corrente || self.detalhes.contains(&tela_id) {
+                self.publicar_detalhe(l, painel, forcar, e_corrente)?;
+            }
+        }
+        // O que estava no cache e já não existe neste ciclo sai.
+        for t in sumidas {
+            self.apagar_do_cache(&t)?;
+        }
+        if e_corrente {
+            let atuais: HashSet<String> = self.protegidos_do_corrente(&protegidos);
+            self.aparar_detalhes(&atuais)?;
+        }
+
+        let lugar = LugarNoCarrossel {
+            home: e_corrente,
+            borda: if ciclo == limites.primeiro {
+                Some(Borda::Primeira)
+            } else if ciclo == limites.ultimo {
+                Some(Borda::Ultima)
+            } else {
+                None
+            },
+        };
+        let tela = tela_do_ciclo_com(
+            visao,
+            painel,
+            lugar,
             hoje,
             Carimbo {
                 versao: 1,
                 agora_ms: agora,
             },
         );
-        let vivas: HashSet<&str> = telas.iter().map(|(id, _)| id.as_str()).collect();
-
-        // O que saiu do ciclo vira uma Tela sem ação (o Gateway não apaga).
-        let saidas: Vec<String> = self
-            .publicadas
-            .keys()
-            .filter(|id| !vivas.contains(id.as_str()) && !id.is_empty())
-            .cloned()
-            .collect();
-        for id in saidas {
-            let versao = self.proxima_versao();
-            let tela = tela_encerrada(
-                &id,
-                Carimbo {
-                    versao,
-                    agora_ms: agora,
-                },
-            );
-            self.publicar_uma(&id, tela, &mut None)?;
-            self.publicadas.remove(&id);
-        }
-
-        for (id, tela) in telas {
-            let chave = chave_de_conteudo(&tela);
-            let vencida = |anterior: &(String, i64)| {
-                id == TELA_INICIAL && agora - anterior.1 >= self.cfg.republicar_ms
-            };
-            let precisa = match self.publicadas.get(&id) {
-                None => true,
-                Some(a) => a.0 != chave || vencida(a),
-            };
-            if !precisa {
-                continue;
-            }
+        let id = id_da_tela_do_ciclo(&ciclo);
+        let chave = chave_de_conteudo(&tela);
+        let republicar_relogio = e_corrente
+            && self
+                .publicadas
+                .get(&id)
+                .is_some_and(|a| agora - a.1 >= self.cfg.republicar_ms);
+        let precisa =
+            forcar || republicar_relogio || self.publicadas.get(&id).is_none_or(|a| a.0 != chave);
+        if precisa {
             let mut tela = tela;
             tela["version"] = json!(self.proxima_versao());
             self.publicar_uma(&id, tela, &mut Some(chave))?;
         }
+        self.ancora = ordem_do_ciclo(&ciclo);
         Ok(())
+    }
+
+    /// Os detalhes que o aparar nunca apaga: os do ciclo corrente.
+    fn protegidos_do_corrente(&self, atuais: &HashSet<String>) -> HashSet<String> {
+        let mut p = atuais.clone();
+        if let Some(c) = self.corrente {
+            for (tela, (_, ciclo)) in &self.indice {
+                if *ciclo == c {
+                    p.insert(tela.clone());
+                }
+            }
+        }
+        p
+    }
+
+    /// Guarda de onde veio cada detalhe do ciclo (para o `abrir-tela` achar a ocorrência).
+    fn indexar(&mut self, visao: &VisaoDoCiclo) {
+        let ciclo = visao.ciclo;
+        self.indice.retain(|_, (_, c)| *c != ciclo);
+        self.por_ocorrencia.retain(|_, c| *c != ciclo);
+        for l in &visao.linhas {
+            self.indice
+                .insert(id_da_tela_da_ocorrencia(&l.id), (l.id.clone(), ciclo));
+            self.por_ocorrencia.insert(l.id.clone(), ciclo);
+        }
+    }
+
+    /// Um detalhe: publica se mudou (ou `forcar`) e o põe no fim do cache (o mais recente).
+    fn publicar_detalhe(
+        &mut self,
+        l: &LinhaDoHub,
+        painel: &PainelDaRita,
+        forcar: bool,
+        tocar: bool,
+    ) -> Result<(), ErroDoGateway> {
+        let (agora, hoje) = self.agora_e_hoje();
+        let id = id_da_tela_da_ocorrencia(&l.id);
+        let tela = tela_ocorrencia_com(
+            l,
+            painel,
+            hoje,
+            Carimbo {
+                versao: 1,
+                agora_ms: agora,
+            },
+        );
+        let chave = chave_de_conteudo(&tela);
+        if forcar || self.publicadas.get(&id).is_none_or(|a| a.0 != chave) {
+            let mut tela = tela;
+            tela["version"] = json!(self.proxima_versao());
+            self.publicar_uma(&id, tela, &mut Some(chave))?;
+        }
+        match self.detalhes.iter().position(|t| *t == id) {
+            Some(i) if tocar => {
+                let t = self.detalhes.remove(i);
+                self.detalhes.push(t);
+            }
+            Some(_) => {}
+            None => self.detalhes.push(id),
+        }
+        Ok(())
+    }
+
+    /// Apaga do Gateway e do cache um detalhe.
+    fn apagar_do_cache(&mut self, tela_id: &str) -> Result<(), ErroDoGateway> {
+        match self.cliente.apagar_tela(tela_id) {
+            Ok(()) | Err(ErroDoGateway::NaoEncontrado) => {}
+            Err(e) => return Err(e),
+        }
+        self.detalhes.retain(|t| t != tela_id);
+        self.publicadas.remove(tela_id);
+        self.ponte.evento("tela_apagada");
+        Ok(())
+    }
+
+    /// Mantém o cache em `MAXIMO_DE_DETALHES`: sai o de uso mais antigo que não é `protegido`.
+    fn aparar_detalhes(&mut self, protegidos: &HashSet<String>) -> Result<(), ErroDoGateway> {
+        while self.detalhes.len() > MAXIMO_DE_DETALHES {
+            let Some(velho) = self
+                .detalhes
+                .iter()
+                .find(|t| !protegidos.contains(*t))
+                .cloned()
+            else {
+                break;
+            };
+            self.apagar_do_cache(&velho)?;
+        }
+        Ok(())
+    }
+
+    /// Na primeira varredura completa: o que as versões antigas publicaram (`falta-pagar` e os
+    /// detalhes que o cache não tem) entra na fila para apagar.
+    fn montar_limpeza(&mut self) {
+        if self.limpeza_montada {
+            return;
+        }
+        self.limpeza_montada = true;
+        self.limpeza.push("falta-pagar".to_owned());
+        let em_cache: HashSet<&String> = self.detalhes.iter().collect();
+        let mut fora: Vec<String> = self
+            .indice
+            .keys()
+            .filter(|t| !em_cache.contains(t))
+            .cloned()
+            .collect();
+        fora.sort();
+        self.limpeza.extend(fora);
+    }
+
+    /// Apaga um pedaço da fila de limpeza por passada (um 404 é só "já não existe").
+    fn apagar_antigas(&mut self) -> Result<(), ErroDoGateway> {
+        for _ in 0..APAGAR_POR_PASSADA {
+            let Some(id) = self.limpeza.pop() else {
+                break;
+            };
+            if self.detalhes.contains(&id) {
+                continue;
+            }
+            match self.cliente.apagar_tela(&id) {
+                Ok(()) => self.ponte.evento("tela_apagada"),
+                Err(ErroDoGateway::NaoEncontrado) => {}
+                Err(e) => {
+                    self.limpeza.push(id);
+                    return Err(e);
+                }
+            }
+            self.publicadas.remove(&id);
+        }
+        Ok(())
+    }
+
+    /// Uma Tela sem grupo (as propostas): publica se mudou.
+    fn publicar_simples(&mut self, id: &str, tela: serde_json::Value) -> Result<(), ErroDoGateway> {
+        let chave = chave_de_conteudo(&tela);
+        if self.publicadas.get(id).is_some_and(|a| a.0 == chave) {
+            return Ok(());
+        }
+        let mut tela = tela;
+        tela["version"] = json!(self.proxima_versao());
+        self.publicar_uma(id, tela, &mut Some(chave))
     }
 
     /// Um `PUT`, com uma repetição se o Gateway disser que a versão é velha.
@@ -709,12 +1057,19 @@ impl Laco<'_> {
         let Some(acao) = self.cliente.proxima_acao(self.espera_do_poll)? else {
             return Ok(());
         };
-        let resposta = despachar(
-            self.plano.as_mut(),
-            self.rita.as_mut().map(|r| r.as_mut() as &mut dyn RitaDoHub),
-            &acao,
-            self.relogio.agora_ms(),
-        );
+        // As ações do carrossel (carregar mais ciclos, abrir uma Tela sob demanda) são da ponte:
+        // ela sabe o que está publicado. As outras vão ao plano.
+        let da_ponte = matches!(acao.acao.as_str(), ACAO_CARREGAR_CICLOS | ACAO_ABRIR_TELA);
+        let resposta = match acao.acao.as_str() {
+            ACAO_CARREGAR_CICLOS => self.carregar_ciclos(&acao.params),
+            ACAO_ABRIR_TELA => self.abrir_tela(&acao.params),
+            _ => despachar(
+                self.plano.as_mut(),
+                self.rita.as_mut().map(|r| r.as_mut() as &mut dyn RitaDoHub),
+                &acao,
+                self.relogio.agora_ms(),
+            ),
+        };
         if resposta.ok && matches!(acao.acao.as_str(), ACAO_ORDEM | ACAO_ESCOLHER) {
             // A ordem já está na fila: a thread da Rita a pega e esta espera pouco por Telas.
             self.ponte.ordens.chegou.store(true, Ordering::SeqCst);
@@ -725,18 +1080,229 @@ impl Laco<'_> {
         } else {
             self.ponte.evento("acao_recusada");
         }
-        // As Telas primeiro: quando o celular lê o resultado, a Tela já é a nova.
-        let hoje = dia_de(self.relogio.agora_ms());
-        if let Ok(visao) = self.plano.visao(hoje) {
-            if let Err(e) = self.publicar_telas(&visao)
-                && !e.transitorio()
-            {
-                self.ponte.evento("gateway_recusou");
+        if !da_ponte {
+            self.marcar_ciclos_da_acao(&acao);
+            // As Telas primeiro: quando o celular lê o resultado, a Tela já é a nova.
+            match self.publicar_telas() {
+                Ok(Some(corrente)) => {
+                    let _ = self.passo_do_resumo(&corrente);
+                }
+                Ok(None) => {}
+                Err(e) if !e.transitorio() => self.ponte.evento("gateway_recusou"),
+                Err(_) => {}
             }
-            let _ = self.passo_do_resumo(&visao);
         }
         self.responder(acao.id, resposta);
         Ok(())
+    }
+
+    /// Diz quais cards a ação mexeu: o da Tela de onde veio, o da ocorrência e, numa ordem, o do
+    /// ciclo dela (a Rita o atende depois e a ponte o relê enquanto isso).
+    fn marcar_ciclos_da_acao(&mut self, a: &crate::cliente::AcaoRecebida) {
+        let mut ciclos: Vec<Ciclo> = Vec::new();
+        if let Some(c) = ciclo_da_tela(&a.tela) {
+            ciclos.push(c);
+        }
+        if let Some((_, c)) = self.indice.get(&a.tela) {
+            ciclos.push(*c);
+        }
+        if let Some(c) = a
+            .params
+            .get("ocorrencia")
+            .and_then(serde_json::Value::as_str)
+            .and_then(|o| self.por_ocorrencia.get(o))
+        {
+            ciclos.push(*c);
+        }
+        let da_ordem = a
+            .params
+            .get("ciclo")
+            .and_then(serde_json::Value::as_str)
+            .and_then(ciclo_do_nome);
+        let e_ordem = matches!(a.acao.as_str(), ACAO_ORDEM | ACAO_ESCOLHER);
+        if let Some(c) = da_ordem {
+            ciclos.push(c);
+        }
+        for c in ciclos {
+            let o = ordem_do_ciclo(&c);
+            self.sujos.insert(o);
+            if e_ordem {
+                self.acompanhados.insert(o);
+            }
+        }
+    }
+
+    /// `carregar-ciclos` `{group, direction, order}`: publica os 6 ciclos seguintes naquela
+    /// direção, respeitando as bordas.
+    fn carregar_ciclos(&mut self, params: &serde_json::Map<String, serde_json::Value>) -> Resposta {
+        let direcao = params.get("direction").and_then(serde_json::Value::as_str);
+        let ordem = params.get("order").and_then(serde_json::Value::as_i64);
+        let grupo_certo =
+            params.get("group").and_then(serde_json::Value::as_str) == Some(GRUPO_DOS_CICLOS);
+        let (Some(direcao @ ("before" | "after")), Some(ordem), true) =
+            (direcao, ordem, grupo_certo)
+        else {
+            return Resposta {
+                ok: false,
+                mensagem: "Pedido inválido".to_owned(),
+            };
+        };
+        let (agora, hoje) = self.agora_e_hoje();
+        let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        let limites = match self.plano.limites_dos_ciclos(hoje) {
+            Ok(l) => l,
+            Err(_) => return indisponivel(),
+        };
+        self.limites = Some(limites);
+        let passo = if direcao == "before" { -1 } else { 1 };
+        let (menor, maior) = (
+            ordem_do_ciclo(&limites.primeiro),
+            ordem_do_ciclo(&limites.ultimo),
+        );
+        let pedidos: Vec<Ciclo> = (1..=i64::from(CICLOS_POR_LADO))
+            .map(|i| ordem + passo * i)
+            .filter(|o| (menor..=maior).contains(o))
+            .filter_map(ciclo_da_ordem)
+            .collect();
+        let painel = self.painel_atual(hoje);
+        if pedidos.is_empty() {
+            // Nada mais deste lado: republica a página da ponta (que leva `edge`) para o app dar a
+            // borda por atendida, e responde ok.
+            let ponta = if direcao == "before" {
+                limites.primeiro
+            } else {
+                limites.ultimo
+            };
+            let Ok(visao) = self.plano.visao_do_ciclo(ponta, hoje) else {
+                return indisponivel();
+            };
+            self.janela.insert(ordem_do_ciclo(&ponta), ponta);
+            if self
+                .publicar_ciclo(&visao, &painel, &limites, corrente, true)
+                .is_err()
+            {
+                return Resposta {
+                    ok: false,
+                    mensagem: "Não consegui publicar agora; tente de novo".to_owned(),
+                };
+            }
+            self.podar_janela();
+            return Resposta {
+                ok: true,
+                mensagem: "Não há mais ciclos deste lado".to_owned(),
+            };
+        }
+        for c in &pedidos {
+            self.janela.insert(ordem_do_ciclo(c), *c);
+        }
+        let mut n = 0usize;
+        for c in &pedidos {
+            let Ok(visao) = self.plano.visao_do_ciclo(*c, hoje) else {
+                return indisponivel();
+            };
+            if self
+                .publicar_ciclo(&visao, &painel, &limites, corrente, true)
+                .is_err()
+            {
+                return Resposta {
+                    ok: false,
+                    mensagem: "Não consegui publicar agora; tente de novo".to_owned(),
+                };
+            }
+            n += 1;
+        }
+        let _ = agora;
+        self.podar_janela();
+        Resposta {
+            ok: true,
+            mensagem: format!("{n} ciclos carregados"),
+        }
+    }
+
+    /// `abrir-tela` `{screenId}`: publica o card de um ciclo fora da janela ou o detalhe de uma
+    /// ocorrência de qualquer ciclo.
+    fn abrir_tela(&mut self, params: &serde_json::Map<String, serde_json::Value>) -> Resposta {
+        let Some(tela_id) = params.get("screenId").and_then(serde_json::Value::as_str) else {
+            return Resposta {
+                ok: false,
+                mensagem: "Pedido inválido".to_owned(),
+            };
+        };
+        let (_, hoje) = self.agora_e_hoje();
+        let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        let limites = match self.plano.limites_dos_ciclos(hoje) {
+            Ok(l) => l,
+            Err(_) => return indisponivel(),
+        };
+        self.limites = Some(limites);
+        let painel = self.painel_atual(hoje);
+        let falhou = || Resposta {
+            ok: false,
+            mensagem: "Não consegui publicar agora; tente de novo".to_owned(),
+        };
+        if let Some(ciclo) = ciclo_da_tela(tela_id) {
+            if ciclo < limites.primeiro || ciclo > limites.ultimo {
+                return Resposta {
+                    ok: false,
+                    mensagem: "Este ciclo está fora do período".to_owned(),
+                };
+            }
+            let Ok(visao) = self.plano.visao_do_ciclo(ciclo, hoje) else {
+                return indisponivel();
+            };
+            self.janela.insert(ordem_do_ciclo(&ciclo), ciclo);
+            if self
+                .publicar_ciclo(&visao, &painel, &limites, corrente, true)
+                .is_err()
+            {
+                return falhou();
+            }
+            self.podar_janela();
+            return Resposta {
+                ok: true,
+                mensagem: "Ciclo carregado".to_owned(),
+            };
+        }
+        if tela_id == TELA_PROPOSTAS {
+            return Resposta {
+                ok: true,
+                mensagem: "Pronto".to_owned(),
+            };
+        }
+        let Some((ocorrencia, ciclo)) = self.indice.get(tela_id).cloned() else {
+            return Resposta {
+                ok: false,
+                mensagem: "Não achei esta ocorrência; abra o ciclo de novo".to_owned(),
+            };
+        };
+        let Ok(visao) = self.plano.visao_do_ciclo(ciclo, hoje) else {
+            return indisponivel();
+        };
+        self.indexar(&visao);
+        let Some(linha) = visao.linhas.iter().find(|l| l.id == ocorrencia) else {
+            return Resposta {
+                ok: false,
+                mensagem: "Esta ocorrência saiu do ciclo".to_owned(),
+            };
+        };
+        if self.publicar_detalhe(linha, &painel, true, true).is_err() {
+            return falhou();
+        }
+        let protegidos = self.protegidos_do_corrente(&HashSet::new());
+        if self.aparar_detalhes(&protegidos).is_err() {
+            return falhou();
+        }
+        Resposta {
+            ok: true,
+            mensagem: "Ocorrência carregada".to_owned(),
+        }
+    }
+
+    fn painel_atual(&self, hoje: Data) -> PainelDaRita {
+        self.rita
+            .as_ref()
+            .and_then(|r| r.painel(hoje).ok())
+            .unwrap_or_default()
     }
 
     fn responder(&mut self, id: String, r: Resposta) {

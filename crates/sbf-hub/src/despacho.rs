@@ -11,9 +11,11 @@ use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao, RitaDoHub,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub,
+    ResultadoDaAcao, RitaDoHub,
 };
 use crate::privacidade::mascarar_texto;
+use crate::telas::{ciclo_da_tela, ciclo_do_nome, prefixo_da_ocorrencia, revisao_do_item};
 
 /// O `actionId` do formulário Paguei.
 pub const ACAO_PAGUEI: &str = "paguei";
@@ -21,6 +23,11 @@ pub const ACAO_PAGUEI: &str = "paguei";
 pub const ACAO_DESFAZER: &str = "desfazer";
 /// O `actionId` do "Não paguei" de uma ocorrência conciliada.
 pub const ACAO_NAO_PAGUEI: &str = "nao-paguei";
+/// O `actionId` do checklist "Paguei os marcados" de um card de ciclo.
+pub const ACAO_PAGUEI_MARCADOS: &str = "paguei-marcados";
+/// O `actionId` que o app manda para abrir uma Tela que não está publicada (`onDemand`). Quem a
+/// atende é a ponte (ela sabe o que está publicado), não o plano.
+pub const ACAO_ABRIR_TELA: &str = "abrir-tela";
 
 /// O `actionId` do campo de ordem (`search`).
 pub const ACAO_ORDEM: &str = "ordem";
@@ -163,6 +170,7 @@ pub fn despachar(
                 texto: escrito,
                 dia_do_envio: dia_de(a.criada_em_ms.unwrap_or(agora_ms)),
                 ocorrencia: texto_de(p, "ocorrencia").filter(|o| !o.is_empty()),
+                ciclo: texto_de(p, "ciclo").and_then(|c| ciclo_do_nome(&c)),
             };
             match rita.enfileirar_ordem(acao) {
                 Ok(r) => ordem_recebida(r),
@@ -263,6 +271,51 @@ pub fn despachar(
                 Err(_) => indisponivel(),
             }
         }
+        ACAO_PAGUEI_MARCADOS => {
+            let Some(ciclo) = ciclo_da_tela(&a.tela) else {
+                return pedido_invalido();
+            };
+            let marcados = texto(p, "approve").unwrap_or_default();
+            let itens: Vec<&str> = marcados.split(',').filter(|i| !i.is_empty()).collect();
+            if itens.is_empty() {
+                return Resposta::nao("Marque o que foi pago");
+            }
+            let hoje = dia_de(agora_ms);
+            let Ok(visao) = plano.visao_do_ciclo(ciclo, hoje) else {
+                return indisponivel();
+            };
+            // O item volta só com o prefixo do id e o da revisão que a Tela mostrava: o que mudou
+            // vai com a revisão vazia (o plano o deixa de fora e conta); o que não se acha, também.
+            let marcadas =
+                itens
+                    .iter()
+                    .map(|item| {
+                        let prefixo = item.get(..8).unwrap_or_default();
+                        match visao.linhas.iter().find(|l| {
+                            !prefixo.is_empty() && prefixo_da_ocorrencia(&l.id) == prefixo
+                        }) {
+                            Some(l)
+                                if revisao_do_item(item).len() == 6
+                                    && l.revisao.starts_with(revisao_do_item(item)) =>
+                            {
+                                (l.id.clone(), l.revisao.clone())
+                            }
+                            Some(l) => (l.id.clone(), String::new()),
+                            None => (String::new(), String::new()),
+                        }
+                    })
+                    .collect();
+            let acao = AcaoDeInformarMarcados {
+                acao_id: a.id.clone(),
+                ciclo,
+                marcadas,
+                hoje,
+            };
+            match plano.informar_marcados(acao) {
+                Ok(r) => traduzir(r, "Pagamentos informados"),
+                Err(_) => indisponivel(),
+            }
+        }
         ACAO_DESFAZER | ACAO_NAO_PAGUEI => {
             let (Some(ocorrencia), Some(revisao)) = (texto(p, "ocorrencia"), texto(p, "revisao"))
             else {
@@ -292,7 +345,7 @@ fn sem_a_rita() -> Resposta {
     Resposta::nao(frase_do_motivo(MotivoDaRecusa::NaoSuportada))
 }
 
-fn indisponivel() -> Resposta {
+pub(crate) fn indisponivel() -> Resposta {
     Resposta::nao("O computador não conseguiu aplicar agora; tente de novo mais tarde")
 }
 
@@ -319,10 +372,7 @@ mod testes {
     fn plano() -> PlanoFalso {
         PlanoFalso::novo(
             d("2026-12-01"),
-            d("2026-11-20"),
-            d("2026-12-19"),
             vec![linha_de_teste("oc1", "Diarista", d("2026-12-04"), 60_000)],
-            vec![],
         )
     }
 
@@ -712,5 +762,100 @@ mod testes {
         );
         assert!(!r.ok);
         assert_eq!(r.mensagem, "O computador ainda não sabe fazer isso");
+    }
+
+    fn marcados(p: &PlanoFalso, id: &str, itens: &[&str]) -> AcaoRecebida {
+        let _ = p;
+        let lista = itens.join(",");
+        let mut a = acao(
+            id,
+            "paguei-marcados",
+            &json!({"checklist": lista, "approve": lista, "reject": ""}),
+        );
+        a.tela = "ciclo-2026-11".to_owned();
+        a
+    }
+
+    fn item_de(p: &PlanoFalso, ocorrencia: &str) -> String {
+        let l = p.linha(ocorrencia).unwrap();
+        crate::telas::id_do_item_marcavel(&l.id, &l.revisao)
+    }
+
+    #[test]
+    fn paguei_marcados_acha_a_ocorrencia_pelo_prefixo_e_informa_o_que_falta() {
+        let p = plano();
+        let mut usado = p.clone();
+        let item = item_de(&p, "oc1");
+        let r = despachar(&mut usado, &marcados(&p, "m1", &[&item]), AGORA);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: true,
+                mensagem: "1 pagamento informado.".to_owned()
+            }
+        );
+        let l = p.linha("oc1").unwrap();
+        assert_eq!((l.informado, l.falta), (60_000, 0));
+        assert_eq!(
+            l.pagamentos[0].data,
+            d("2026-12-01"),
+            "ciclo corrente: hoje"
+        );
+        // O mesmo id de ação outra vez: um efeito só.
+        assert_eq!(
+            despachar(&mut usado, &marcados(&p, "m1", &[&item]), AGORA),
+            r
+        );
+        assert_eq!(p.efeitos(), 1);
+    }
+
+    #[test]
+    fn paguei_marcados_com_a_ocorrencia_mudada_ou_item_torto_nao_aplica() {
+        let p = plano();
+        let mut usado = p.clone();
+        let item = item_de(&p, "oc1");
+        p.conciliar("oc1", 60_000);
+        let r = despachar(&mut usado, &marcados(&p, "m2", &[&item]), AGORA);
+        assert_eq!(
+            r,
+            Resposta {
+                ok: false,
+                mensagem: "A ocorrência mudou; confira e envie de novo".to_owned()
+            }
+        );
+        // Item que não é de nenhuma ocorrência, item curto e nada marcado.
+        for itens in [&["00000000aaaaaa"][..], &["abc"][..], &[][..]] {
+            let r = despachar(&mut usado, &marcados(&p, "m3", itens), AGORA);
+            assert!(!r.ok, "{itens:?}");
+        }
+        // A Tela de onde veio não é um card de ciclo.
+        let mut sem_ciclo = marcados(&p, "m4", &[&item]);
+        sem_ciclo.tela = "ocorrencia-oc1".to_owned();
+        assert!(!despachar(&mut usado, &sem_ciclo, AGORA).ok);
+        assert_eq!(p.efeitos(), 0);
+    }
+
+    #[test]
+    fn a_ordem_do_card_leva_o_ciclo_e_um_ciclo_torto_e_ignorado() {
+        let p = plano();
+        let mut usado = p.clone();
+        let boa = acao(
+            "o1",
+            "ordem",
+            &json!({"query": "paguei", "ciclo": "2026-10"}),
+        );
+        assert!(despachar(&mut usado, &boa, AGORA).ok);
+        let torta = acao(
+            "o2",
+            "ordem",
+            &json!({"query": "paguei", "ciclo": "10/2026"}),
+        );
+        assert!(despachar(&mut usado, &torta, AGORA).ok);
+        let ordens = p.ordens();
+        assert_eq!(
+            ordens[0].ciclo.map(|c| c.nome()),
+            Some("2026-10".to_owned())
+        );
+        assert!(ordens[1].ciclo.is_none());
     }
 }

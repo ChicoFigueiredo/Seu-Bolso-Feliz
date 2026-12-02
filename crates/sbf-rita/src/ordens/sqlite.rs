@@ -6,10 +6,10 @@
 //! devolve a mesma proposta). Nenhuma ferramenta chama `confirmar_proposta`.
 
 use sbf_planejamento::{
-    Alteracao, AlvoDoDocumento, Autor, Centavos, Certeza, Competencia, Conciliacao, Data, Escopo,
-    EstadoDaOcorrencia, Fonte, Frequencia, IdOcorrencia, MudancaDeVersao, Natureza, NovoRecorrente,
-    OcorrenciaDoHub, OrigemDoPagamento, Planejamento, PlanejamentoSqlite, Prazo, TipoDeDocumento,
-    Versao, VisaoDoPlano, versao_vigente,
+    Alteracao, AlvoDoDocumento, Autor, Centavos, Certeza, Ciclo, Competencia, Conciliacao, Data,
+    Escopo, EstadoDaOcorrencia, Fonte, Frequencia, IdOcorrencia, MudancaDeVersao, Natureza,
+    NovoRecorrente, OcorrenciaDoHub, OrigemDoPagamento, Planejamento, PlanejamentoSqlite, Prazo,
+    TipoDeDocumento, Versao, VisaoDoPlano, versao_vigente,
 };
 use sbf_reconhecimento::para_tras::{self, Achado, Alvo, FOLGA_DE_DIAS, documentos_do_compromisso};
 use sbf_reconhecimento::pix::{IdsDoPix, mesma_prova_do_pix};
@@ -50,6 +50,8 @@ pub trait GravadorDePadroes {
 pub struct FerramentasSqlite<'a> {
     plano: &'a mut PlanejamentoSqlite,
     centros: Vec<String>,
+    /// O ciclo do card de onde a ordem saiu: as ocorrências listadas são as dele.
+    ciclo: Option<Ciclo>,
     padroes: Option<&'a mut dyn GravadorDePadroes>,
     ids_do_pix: Option<&'a dyn IdsDoPix>,
 }
@@ -68,9 +70,19 @@ impl<'a> FerramentasSqlite<'a> {
         Self {
             plano,
             centros,
+            ciclo: None,
             padroes: None,
             ids_do_pix: None,
         }
+    }
+
+    /// Põe o ciclo do card de onde a ordem saiu: `ocorrencias`, `ocorrencia` e
+    /// `buscar_compromisso` passam a olhar as ocorrências daquele ciclo (sem as atrasadas de
+    /// antes quando ele não é o de `hoje`). Sem ciclo, vale o ciclo de `hoje`, como sempre.
+    #[must_use]
+    pub fn com_ciclo(mut self, ciclo: Option<Ciclo>) -> Self {
+        self.ciclo = ciclo;
+        self
     }
 
     /// Liga de onde vem o ID do Pix dos documentos já ligados (o catálogo de regras): com ele,
@@ -106,7 +118,11 @@ impl<'a> FerramentasSqlite<'a> {
     }
 
     fn visao(&self, hoje: Data) -> Result<VisaoDoPlano, String> {
-        self.plano.visao_para_o_hub(hoje).map_err(|e| e.to_string())
+        match self.ciclo {
+            Some(c) => self.plano.visao_para_o_hub_em(c, hoje),
+            None => self.plano.visao_para_o_hub(hoje),
+        }
+        .map_err(|e| e.to_string())
     }
 
     fn achar(&self, id: &str, hoje: Data) -> Result<OcorrenciaDoHub, String> {

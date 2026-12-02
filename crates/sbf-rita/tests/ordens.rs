@@ -1668,3 +1668,105 @@ fn texto_livre_fora_das_opcoes_da_pergunta_continua_ambiguo() {
     assert!(r.expect("resposta").aplicadas.is_empty());
     assert!(pagamentos_de(&p, &a).is_empty() && pagamentos_de(&p, &b).is_empty());
 }
+
+// ------------------------------------------------------------------ cards por ciclo (2026-12-02)
+
+fn rodar_no_ciclo(
+    p: &mut PlanejamentoSqlite,
+    o: &Ordem,
+    provedor: &Arc<FalsoDeConversa>,
+) -> Result<RespostaDaOrdem, ErroDaOrdem> {
+    let mut registro = RegistroFalso::novo();
+    let mut f = FerramentasSqlite::novo(p, centros()).com_ciclo(o.ciclo);
+    processar(o, &mut f, &cadeia(provedor), &mut registro)
+}
+
+#[test]
+fn ordem_de_um_ciclo_encerrado_paga_com_a_data_do_vencimento_e_o_prompt_diz_o_ciclo() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    // O usuário está em 10/01/2027 e olha o card do ciclo 2026-11 (20/11 a 19/12), já encerrado.
+    let dia = Data {
+        ano: 2027,
+        mes: 1,
+        dia: 10,
+    };
+    let mut o = Ordem::nova("ordem-c", "Paguei a DigitalOcean", dia);
+    o.ciclo = sbf_planejamento::Ciclo::do_nome("2026-11", sbf_planejamento::DiaDeCorte::PADRAO);
+    assert!(o.ciclo.is_some());
+    let prov = falso(vec![
+        chamadas(&[("buscar_compromisso", json!({"nome": "DigitalOcean"}))]),
+        chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+        fim("pronto"),
+    ]);
+    let r = rodar_no_ciclo(&mut p, &o, &prov).expect("resposta");
+    assert_eq!(r.aplicadas.len(), 1, "{r:?}");
+    let pagos = pagamentos(&p, &oc);
+    assert_eq!(pagos[0].valor, Centavos(15_000));
+    assert_eq!(
+        pagos[0].data,
+        Data {
+            ano: 2026,
+            mes: 12,
+            dia: 5
+        },
+        "o ciclo já encerrou: a data é o vencimento, não o dia do envio"
+    );
+    // O provedor soube do ciclo em foco.
+    let enviado = tudo_enviado(&prov.pedidos());
+    assert!(
+        enviado.contains("ciclo em foco na tela do usuário")
+            && enviado.contains("2026-11")
+            && enviado.contains("já encerrado"),
+        "{enviado}"
+    );
+}
+
+#[test]
+fn ordem_do_ciclo_de_hoje_ou_sem_ciclo_paga_com_o_dia_do_envio() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let dia = Data {
+        ano: 2027,
+        mes: 1,
+        dia: 10,
+    };
+    // Sem ciclo: o ciclo de hoje (2026-12) e a de 05/12 entra como atrasada de antes.
+    let o = Ordem::nova("ordem-d", "Paguei a DigitalOcean", dia);
+    let prov = falso(vec![
+        chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+        fim("pronto"),
+    ]);
+    rodar_no_ciclo(&mut p, &o, &prov).expect("resposta");
+    assert_eq!(pagamentos(&p, &oc)[0].data, dia);
+}
+
+#[test]
+fn as_ferramentas_de_um_ciclo_listam_as_ocorrencias_dele_e_nao_as_atrasadas_de_antes() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let dia = Data {
+        ano: 2027,
+        mes: 1,
+        dia: 10,
+    };
+    let c =
+        |nome: &str| sbf_planejamento::Ciclo::do_nome(nome, sbf_planejamento::DiaDeCorte::PADRAO);
+    // No ciclo 2026-11 está a de 05/12; no 2026-12 (o de hoje) ela é atrasada de antes.
+    let mut f = FerramentasSqlite::novo(&mut p, centros()).com_ciclo(c("2026-11"));
+    let v = f.ocorrencias(dia).expect("visão");
+    assert_eq!(v.ciclo, c("2026-11").unwrap());
+    assert_eq!(v.no_ciclo.len(), 1);
+    assert_eq!(v.no_ciclo[0].id, id_dez(&rec));
+    assert!(v.em_atraso_de_antes.is_empty());
+    // Um ciclo vazio (o 2026-10, antes do começo): nada, nem atrasada.
+    let mut f = FerramentasSqlite::novo(&mut p, centros()).com_ciclo(c("2026-10"));
+    let v = f.ocorrencias(dia).expect("visão");
+    assert!(v.no_ciclo.is_empty() && v.em_atraso_de_antes.is_empty());
+    // Sem ciclo: o ciclo de hoje, com a atrasada de antes.
+    let mut f = FerramentasSqlite::novo(&mut p, centros());
+    let v = f.ocorrencias(dia).expect("visão");
+    assert_eq!(v.em_atraso_de_antes.len(), 1);
+}

@@ -10,7 +10,7 @@
 //! | [`falso`] | um plano em memória para testes |
 //! | [`privacidade`] | a máscara de texto livre (CPF, telefone, e-mail, chave e ID do Pix) |
 //! | [`formato`] | "R$ 1.234,56", datas e horas de São Paulo, instantes |
-//! | [`telas`] | as Telas (JSON do contrato do SDK 0.7), funções puras |
+//! | [`telas`] | os cards por ciclo e os detalhes (JSON do contrato do SDK 0.8), funções puras |
 //! | [`manifesto`] | o manifesto do plugin e o ícone |
 //! | [`cliente`] | o cliente M2M do Gateway (HTTP síncrono) |
 //! | [`despacho`] | a ação do Gateway vira chamada ao plano e resultado em português |
@@ -36,10 +36,10 @@ pub mod telas;
 pub use envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 pub use plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
-    MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
-    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub,
-    SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, EntradasDoHub, ErroDoPlano,
+    EstadoDaLinha, LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
+    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub, PropostaDoHub,
+    ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 pub use ponte::{
     Atendimento, Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, ProcessadorDeOrdens,

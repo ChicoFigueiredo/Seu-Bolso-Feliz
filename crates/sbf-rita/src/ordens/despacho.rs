@@ -398,6 +398,16 @@ impl<'a> Despacho<'a> {
         })
     }
 
+    /// A data de um pagamento que ninguém datou: o dia da ordem. Com o card de um ciclo já
+    /// encerrado em foco, o vencimento da ocorrência (o pagamento era daquele ciclo), nunca depois
+    /// do dia da ordem.
+    fn data_padrao(&self, ocorrencia: &OcorrenciaDoHub) -> Data {
+        match self.ordem.ciclo {
+            Some(c) if c.fim < self.hoje => ocorrencia.vencimento.min(self.hoje),
+            _ => self.hoje,
+        }
+    }
+
     // ------------------------------------------------------------------ aplica
 
     fn informar_pagamento(&mut self, args: &Value) -> Result<Saida, String> {
@@ -450,7 +460,7 @@ impl<'a> Despacho<'a> {
         let quando = match (data_do_documento, args.get("data").and_then(Value::as_str)) {
             (Some(d), _) => d,
             (None, Some(d)) => Data::de_iso(d).ok_or("`data` deve ser AAAA-MM-DD")?,
-            (None, None) => self.hoje,
+            (None, None) => self.data_padrao(&atual),
         };
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());

@@ -1,25 +1,33 @@
-//! O que a ponte publica passa nos JSON Schemas reais do SDK 0.7.1 (cópia em `tests/esquemas/`):
-//! a Tela inicial, a de detalhe (com `form`, `list.items[].screenId` e `durable`), o corpo de
+//! O que a ponte publica passa nos JSON Schemas do SDK (cópia 0.7.1 em `tests/esquemas/`): o card
+//! de ciclo, a Tela de detalhe (com `form`, `list.items[].screenId` e `durable`), o corpo de
 //! resultado de ação, o alerta do resumo, o ícone e o manifesto.
+//!
+//! **PROVISÓRIO até o SDK 0.8 sair.** O card usa o que o contrato 0.8 acrescenta (`group.order`,
+//! `home`, `edge`, `extend`, `section.collapsed/summary`, seção e checklist dentro de seção) e o
+//! manifesto, `homeGroup` e `onDemand`. `esquema_de_tela()` e `esquema_do_manifesto()` aplicam
+//! esses acréscimos, tal como o contrato os descreve, sobre a cópia 0.7.1. Quando o SDK 0.8 sair,
+//! copie os schemas novos para `tests/esquemas/` e apague os dois remendos.
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::path::PathBuf;
 
 use jsonschema::{Resource, Validator};
-use sbf_hub::despacho::{ACAO_DESFAZER, ACAO_NAO_PAGUEI, ACAO_PAGUEI};
+use sbf_hub::despacho::{ACAO_DESFAZER, ACAO_NAO_PAGUEI, ACAO_PAGUEI, ACAO_PAGUEI_MARCADOS};
 use sbf_hub::falso::{linha_de_teste, revisao_de};
 use sbf_hub::manifesto::{MANIFESTO, corpo_do_icone};
 use sbf_hub::plano::{
-    AplicadaDoHub, EstadoDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita,
-    PerguntaDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    AplicadaDoHub, EntradasDoHub, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, OpcaoDoHub,
+    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PropostaDoHub, ProvaDoHub,
+    RascunhoDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_hub::resumo::evento;
 use sbf_hub::telas::{
-    Carimbo, TELA_INICIAL, TELA_PROPOSTAS, id_da_tela_da_ocorrencia, tela_encerrada,
-    tela_falta_pagar, tela_ocorrencia, tela_propostas, telas_do_hub, totais,
+    Borda, Carimbo, LugarNoCarrossel, TELA_PROPOSTAS, id_da_tela_da_ocorrencia,
+    id_da_tela_do_ciclo, tela_do_ciclo, tela_do_ciclo_com, tela_ocorrencia, tela_ocorrencia_com,
+    tela_propostas, totais,
 };
-use sbf_livro::Data;
+use sbf_livro::{Ciclo, Data, DiaDeCorte};
 use serde_json::{Value, json};
 
 const BASE: &str = "https://schemas.chico-hub.example.invalid/v1/";
@@ -39,12 +47,43 @@ fn esquema(nome: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(caminho).expect("ler")).expect("json")
 }
 
+/// O esquema de Tela com os acréscimos do contrato 0.8 (PROVISÓRIO: apague quando o SDK 0.8 sair).
+fn esquema_de_tela() -> Value {
+    let mut s = esquema("screen");
+    let d = &mut s["$defs"];
+    d["screenGroup"]["properties"]["order"] = json!({"type": "integer"});
+    d["screenGroup"]["properties"]["home"] = json!({"type": "boolean"});
+    d["screenGroup"]["properties"]["edge"] = json!({"enum": ["first", "last"]});
+    d["screenGroup"]["properties"]["extend"] = json!({
+        "type": "object", "additionalProperties": false, "required": ["actionId"],
+        "properties": {"actionId": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
+    });
+    d["section"]["properties"]["collapsed"] = json!({"type": "boolean"});
+    d["section"]["properties"]["summary"] = json!({"type": "string", "maxLength": 80});
+    // Seção dentro de seção (um nível) e checklist dentro de seção.
+    d["section"]["properties"]["children"]["items"] = json!({"oneOf": [
+        {"$ref": "#/$defs/leaf"}, {"$ref": "#/$defs/section"}, {"$ref": "#/$defs/checklist"},
+    ]});
+    s
+}
+
+/// O esquema do manifesto com `homeGroup` e `onDemand` (PROVISÓRIO, como o de Tela).
+fn esquema_do_manifesto() -> Value {
+    let mut s = esquema("plugin-manifest");
+    s["properties"]["homeGroup"] = json!({"type": "string", "pattern": "^[a-z][a-z0-9-]{0,23}$"});
+    s["properties"]["onDemand"] = json!({
+        "type": "object", "additionalProperties": false, "required": ["actionId"],
+        "properties": {"actionId": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
+    });
+    s
+}
+
 /// Um validador para `raiz` (um `$ref` ou o próprio esquema), com `screen` e `action` à mão.
 fn validador(raiz: &Value) -> Validator {
     jsonschema::options()
         .with_resource(
             format!("{BASE}screen.schema.json"),
-            Resource::from_contents(esquema("screen")).expect("recurso"),
+            Resource::from_contents(esquema_de_tela()).expect("recurso"),
         )
         .with_resource(
             format!("{BASE}action.schema.json"),
@@ -68,6 +107,16 @@ fn conferir(v: &Validator, instancia: &Value, o_que: &str) {
 
 fn recusa(v: &Validator, instancia: &Value, o_que: &str) {
     assert!(!v.is_valid(instancia), "{o_que} devia ser recusado");
+}
+
+fn ciclo() -> Ciclo {
+    Ciclo::da_data(d("2026-12-01"), DiaDeCorte::PADRAO)
+}
+
+fn no_grupo(mut l: LinhaDoHub, grupo: &str, subgrupo: Option<&str>) -> LinhaDoHub {
+    l.grupo = grupo.to_owned();
+    l.subgrupo = subgrupo.map(str::to_owned);
+    l
 }
 
 fn visao() -> VisaoDoCiclo {
@@ -113,46 +162,83 @@ fn visao() -> VisaoDoCiclo {
         desfazivel: true,
     }];
     conciliada.revisao = revisao_de(&conciliada);
-    let mut anterior = linha_de_teste("oc0", "Seguro", d("2026-11-10"), 30_000);
-    anterior.estado = EstadoDaLinha::EmAtraso;
+    let mut inss = linha_de_teste("oc6", "INSS", d("2026-11-25"), 50_000);
+    inss.natureza = NaturezaDaLinha::DescontoEmFolha;
     VisaoDoCiclo {
-        inicio: d("2026-11-20"),
-        fim: d("2026-12-19"),
-        linhas: vec![prevista, atraso, hoje, parcial, conciliada],
-        atrasadas_de_antes: vec![anterior],
+        ciclo: ciclo(),
+        linhas: vec![
+            no_grupo(prevista, "Essencial", None),
+            no_grupo(atraso, "Essencial", None),
+            no_grupo(hoje, "Lar", Some("Telas")),
+            no_grupo(parcial, "Lar", None),
+            no_grupo(conciliada, "Lar", None),
+        ],
+        outras: vec![inss],
+        entradas: EntradasDoHub {
+            salario_previsto: 500_000,
+            salario_recebido: 500_000,
+            outras_previsto: 30_000,
+            outras_recebido: 0,
+        },
+    }
+}
+
+fn vazia() -> VisaoDoCiclo {
+    VisaoDoCiclo {
+        ciclo: ciclo(),
+        linhas: vec![],
+        outras: vec![],
+        entradas: EntradasDoHub::default(),
     }
 }
 
 #[test]
-fn a_tela_inicial_passa_no_esquema_de_tela() {
-    let v = validador(&esquema("screen"));
-    let tela = tela_falta_pagar(&visao(), d("2026-12-01"), C);
-    assert_eq!(tela["screenId"], TELA_INICIAL);
-    conferir(&v, &tela, "tela inicial");
-    // Sem nenhuma linha também.
-    let vazia = VisaoDoCiclo {
-        inicio: d("2026-11-20"),
-        fim: d("2026-12-19"),
-        linhas: vec![],
-        atrasadas_de_antes: vec![],
+fn o_card_do_ciclo_passa_no_esquema_de_tela() {
+    let v = validador(&esquema_de_tela());
+    let casa = LugarNoCarrossel {
+        home: true,
+        borda: None,
     };
+    let tela = tela_do_ciclo(&visao(), casa, d("2026-12-01"), C);
+    assert_eq!(tela["screenId"], "ciclo-2026-11");
+    conferir(&v, &tela, "card do ciclo");
+    // Nas bordas e vazio também.
+    for borda in [Borda::Primeira, Borda::Ultima] {
+        let lugar = LugarNoCarrossel {
+            home: false,
+            borda: Some(borda),
+        };
+        conferir(
+            &v,
+            &tela_do_ciclo(&visao(), lugar, d("2026-12-01"), C),
+            "card na borda",
+        );
+    }
     conferir(
         &v,
-        &tela_falta_pagar(&vazia, d("2026-12-01"), C),
-        "tela inicial vazia",
+        &tela_do_ciclo(&vazia(), LugarNoCarrossel::default(), d("2026-12-01"), C),
+        "card vazio",
     );
+    // O checklist, a seção recolhida e a aninhada estão lá (a estrutura do contrato 0.8).
+    let texto = tela.to_string();
+    assert!(texto.contains("\"type\":\"checklist\""));
+    assert!(texto.contains(ACAO_PAGUEI_MARCADOS));
+    assert!(texto.contains("\"collapsed\":true"));
 }
 
 #[test]
 fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
-    let v = validador(&esquema("screen"));
+    let v = validador(&esquema_de_tela());
     let visao = visao();
-    let inicial = serde_json::to_string(&tela_falta_pagar(&visao, d("2026-12-01"), C)).unwrap();
-    assert!(
-        inicial.contains("\"screenId\":\"ocorrencia-"),
-        "list.screenId"
-    );
-    for l in visao.linhas.iter().chain(&visao.atrasadas_de_antes) {
+    let card = serde_json::to_string(&tela_do_ciclo(
+        &visao,
+        LugarNoCarrossel::default(),
+        d("2026-12-01"),
+        C,
+    ))
+    .unwrap();
+    assert!(card.contains("\"screenId\":\"ocorrencia-"), "list.screenId");
+    for l in &visao.linhas {
         let tela = tela_ocorrencia(l, d("2026-12-01"), C);
         assert_eq!(tela["screenId"], id_da_tela_da_ocorrencia(&l.id));
         conferir(&v, &tela, &format!("detalhe de {}", l.nome));
@@ -171,21 +257,33 @@ fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
 }
 
 #[test]
-fn a_tela_encerrada_passa_no_esquema() {
-    let v = validador(&esquema("screen"));
-    conferir(&v, &tela_encerrada("ocorrencia-abc", C), "tela encerrada");
-}
-
-#[test]
 fn o_esquema_recusa_o_que_nao_e_do_contrato() {
     // Prova de que o validador pega coisa errada (e não passa tudo por engano).
-    let v = validador(&esquema("screen"));
-    let mut tela = tela_falta_pagar(&visao(), d("2026-12-01"), C);
-    tela["screenId"] = json!("Falta Pagar");
+    let v = validador(&esquema_de_tela());
+    let hoje = d("2026-12-01");
+    let mut tela = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
+    tela["screenId"] = json!("Ciclo 2026-11");
     recusa(&v, &tela, "screenId fora do padrão");
-    let mut sem_versao = tela_falta_pagar(&visao(), d("2026-12-01"), C);
+    let mut sem_versao = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
     sem_versao.as_object_mut().unwrap().remove("version");
     recusa(&v, &sem_versao, "tela sem version");
+    let mut edge_torto = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
+    edge_torto["group"]["edge"] = json!("meio");
+    recusa(&v, &edge_torto, "edge fora de first/last");
+    let mut item_longo = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
+    let ck = &mut item_longo["components"][5]["children"][0]["children"];
+    let pos = ck
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|c| c["type"] == "checklist")
+        .expect("checklist");
+    ck[pos]["groups"][0]["items"][0]["id"] = json!("x".repeat(16));
+    recusa(
+        &v,
+        &item_longo,
+        "id de item de checklist acima de 15 caracteres",
+    );
 }
 
 #[test]
@@ -214,7 +312,9 @@ fn o_alerta_do_resumo_passa_no_esquema() {
     let v = validador(&esquema("alert-event"));
     let visao = visao();
     let t = totais(&visao, d("2026-12-01"));
-    conferir(&v, &evento(d("2026-12-01"), &t), "alerta do resumo");
+    let alerta = evento(d("2026-12-01"), &visao.ciclo, &t);
+    conferir(&v, &alerta, "alerta do resumo");
+    assert_eq!(alerta["target"]["route"], "grupo/ciclos/ciclo-2026-11");
 }
 
 #[test]
@@ -225,15 +325,28 @@ fn o_icone_passa_no_esquema() {
 
 #[test]
 fn o_manifesto_passa_no_esquema_e_pede_as_versoes_certas() {
-    let v = validador(&esquema("plugin-manifest"));
+    let v = validador(&esquema_do_manifesto());
     let arquivo =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("manifesto.json"))
             .expect("ler");
     let m: Value = serde_json::from_str(&arquivo).expect("json");
     assert_eq!(arquivo, MANIFESTO);
     conferir(&v, &m, "manifesto");
-    assert_eq!(m["minHubVersion"], "0.13.0");
-    assert_eq!(m["minSdkVersion"], "0.7.1");
+    assert_eq!(m["minHubVersion"], "0.14.0");
+    assert_eq!(m["minSdkVersion"], "0.8.0");
+    assert_eq!(m["homeGroup"], "ciclos");
+    assert_eq!(m["onDemand"]["actionId"], "abrir-tela");
+    // O manifesto sem os campos novos ainda é o do 0.7.1 (a prova de que o remendo é só o que o
+    // contrato acrescenta).
+    let mut antigo = m.clone();
+    for k in ["homeGroup", "onDemand"] {
+        antigo.as_object_mut().unwrap().remove(k);
+    }
+    conferir(
+        &validador(&esquema("plugin-manifest")),
+        &antigo,
+        "manifesto 0.7.1",
+    );
 }
 
 // ------------------------------------------------------------------ a Rita (F2)
@@ -328,26 +441,34 @@ fn a_tela_de_propostas_passa_no_esquema_cheia_e_vazia() {
 }
 
 #[test]
-fn todas_as_telas_com_a_rita_passam_no_esquema_inclusive_o_campo_de_ordem() {
-    let v = validador(&esquema("screen"));
+fn o_card_e_os_detalhes_com_a_rita_passam_no_esquema_inclusive_o_campo_de_ordem() {
+    let v = validador(&esquema_de_tela());
     let hoje = d("2026-12-01");
-    let telas = telas_do_hub(&visao(), &painel_cheio(), hoje, C);
-    assert!(telas.iter().any(|(id, _)| id == TELA_PROPOSTAS));
-    for (id, tela) in &telas {
-        conferir(&v, tela, &format!("tela {id}"));
-    }
-    let inicial = telas.last().unwrap();
-    let texto = inicial.1.to_string();
+    let painel = painel_cheio();
+    let card = tela_do_ciclo_com(&visao(), &painel, LugarNoCarrossel::default(), hoje, C);
+    conferir(&v, &card, "card com a Rita");
+    let texto = card.to_string();
     assert!(
         texto.contains("\"type\":\"search\""),
-        "campo de ordem na inicial"
+        "campo de ordem no card"
     );
     assert!(texto.contains("\"dictation\":true") && texto.contains("\"durable\":true"));
-    let detalhe = serde_json::to_string(&telas[0].1).unwrap();
     assert!(
-        detalhe.contains("\"params\":{\"ocorrencia\":"),
+        texto.contains("\"params\":{\"ciclo\":\"2026-11\"}"),
+        "a ordem leva o ciclo"
+    );
+    for l in &visao().linhas {
+        let detalhe = tela_ocorrencia_com(l, &painel, hoje, C);
+        conferir(&v, &detalhe, &format!("detalhe com a Rita de {}", l.nome));
+    }
+    let primeiro =
+        serde_json::to_string(&tela_ocorrencia_com(&visao().linhas[0], &painel, hoje, C)).unwrap();
+    assert!(
+        primeiro.contains("\"params\":{\"ocorrencia\":"),
         "ordem do detalhe leva a ocorrência"
     );
+    conferir(&v, &tela_propostas(&painel, C), "propostas");
+    assert_eq!(id_da_tela_do_ciclo(&ciclo()), "ciclo-2026-11");
 }
 
 #[test]

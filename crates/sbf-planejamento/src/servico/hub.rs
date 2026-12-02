@@ -457,7 +457,17 @@ impl PlanejamentoSqlite {
     /// # Errors
     /// Falha do SQLite.
     pub fn visao_para_o_hub(&self, hoje: Data) -> Resultado<VisaoDoPlano> {
-        let ciclo = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
+        self.visao_para_o_hub_em(Ciclo::da_data(hoje, DiaDeCorte::PADRAO), hoje)
+    }
+
+    /// Como [`Self::visao_para_o_hub`], para qualquer `ciclo` (a Rita atende uma ordem que saiu
+    /// do card de um ciclo). As atrasadas de antes só vêm no ciclo de `hoje`: o de outro ciclo
+    /// lista as ocorrências dele e mais nada.
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn visao_para_o_hub_em(&self, ciclo: Ciclo, hoje: Data) -> Resultado<VisaoDoPlano> {
+        let e_de_hoje = ciclo == Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
         let controle = self.controle(&Periodo::Ciclo(ciclo), Filtro::Todos, None, hoje)?;
         let c = self.banco.conexao();
         let pagamentos = banco::ler_pagamentos(c, None, false)?;
@@ -486,7 +496,11 @@ impl PlanejamentoSqlite {
         Ok(VisaoDoPlano {
             ciclo,
             no_ciclo: montar(controle.linhas)?,
-            em_atraso_de_antes: montar(controle.atrasadas_de_antes)?,
+            em_atraso_de_antes: if e_de_hoje {
+                montar(controle.atrasadas_de_antes)?
+            } else {
+                Vec::new()
+            },
         })
     }
 
