@@ -1,0 +1,13 @@
+{
+  "schemaVersion": 1,
+  "id": "br.chico.seu-bolso-feliz",
+  "name": "Seu Bolso Feliz",
+  "version": "0.1.0",
+  "type": "declarative",
+  "minHubVersion": "0.13.0",
+  "minSdkVersion": "0.7.0",
+  "requestedCapabilities": [],
+  "enabled": true,
+  "icon": "bolso",
+  "homeScreen": "falta-pagar"
+}

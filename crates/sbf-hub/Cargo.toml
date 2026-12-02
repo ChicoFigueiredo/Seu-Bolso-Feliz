@@ -13,6 +13,7 @@ serde_json = { workspace = true }
 thiserror = { workspace = true }
 sha2 = { workspace = true }
 base64 = "0.22"
+zeroize = { workspace = true }
 # O mesmo reqwest do resto do workspace, na variante síncrona: a ponte roda numa thread própria.
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls-native-roots"] }
 

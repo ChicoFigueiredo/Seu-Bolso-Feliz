@@ -18,8 +18,10 @@
 //!
 //! Privacidade (D10): nenhuma Tela, alerta ou log leva CPF, CNPJ, conta, chave nem ID do Pix.
 
+pub mod cliente;
 pub mod falso;
 pub mod formato;
+pub mod manifesto;
 pub mod plano;
 pub mod telas;
 
