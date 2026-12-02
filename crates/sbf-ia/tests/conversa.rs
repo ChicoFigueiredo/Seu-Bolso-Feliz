@@ -193,3 +193,124 @@ fn anthropic_manda_x_api_key_e_junta_os_resultados() {
     assert_eq!(corpo["system"], "sistema");
     assert_eq!(corpo["messages"][2]["content"][0]["type"], "tool_result");
 }
+
+fn anthropic_contra(s: &ServidorFalso, modelo: &str) -> Anthropic {
+    let mut config = ConfiguracaoAnthropic::nova(modelo);
+    config.endereco = format!("{}/v1", s.base());
+    Anthropic::novo(config, Arc::new(|| Some(Segredo::novo(CHAVE)))).expect("provedor")
+}
+
+#[test]
+fn sonnet_5_5_nao_manda_temperature_e_manda_esforco_e_margem() {
+    let s = ServidorFalso::iniciar();
+    s.rota(
+        "/v1/messages",
+        RespostaFalsa::json(
+            &json!({
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 10, "output_tokens": 2}
+            })
+            .to_string(),
+        ),
+    );
+    let p = anthropic_contra(&s, "claude-sonnet-5-5");
+    p.conversar(&pedido(), &nao()).expect("resposta");
+    let corpo: Value = serde_json::from_slice(&s.pedidos()[0].corpo).expect("json");
+    for campo in ["temperature", "top_p", "top_k", "thinking"] {
+        assert!(corpo.get(campo).is_none(), "não devia mandar {campo}");
+    }
+    assert_eq!(corpo["output_config"], json!({"effort": "low"}));
+    assert_eq!(corpo["max_tokens"], 700 + 6000);
+}
+
+#[test]
+fn modelo_antigo_continua_sem_effort_e_sem_temperature() {
+    let s = ServidorFalso::iniciar();
+    s.rota(
+        "/v1/messages",
+        RespostaFalsa::json(
+            &json!({
+                "content": [{"type": "text", "text": "ok"}],
+                "stop_reason": "end_turn",
+                "usage": {"input_tokens": 1, "output_tokens": 1}
+            })
+            .to_string(),
+        ),
+    );
+    let p = anthropic_contra(&s, "claude-haiku-4-5-20251001");
+    p.conversar(&pedido(), &nao()).expect("resposta");
+    let corpo: Value = serde_json::from_slice(&s.pedidos()[0].corpo).expect("json");
+    assert!(corpo.get("temperature").is_none());
+    assert!(corpo.get("output_config").is_none());
+    assert_eq!(corpo["max_tokens"], 700);
+}
+
+#[test]
+fn o_bloco_thinking_volta_identico_no_turno_seguinte_do_laco() {
+    let thinking = json!({"type": "thinking", "thinking": "", "signature": "EqQBCkYIARgCKkD+assinatura/ficticia=="});
+    let s = ServidorFalso::iniciar();
+    s.rota(
+        "/v1/messages",
+        RespostaFalsa::json(
+            &json!({
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    thinking,
+                    {"type": "tool_use", "id": "toolu_1", "name": "ver_item", "input": {"n": 1}}
+                ],
+                "stop_reason": "tool_use",
+                "usage": {"input_tokens": 100, "output_tokens": 20}
+            })
+            .to_string(),
+        ),
+    );
+    let p = anthropic_contra(&s, "claude-sonnet-5-5");
+    let mut ped = pedido();
+    let r = p.conversar(&ped, &nao()).expect("passo 1");
+    assert_eq!(r.chamadas[0].id, "toolu_1");
+
+    // O laço devolve o turno do assistente (texto e chamadas, sem o raciocínio) e o resultado.
+    ped.mensagens.push(Mensagem::Assistente {
+        texto: r.texto.clone(),
+        chamadas: r.chamadas.clone(),
+    });
+    ped.mensagens.push(Mensagem::Ferramenta {
+        id: "toolu_1".into(),
+        nome: "ver_item".into(),
+        conteudo: "dados".into(),
+    });
+    p.conversar(&ped, &nao()).expect("passo 2");
+
+    let recebidos = s.pedidos();
+    let corpo: Value = serde_json::from_slice(&recebidos[1].corpo).expect("json");
+    let turno = &corpo["messages"][1];
+    assert_eq!(turno["role"], "assistant");
+    assert_eq!(turno["content"][0], thinking, "o bloco volta como veio");
+    assert_eq!(turno["content"][1]["type"], "tool_use");
+    assert_eq!(turno["content"][1]["id"], "toolu_1");
+    assert_eq!(turno["content"].as_array().map(Vec::len), Some(2));
+}
+
+#[test]
+fn a_recusa_vira_erro_do_provedor_e_nao_resposta() {
+    let s = ServidorFalso::iniciar();
+    s.rota(
+        "/v1/messages",
+        RespostaFalsa::json(
+            &json!({
+                "content": [],
+                "stop_reason": "refusal",
+                "stop_details": {"category": "general_harms"},
+                "usage": {"input_tokens": 10, "output_tokens": 0}
+            })
+            .to_string(),
+        ),
+    );
+    let p = anthropic_contra(&s, "claude-sonnet-5-5");
+    let e = p.conversar(&pedido(), &nao()).expect_err("recusa");
+    // Qualquer erro que não seja `Interrompido` faz a cadeia passar ao próximo provedor.
+    assert!(!matches!(e, ErroDeIa::Interrompido), "{e:?}");
+    assert!(e.to_string().contains("recusou"), "{e}");
+}
