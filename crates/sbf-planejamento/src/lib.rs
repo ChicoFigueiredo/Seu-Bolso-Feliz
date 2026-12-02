@@ -28,6 +28,7 @@ mod banco;
 pub mod conciliacao;
 mod escrita;
 mod modelo;
+mod prioridade;
 mod projecao;
 mod resumo;
 mod rotulo;
@@ -35,14 +36,15 @@ mod servico;
 
 pub use banco::{Banco, VERSAO_DO_ESQUEMA};
 pub use modelo::FABRICA_NOME_DO_MODELO;
+pub use prioridade::{GrupoOrdenado, SubgrupoOrdenado, agrupar_por_prioridade};
 pub use projecao::{
     projetar, projetar_competencias, projetar_competencias_desde, projetar_desde, versao_vigente,
 };
 pub use rotulo::Rotulador;
 pub use servico::PlanejamentoSqlite;
 pub use servico::hub::{
-    MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub, ResultadoDoHub, VisaoDoPlano,
-    revisao_da_ocorrencia,
+    EntradasDoCiclo, LimitesDosCiclos, MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
+    ResultadoDoHub, VisaoDoCicloDoPlano, VisaoDoPlano, revisao_da_ocorrencia,
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
 pub use servico::propostas_do_hub::PropostaDoHubRegistrada;

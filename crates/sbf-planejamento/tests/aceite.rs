@@ -1744,7 +1744,7 @@ fn abrir_cria_o_arquivo_com_permissao_0600_e_os_dados_sobrevivem() {
         & 0o777;
     assert_eq!(modo, 0o600);
     let banco = Banco::abrir(&caminho).expect("reabrir");
-    assert_eq!(banco.versao_do_esquema().expect("versão"), 12);
+    assert_eq!(banco.versao_do_esquema().expect("versão"), 13);
     let s = PlanejamentoSqlite::novo(banco, Box::new(SemSaldos));
     assert!(s.recorrente(&id).expect("ler").is_some());
 }
@@ -2055,7 +2055,7 @@ fn migracao_9_soma_o_apelido_da_conta_sem_perder_o_par() {
         Banco::abrir(&caminho).expect("reabrir"),
         Box::new(SemSaldos),
     );
-    assert_eq!(s.banco.versao_do_esquema().expect("versão"), 12);
+    assert_eq!(s.banco.versao_do_esquema().expect("versão"), 13);
     let contas = s.contas().expect("contas");
     assert_eq!(contas.len(), 1);
     assert_eq!(

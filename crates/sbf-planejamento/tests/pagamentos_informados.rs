@@ -198,7 +198,7 @@ fn migracao_converte_cada_pago_informado_em_pagamento_sem_mudar_total() {
     let id = banco_na_versao_9(&caminho);
 
     let s = servico_em(&caminho);
-    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 12);
+    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 13);
 
     let nov = ocorrencia(&s, &id, comp(2026, 11));
     assert_eq!(nov.pago_informado, Some(Centavos(30_000)));

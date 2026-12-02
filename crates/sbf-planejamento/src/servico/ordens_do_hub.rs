@@ -68,12 +68,14 @@ pub struct OrdemDoHub {
     pub resposta: Option<String>,
     /// `(id da pergunta, id da opção)`: a ordem é a resposta do usuário a uma pergunta da Rita.
     pub responde_a: Option<(String, String)>,
+    /// O ciclo do card de onde a ordem saiu (`AAAA-MM`), se saiu de um.
+    pub ciclo: Option<String>,
 }
 
 const LIMITE_DO_TEXTO: usize = 2000;
 
 const COLUNAS: &str = "id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em,
-                    estado, resposta, responde_a_pergunta, responde_a_opcao";
+                    estado, resposta, responde_a_pergunta, responde_a_opcao, ciclo";
 
 fn estado_valido(estado: &str) -> bool {
     !estado.is_empty()
@@ -107,6 +109,35 @@ impl PlanejamentoSqlite {
             ocorrencia,
             documento_sha256,
             None,
+            None,
+        )
+    }
+
+    /// Como [`Self::enfileirar_ordem_do_hub`], para uma ordem que saiu do card de um ciclo
+    /// (`AAAA-MM`): a Rita a atende com aquele ciclo como contexto.
+    ///
+    /// # Errors
+    /// Como [`Self::enfileirar_ordem_do_hub`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn enfileirar_ordem_do_hub_no_ciclo(
+        &mut self,
+        id: &str,
+        origem: OrigemDaOrdem,
+        texto: &str,
+        dia_do_envio: Data,
+        ocorrencia: Option<&str>,
+        ciclo: Option<&str>,
+        documento_sha256: Option<&str>,
+    ) -> Resultado<bool> {
+        self.inserir_ordem(
+            id,
+            origem,
+            texto,
+            dia_do_envio,
+            ocorrencia,
+            documento_sha256,
+            None,
+            ciclo,
         )
     }
 
@@ -120,6 +151,7 @@ impl PlanejamentoSqlite {
         ocorrencia: Option<&str>,
         documento_sha256: Option<&str>,
         responde_a: Option<(&str, &str)>,
+        ciclo: Option<&str>,
     ) -> Resultado<bool> {
         let texto = texto.trim();
         if id.trim().is_empty() || texto.is_empty() {
@@ -136,8 +168,8 @@ impl PlanejamentoSqlite {
         let linhas = self.banco.conexao().execute(
             "INSERT OR IGNORE INTO ordem_do_hub
                (id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em, estado,
-                responde_a_pergunta, responde_a_opcao)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                responde_a_pergunta, responde_a_opcao, ciclo)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 id,
                 origem.codigo(),
@@ -148,7 +180,8 @@ impl PlanejamentoSqlite {
                 agora,
                 ESTADO_NOVA,
                 responde_a.map(|r| r.0),
-                responde_a.map(|r| r.1)
+                responde_a.map(|r| r.1),
+                ciclo
             ],
         )?;
         Ok(linhas == 1)
@@ -223,6 +256,7 @@ impl PlanejamentoSqlite {
                     l.get::<_, Option<String>>(8)?,
                     l.get::<_, Option<String>>(9)?,
                     l.get::<_, Option<String>>(10)?,
+                    l.get::<_, Option<String>>(11)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -241,6 +275,7 @@ impl PlanejamentoSqlite {
                     resposta,
                     pergunta,
                     opcao,
+                    ciclo,
                 )| {
                     Ok(OrdemDoHub {
                         id,
@@ -255,6 +290,7 @@ impl PlanejamentoSqlite {
                         estado,
                         resposta,
                         responde_a: pergunta.zip(opcao),
+                        ciclo,
                     })
                 },
             )
@@ -282,6 +318,32 @@ impl PlanejamentoSqlite {
             ocorrencia,
             None,
             Some(responde_a),
+            None,
+        )
+    }
+
+    /// Como [`Self::enfileirar_resposta_do_hub`], para uma resposta que saiu do card de um ciclo.
+    ///
+    /// # Errors
+    /// Como [`Self::enfileirar_resposta_do_hub`].
+    pub fn enfileirar_resposta_do_hub_no_ciclo(
+        &mut self,
+        id: &str,
+        texto: &str,
+        dia_do_envio: Data,
+        ocorrencia: Option<&str>,
+        ciclo: Option<&str>,
+        responde_a: (&str, &str),
+    ) -> Resultado<bool> {
+        self.inserir_ordem(
+            id,
+            OrigemDaOrdem::Busca,
+            texto,
+            dia_do_envio,
+            ocorrencia,
+            None,
+            Some(responde_a),
+            ciclo,
         )
     }
 

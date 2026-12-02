@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// A versão do esquema que este código cria e entende.
-pub const VERSAO_DO_ESQUEMA: u32 = 12;
+pub const VERSAO_DO_ESQUEMA: u32 = 13;
 
 const ESPERA_OCUPADO: Duration = Duration::from_secs(30);
 
@@ -407,6 +407,12 @@ const MIGRACOES: &[&str] = &[
     BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
     ALTER TABLE ordem_do_hub ADD COLUMN responde_a_pergunta TEXT;
     ALTER TABLE ordem_do_hub ADD COLUMN responde_a_opcao TEXT;
+    ",
+    // 13: o ciclo do card de onde a ordem saiu (`AAAA-MM`, o nome do `Ciclo`). A Rita recebe o
+    // ciclo como contexto: as ferramentas listam as ocorrências daquele ciclo. Só soma: ordens
+    // antigas ficam com `NULL` (o ciclo de hoje).
+    "
+    ALTER TABLE ordem_do_hub ADD COLUMN ciclo TEXT;
     ",
 ];
 
