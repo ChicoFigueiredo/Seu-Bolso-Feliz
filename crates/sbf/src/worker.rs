@@ -316,7 +316,7 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
             // A ponte com o Chico Hub (spec 18): só abre o chaveiro e só sobe com `hub.ativo`. O
             // plano real é injetado em `hub::plano_do_hub`; sem ele a ponte não sobe.
             if hub_ativo {
-                w = w.com_hub(crate::hub::preparo());
+                w = w.com_hub(crate::hub::preparo(cofre));
             }
             w.rodar(&parar);
             ExitCode::SUCCESS
