@@ -100,6 +100,20 @@ pub fn id_valido(texto: &str) -> Option<String> {
     (t.len() >= TAMANHO_MINIMO_DO_ID).then_some(t)
 }
 
+/// De onde sai o ID do Pix de um documento já guardado (pelo sha256). O catálogo de regras é
+/// a fonte de verdade ([`Catalogo`]); os testes usam um mapa.
+pub trait IdsDoPix {
+    /// O ID do Pix (já em forma de comparar, ver [`id_valido`]) do documento, se o padrão o
+    /// extraiu.
+    fn id_do_pix(&self, sha256: &str) -> Option<String>;
+}
+
+impl IdsDoPix for Catalogo {
+    fn id_do_pix(&self, sha256: &str) -> Option<String> {
+        id_do_pix_do_documento(self, sha256)
+    }
+}
+
 /// O ID do Pix que o padrão extraiu do documento de `sha256`, se o catálogo o guardou. A
 /// execução mais recente com o campo vale.
 #[must_use]
@@ -117,20 +131,20 @@ pub fn id_do_pix_do_documento(catalogo: &Catalogo, sha256: &str) -> Option<Strin
 /// tem o mesmo (o código de autenticação nunca entra).
 ///
 /// `id_do_novo` é o ID que o chamador já leu do documento novo (os campos da ordem ou do
-/// reconhecimento); sem ele, vale o que o catálogo guardou.
+/// reconhecimento); sem ele, vale o que `ids` guardou.
 ///
 /// # Errors
 /// O erro do planejamento ao ler os documentos da ocorrência.
 pub fn mesma_prova_do_pix(
     plan: &dyn Planejamento,
-    catalogo: &Catalogo,
+    ids: &dyn IdsDoPix,
     alvo: &AlvoDoDocumento,
     sha256: &str,
     id_do_novo: Option<&str>,
 ) -> Result<Option<DocumentoVinculado>, ErroDoPlanejamento> {
     let novo = id_do_novo
         .and_then(id_valido)
-        .or_else(|| id_do_pix_do_documento(catalogo, sha256));
+        .or_else(|| ids.id_do_pix(sha256));
     let Some(novo) = novo else {
         return Ok(None);
     };
@@ -138,7 +152,7 @@ pub fn mesma_prova_do_pix(
     Ok(ligados
         .into_iter()
         .filter(|d| d.sha256 != sha256 && !d.desvinculado && d.alvo == *alvo)
-        .find(|d| id_do_pix_do_documento(catalogo, &d.sha256).is_some_and(|id| id == novo)))
+        .find(|d| ids.id_do_pix(&d.sha256).is_some_and(|id| id == novo)))
 }
 
 #[cfg(test)]

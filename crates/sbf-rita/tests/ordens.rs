@@ -482,9 +482,10 @@ impl FerramentasDaOrdem for Espiao<'_> {
         c: &str,
         d: &str,
         e: Option<Data>,
+        f: Option<&str>,
     ) -> Result<sbf_rita::ordens::Aplicacao, String> {
         self.escritas.push("vincular_documento");
-        self.dentro.vincular_documento(a, b, c, d, e)
+        self.dentro.vincular_documento(a, b, c, d, e, f)
     }
     fn propor_conciliacao(
         &mut self,
@@ -513,6 +514,29 @@ impl FerramentasDaOrdem for Espiao<'_> {
     ) -> Result<sbf_rita::ordens::Proposto, String> {
         self.escritas.push("propor_mudanca_de_centro");
         self.dentro.propor_mudanca_de_centro(a, b, c, d)
+    }
+    fn propor_padrao(
+        &mut self,
+        p: &sbf_rita::ordens::PedidoDePadrao<'_>,
+    ) -> Result<sbf_rita::ordens::Proposto, String> {
+        self.escritas.push("propor_padrao");
+        self.dentro.propor_padrao(p)
+    }
+    fn procurar_para_tras(
+        &mut self,
+        alvo: &str,
+        pistas: &[sbf_rita::ordens::PistaDoDocumento],
+        h: Data,
+    ) -> Result<sbf_rita::ordens::BuscaParaTras, String> {
+        self.dentro.procurar_para_tras(alvo, pistas, h)
+    }
+    fn propor_conciliacao_de_debito(
+        &mut self,
+        ordem: &str,
+        a: &sbf_rita::ordens::AchadoParaTras,
+    ) -> Result<sbf_rita::ordens::Proposto, String> {
+        self.escritas.push("propor_conciliacao_de_debito");
+        self.dentro.propor_conciliacao_de_debito(ordem, a)
     }
 }
 

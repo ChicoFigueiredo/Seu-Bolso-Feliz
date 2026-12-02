@@ -12,6 +12,8 @@ sbf-regras = { workspace = true }
 sbf-inventario = { workspace = true }
 sbf-mcp = { path = "../sbf-mcp" }
 sbf-planejamento = { path = "../sbf-planejamento" }
+# A busca "para trás", o CPF do comprovante e o ID do Pix (spec 18, F4).
+sbf-reconhecimento = { path = "../sbf-reconhecimento" }
 sbf-chaveiro = { path = "../sbf-chaveiro" }
 rusqlite = { workspace = true }
 serde = { workspace = true }
