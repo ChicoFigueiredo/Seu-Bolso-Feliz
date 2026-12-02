@@ -3,55 +3,17 @@
 //! [`mascarar_texto`] antes de entrar numa Tela ou resposta. Ids internos (`screenId`, id de
 //! componente, `params`) são hashes ou ids do plano, não texto livre, e não passam por aqui.
 
-use std::sync::LazyLock;
-
-use regex::{Captures, Regex};
+use sbf_mascara::{Estilo, PONTOS};
 
 /// O que substitui o dado sensível.
-pub const MASCARA: &str = "•••";
+pub const MASCARA: &str = PONTOS;
 
-/// Dígitos a partir dos quais uma sequência é CPF, CNPJ, telefone, conta ou chave.
-const MINIMO_DE_DIGITOS: usize = 9;
-
-static EMAIL: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)*\.[A-Za-z]{2,}")
-        .expect("email")
-});
-static UUID: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b")
-        .expect("uuid")
-});
-static ID_DO_PIX: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\b[ED][A-Za-z0-9]{31,32}\b").expect("id do pix"));
-/// Dígitos separados por ponto, traço, barra ou espaço; com "(" na frente e ")" no meio.
-static DIGITOS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"\(?\d(?:(?:[.\-/ ]|\) | \()?\d)*").expect("digitos"));
-
-fn depois_de_reais(texto: &str, inicio: usize) -> bool {
-    let antes = texto[..inicio].trim_end_matches([' ', '\u{a0}']);
-    antes.ends_with("R$")
-}
-
-/// Troca por [`MASCARA`] e-mails, chaves aleatórias e IDs do Pix, e sequências de 9 ou mais
-/// dígitos (com ou sem `.`, `-`, `/`, espaço ou parênteses no meio). Valores em reais, datas e
-/// números curtos ficam como estão.
+/// Troca por [`MASCARA`] e-mails, chaves aleatórias, IDs do Pix, CPF, CNPJ, telefones, contas
+/// e sequências de 9 ou mais dígitos. Valores em reais, datas e números curtos ficam. A regra
+/// é a de `sbf-mascara` (uma só para o Hub e para a Rita).
 #[must_use]
 pub fn mascarar_texto(texto: &str) -> String {
-    let t = EMAIL.replace_all(texto, MASCARA);
-    let t = UUID.replace_all(&t, MASCARA);
-    let t = ID_DO_PIX.replace_all(&t, MASCARA);
-    let origem = t.to_string();
-    DIGITOS
-        .replace_all(&origem, |c: &Captures| {
-            let m = c.get(0).expect("casamento");
-            let digitos = m.as_str().chars().filter(char::is_ascii_digit).count();
-            if digitos >= MINIMO_DE_DIGITOS && !depois_de_reais(&origem, m.start()) {
-                MASCARA.to_owned()
-            } else {
-                m.as_str().to_owned()
-            }
-        })
-        .into_owned()
+    sbf_mascara::mascarar(texto, Estilo::Pontos)
 }
 
 #[cfg(test)]

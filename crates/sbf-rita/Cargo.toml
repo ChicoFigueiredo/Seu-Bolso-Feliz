@@ -20,6 +20,7 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
 regex = { workspace = true }
+sbf-mascara = { path = "../sbf-mascara" }
 thiserror = { workspace = true }
 # O servidor MCP restrito às ferramentas de Rita, para o `claude -p` (mesma versao do sbf-mcp).
 rmcp = { version = "3.10", default-features = false, features = ["server", "macros", "transport-io"] }
