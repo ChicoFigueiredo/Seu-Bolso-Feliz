@@ -49,10 +49,11 @@ outro registro. O período de uma fatura de cartão não é um ciclo: chama-se f
 _Avoid_: mês (quando se quer dizer ciclo), período, competência, ciclo da fatura
 
 **Falta pagar**:
-O que ainda vai sair para os compromissos de um ciclo: em cada ocorrência do ciclo, e em
-cada uma em atraso de ciclos anteriores, o previsto menos o já pago (o maior entre o pago
-informado e o conciliado), tudo somado. Como desconta o pago informado, mostra junto quanto
-disso está a conferir. Com alguma ocorrência sem valor confirmado, é estimativa.
+O que ainda vai sair para os compromissos de UM ciclo: em cada ocorrência daquele ciclo, o
+previsto menos o já pago (o maior entre o pago informado e o conciliado), tudo somado. Uma
+ocorrência em atraso de um ciclo anterior conta no ciclo dela, não no corrente: o passado se
+resolve ciclo a ciclo. Como desconta o pago informado, mostra junto quanto disso está a
+conferir. Com alguma ocorrência sem valor confirmado, é estimativa.
 _Avoid_: saldo em aberto, a pagar, contas em aberto, saldo devedor
 
 **Para resolver**:
@@ -585,7 +586,9 @@ _Avoid_: notificador, serviço, destino
 
 **Chico Hub**:
 O app do usuário no celular que reúne vários sistemas dele. Para o SBF é três coisas: onde
-se vê o controle mensal do ciclo e se informa um pagamento; uma conexão, que traz documentos
+se vê o controle mensal, um **card por ciclo** que se arrasta (o próximo à direita, os
+anteriores à esquerda, abrindo no ciclo corrente), e se informa um pagamento ou se dá uma
+ordem sobre o ciclo do card; uma conexão, que traz documentos
 compartilhados e ordens à Rita; e um canal, que leva o resumo diário. Guarda só a última
 tela que o SBF publicou, com hora da leitura; o controle mensal continua sendo decidido no
 computador do usuário, e o que se faz no celular com ele desligado fica aguardando.
