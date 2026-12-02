@@ -179,6 +179,15 @@ impl FalsoDeConversa {
         self
     }
 
+    /// Acrescenta um passo ao fim do roteiro (o teste só descobre os ids depois de montar o
+    /// cenário).
+    pub fn empilhar(&self, resposta: ResultadoDeIa<RespostaDeConversa>) {
+        self.roteiro
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_back(resposta);
+    }
+
     /// Os pedidos recebidos, em ordem.
     pub fn pedidos(&self) -> Vec<PedidoDeConversa> {
         self.pedidos

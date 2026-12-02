@@ -136,8 +136,8 @@ fn publica_o_icone_a_home_e_os_detalhes() {
     let c = Cenario::iniciar(MEIO_DIA);
     c.esperar_home();
     assert!(
-        c.g.esperar(2000, |e| e.telas.len() == 4),
-        "esperava a home e 3 detalhes"
+        c.g.esperar(2000, |e| e.telas.len() == 5),
+        "esperava a home, as propostas e 3 detalhes"
     );
     let home = c.g.tela("falta-pagar").unwrap();
     assert!(home["version"].as_i64().unwrap() >= MEIO_DIA);
@@ -156,7 +156,7 @@ fn publica_o_icone_a_home_e_os_detalhes() {
 fn conteudo_igual_nao_republica_e_a_inicial_anda_a_cada_15_minutos() {
     let c = Cenario::iniciar(MEIO_DIA);
     c.esperar_home();
-    assert!(c.g.esperar(2000, |e| e.telas.len() == 4));
+    assert!(c.g.esperar(2000, |e| e.telas.len() == 5));
     std::thread::sleep(std::time::Duration::from_millis(300));
     let puts = c.g.puts();
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -379,7 +379,7 @@ fn credencial_recusada_vira_desconectada_sem_laco() {
 fn a_ocorrencia_que_sai_do_ciclo_vira_tela_encerrada() {
     let c = Cenario::iniciar(MEIO_DIA);
     c.esperar_home();
-    assert!(c.g.esperar(2000, |e| e.telas.len() == 4));
+    assert!(c.g.esperar(2000, |e| e.telas.len() == 5));
     c.relogio.avancar(1_000);
     c.plano.remover("oc3");
     assert!(c.g.esperar(3000, |e| e.telas["ocorrencia-oc3"]["title"]

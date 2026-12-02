@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// A versão do esquema que este código cria e entende.
-pub const VERSAO_DO_ESQUEMA: u32 = 11;
+pub const VERSAO_DO_ESQUEMA: u32 = 12;
 
 const ESPERA_OCUPADO: Duration = Duration::from_secs(30);
 
@@ -390,6 +390,23 @@ const MIGRACOES: &[&str] = &[
     CREATE INDEX ordem_do_hub_por_estado ON ordem_do_hub (estado, criada_em);
     CREATE TRIGGER ordem_do_hub_sem_delete BEFORE DELETE ON ordem_do_hub
     BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    ",
+    // 12: as ordens à Rita no Hub (spec 18, F2). `proposta_do_hub` prende a proposta que nasceu de
+    // uma ordem à revisão da ocorrência daquele momento (F2-CA-05): aprovar com a ocorrência já
+    // diferente não grava. A ordem que responde a uma pergunta da Rita guarda qual pergunta e qual
+    // opção o usuário escolheu. Só soma: nada se apaga.
+    "
+    CREATE TABLE proposta_do_hub (
+        proposta_id TEXT PRIMARY KEY,
+        ocorrencia  TEXT NOT NULL,
+        revisao     TEXT NOT NULL,
+        ordem       TEXT,
+        criada_em   TEXT NOT NULL
+    );
+    CREATE TRIGGER proposta_do_hub_sem_delete BEFORE DELETE ON proposta_do_hub
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    ALTER TABLE ordem_do_hub ADD COLUMN responde_a_pergunta TEXT;
+    ALTER TABLE ordem_do_hub ADD COLUMN responde_a_opcao TEXT;
     ",
 ];
 

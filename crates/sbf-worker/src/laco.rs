@@ -41,7 +41,10 @@ use rusqlite::Connection;
 use sbf_coleta::pastas::{self, Contadores, Opcoes, Varredor, Vigia};
 use sbf_inventario::caixa_de_entrada;
 
-use sbf_hub::{Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, RecebedorDeEnvios, RelogioDoSistema};
+use sbf_hub::{
+    Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, ProcessadorDeOrdens, RecebedorDeEnvios,
+    RelogioDoSistema,
+};
 
 use crate::config::{Config, hora_local};
 use crate::estado::{EstadoDoWorker, UltimaColeta, agora};
@@ -438,6 +441,9 @@ pub struct PreparoDoHub {
     pub plano: Option<Box<dyn PlanoDoHub>>,
     /// Quem guarda o comprovante que o celular compartilha (spec 18, F3).
     pub recebedor: Option<Box<dyn RecebedorDeEnvios>>,
+    /// Quem atende as ordens à Rita (spec 18, F2), uma por vez, numa thread da ponte. Sem ele,
+    /// as ordens ficam na fila.
+    pub ordens: Option<Box<dyn ProcessadorDeOrdens>>,
 }
 
 impl std::fmt::Debug for PreparoDoHub {
@@ -1216,13 +1222,14 @@ impl Worker {
             self.ponte.desligar();
             return None;
         }
-        let (credenciais, plano, recebedor) = match self.hub.take() {
+        let (credenciais, plano, recebedor, ordens) = match self.hub.take() {
             Some(PreparoDoHub {
                 credenciais,
                 plano,
                 recebedor,
-            }) => (credenciais, plano, recebedor),
-            None => (None, None, None),
+                ordens,
+            }) => (credenciais, plano, recebedor, ordens),
+            None => (None, None, None, None),
         };
         let Some(plano) = plano else {
             let _ = self.registro.registrar(&Evento::Hub {
@@ -1248,11 +1255,12 @@ impl Worker {
         std::thread::Builder::new()
             .name("sbf-hub".to_owned())
             .spawn(move || {
-                ponte.rodar_com_envios(
+                ponte.rodar_completa(
                     config,
                     credenciais,
                     plano,
                     recebedor,
+                    ordens,
                     &RelogioDoSistema,
                     &parar,
                 );
@@ -1313,8 +1321,16 @@ impl Worker {
         let caminho = self.dados.estado();
         let pulso = Arc::clone(&self.pulso);
         let (pid, batimento_s) = (self.estado.pid, self.batimento_s);
+        // O batimento também leva o estado e os eventos da ponte com o Hub ao arquivo e ao log:
+        // o passo do laço pode ficar minutos preso (varredura inicial de uma pasta grande) e a
+        // ponte já está publicando.
+        let da_ponte = self
+            .config
+            .hub
+            .ativo
+            .then(|| (self.ponte.clone(), self.registro.clone()));
         std::thread::scope(|s| {
-            s.spawn(|| batimento(&caminho, pid, &pulso, batimento_s, &parar));
+            s.spawn(|| batimento(&caminho, pid, &pulso, batimento_s, &parar, da_ponte));
             while !cancelar.load(Ordering::Relaxed) {
                 self.passo(agora(), Duration::from_secs(1), cancelar);
             }
@@ -1361,9 +1377,51 @@ impl Worker {
 /// Renova o `atualizado_em` do estado quando o laço não o escreve há `cada` segundos. Só mexe
 /// em arquivo do próprio processo (`pid`) e só quando o laço está parado, então não disputa
 /// com a escrita dele.
-fn batimento(caminho: &Path, pid: u32, pulso: &AtomicU64, cada: u64, parar: &AtomicBool) {
+///
+/// Com `da_ponte` (o Hub está ativo), também copia o estado da ponte para o campo `hub` do arquivo
+/// e os eventos dela para o log, sem esperar o fim do passo: a ponte roda numa thread própria e
+/// não depende do laço, então o que ela diz não pode depender dele.
+fn batimento(
+    caminho: &Path,
+    pid: u32,
+    pulso: &AtomicU64,
+    cada: u64,
+    parar: &AtomicBool,
+    mut da_ponte: Option<(Ponte, Registro)>,
+) {
+    let mut ticks = 0u32;
     while !parar.load(Ordering::Relaxed) {
         std::thread::sleep(Duration::from_millis(100));
+        ticks = ticks.wrapping_add(1);
+        if let Some((ponte, registro)) = da_ponte.as_mut() {
+            for evento in ponte.colher_eventos() {
+                let _ = registro.registrar(&Evento::Hub { evento });
+            }
+            for e in ponte.colher_envios() {
+                let _ = registro.registrar(&Evento::EnvioDoHub {
+                    tamanho: e.tamanho,
+                    mime: e.mime,
+                });
+            }
+            // A cada ~0,5 s confere o arquivo (o laço também o escreve): se o estado da ponte
+            // não está lá, põe.
+            if ticks.is_multiple_of(5)
+                && let Some(mut e) = EstadoDoWorker::ler(caminho)
+                && e.pid == pid
+                && !parar.load(Ordering::Relaxed)
+            {
+                let atual = ponte.estado();
+                if e.hub.as_ref() != Some(&atual) {
+                    e.hub = Some(atual);
+                    e.atualizado_em = agora();
+                    if let Ok(b) = serde_json::to_vec_pretty(&e)
+                        && crate::estado::escrever_atomico(caminho, &b).is_ok()
+                    {
+                        pulso.store(e.atualizado_em, Ordering::Relaxed);
+                    }
+                }
+            }
+        }
         let agora_ = agora();
         if agora_.saturating_sub(pulso.load(Ordering::Relaxed)) < cada {
             continue;

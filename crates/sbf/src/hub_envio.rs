@@ -306,7 +306,7 @@ impl RecebedorDeEnvios for RecebedorDoCofre {
 /// O Gateway falso do `sbf-hub` (`tests/comum`), compartilhado com os testes dele.
 #[cfg(test)]
 #[path = "../../sbf-hub/tests/comum/mod.rs"]
-mod comum_do_hub;
+pub(crate) mod comum_do_hub;
 
 #[cfg(test)]
 mod testes {

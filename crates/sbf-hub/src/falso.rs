@@ -11,8 +11,9 @@ use sbf_livro::Data;
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    PagamentoDoHub, PlanoDoHub, ResultadoDaAcao, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeOrdem,
+    AcaoDeProposta, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa, PagamentoDoHub,
+    PainelDaRita, PlanoDoHub, ResultadoDaAcao, VisaoDoCiclo,
 };
 
 /// A revisão de uma linha: hash do previsto, vencimento, estado, soma informada e conciliado.
@@ -60,6 +61,11 @@ struct Interno {
     efeitos: usize,
     indisponivel: bool,
     proximo_pagamento: u32,
+    painel: PainelDaRita,
+    ordens: Vec<AcaoDeOrdem>,
+    escolhas: Vec<AcaoDeEscolher>,
+    /// Quantas propostas foram aprovadas ou descartadas e alterações desfeitas (os efeitos da Rita).
+    efeitos_da_rita: usize,
 }
 
 /// O plano falso. É um identificador compartilhado: clonar dá outra mão no mesmo plano, para o
@@ -88,6 +94,10 @@ impl PlanoFalso {
             efeitos: 0,
             indisponivel: false,
             proximo_pagamento: 1,
+            painel: PainelDaRita::default(),
+            ordens: Vec::new(),
+            escolhas: Vec::new(),
+            efeitos_da_rita: 0,
         })))
     }
 
@@ -129,6 +139,35 @@ impl PlanoFalso {
     /// Faz `visao` falhar (o plano "indisponível").
     pub fn definir_indisponivel(&self, indisponivel: bool) {
         self.dentro().indisponivel = indisponivel;
+    }
+
+    /// Põe o que a Tela de propostas mostra (a Rita "respondeu").
+    pub fn definir_painel(&self, painel: PainelDaRita) {
+        self.dentro().painel = painel;
+    }
+
+    /// O painel como está agora (aprovar, descartar e desfazer o esvaziam).
+    #[must_use]
+    pub fn painel(&self) -> PainelDaRita {
+        self.dentro().painel.clone()
+    }
+
+    /// As ordens que o campo de busca enfileirou, na ordem (sem repetidas).
+    #[must_use]
+    pub fn ordens(&self) -> Vec<AcaoDeOrdem> {
+        self.dentro().ordens.clone()
+    }
+
+    /// As escolhas de pergunta que viraram ordem, na ordem (sem repetidas).
+    #[must_use]
+    pub fn escolhas(&self) -> Vec<AcaoDeEscolher> {
+        self.dentro().escolhas.clone()
+    }
+
+    /// Quantas propostas decididas e alterações desfeitas (ids repetidos não contam).
+    #[must_use]
+    pub fn efeitos_da_rita(&self) -> usize {
+        self.dentro().efeitos_da_rita
     }
 
     /// Simula o banco: soma `valor` conciliado à linha e recalcula.
@@ -271,6 +310,138 @@ impl PlanoDoHub for PlanoFalso {
         d.aplicadas.insert(a.acao_id, resultado.clone());
         Ok(resultado)
     }
+
+    fn painel_da_rita(&self, _hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+        let d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        Ok(d.painel.clone())
+    }
+
+    fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if !d.ordens.iter().any(|o| o.acao_id == a.acao_id) {
+            d.ordens.push(a);
+        }
+        Ok(ResultadoDaAcao::Aplicada {
+            mensagem: String::new(),
+        })
+    }
+
+    fn escolher(&mut self, a: AcaoDeEscolher) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if !d.escolhas.iter().any(|e| e.acao_id == a.acao_id) {
+            if d.escolhas.iter().any(|e| e.pergunta == a.pergunta) {
+                return Ok(recusa(MotivoDaRecusa::PropostaJaDecidida));
+            }
+            d.escolhas.push(a);
+        }
+        Ok(ResultadoDaAcao::Aplicada {
+            mensagem: String::new(),
+        })
+    }
+
+    fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let resultado = match d.painel.propostas.iter().position(|p| p.id == a.proposta) {
+            None => recusa(MotivoDaRecusa::PropostaNaoEncontrada),
+            Some(i) if d.painel.propostas[i].precisa_revisar => {
+                recusa(MotivoDaRecusa::PropostaDesatualizada)
+            }
+            Some(i) => {
+                d.painel.propostas.remove(i);
+                d.efeitos_da_rita += 1;
+                ResultadoDaAcao::Aplicada {
+                    mensagem: String::new(),
+                }
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.aplicadas.insert(a.acao_id, resultado.clone());
+        }
+        Ok(resultado)
+    }
+
+    fn descartar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let resultado = match d.painel.propostas.iter().position(|p| p.id == a.proposta) {
+            None => recusa(MotivoDaRecusa::PropostaNaoEncontrada),
+            Some(i) => {
+                d.painel.propostas.remove(i);
+                d.efeitos_da_rita += 1;
+                ResultadoDaAcao::Aplicada {
+                    mensagem: String::new(),
+                }
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.aplicadas.insert(a.acao_id, resultado.clone());
+        }
+        Ok(resultado)
+    }
+
+    fn desfazer_da_rita(
+        &mut self,
+        a: AcaoDeDesfazerDaRita,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let resultado = match d
+            .painel
+            .aplicadas
+            .iter()
+            .position(|p| p.alteracao == a.alteracao)
+        {
+            None => recusa(MotivoDaRecusa::AlteracaoNaoEncontrada),
+            Some(i) => {
+                d.painel.aplicadas.remove(i);
+                d.efeitos_da_rita += 1;
+                ResultadoDaAcao::Aplicada {
+                    mensagem: String::new(),
+                }
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.aplicadas.insert(a.acao_id, resultado.clone());
+        }
+        Ok(resultado)
+    }
+}
+
+/// O resultado já guardado de um id de ação, como `JaAplicada`.
+fn repetida(d: &Interno, acao_id: &str) -> Option<ResultadoDaAcao> {
+    d.aplicadas.get(acao_id).map(|r| match r {
+        ResultadoDaAcao::Aplicada { mensagem } | ResultadoDaAcao::JaAplicada { mensagem } => {
+            ResultadoDaAcao::JaAplicada {
+                mensagem: mensagem.clone(),
+            }
+        }
+        outra => outra.clone(),
+    })
 }
 
 fn recusa(motivo: MotivoDaRecusa) -> ResultadoDaAcao {

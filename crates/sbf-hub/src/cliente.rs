@@ -101,6 +101,9 @@ pub struct AcaoRecebida {
     pub params: Map<String, Value>,
     /// Ação durável (extensão c).
     pub duravel: bool,
+    /// Quando o celular a criou (`createdAt`), em ms Unix; `None` se o Gateway não disse. A
+    /// ordem usa o **dia** disto como o "hoje" dela, mesmo que o computador a atenda depois.
+    pub criada_em_ms: Option<i64>,
 }
 
 /// O maior corpo JSON que o cliente aceita do Gateway.
@@ -448,6 +451,9 @@ impl ClienteHub {
                 .cloned()
                 .unwrap_or_default(),
             duravel: a.get("durable").and_then(Value::as_bool).unwrap_or(false),
+            criada_em_ms: texto("createdAt")
+                .and_then(|t| crate::formato::instante_de_iso(&t))
+                .map(|s| s.saturating_mul(1000)),
         }))
     }
 

@@ -45,6 +45,7 @@ pub use servico::hub::{
     revisao_da_ocorrencia,
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
+pub use servico::propostas_do_hub::PropostaDoHubRegistrada;
 
 use serde::{Deserialize, Serialize};
 

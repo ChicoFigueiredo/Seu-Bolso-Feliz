@@ -494,6 +494,19 @@ impl GatewayFalso {
 
     /// Põe uma ação (durável) na fila do plugin.
     pub fn enfileirar(&self, id: &str, tela: &str, acao: &str, params: &Value) {
+        // 2026-12-01 12:00 em São Paulo.
+        self.enfileirar_criada_em(id, tela, acao, params, "2026-12-01T15:00:00.000Z");
+    }
+
+    /// Como [`GatewayFalso::enfileirar`], com o `createdAt` da ação (o dia do envio da ordem).
+    pub fn enfileirar_criada_em(
+        &self,
+        id: &str,
+        tela: &str,
+        acao: &str,
+        params: &Value,
+        criada_em: &str,
+    ) {
         self.estado().pendentes.push_back(json!({
             "actionRequestId": id,
             "pluginId": "br.chico.seu-bolso-feliz",
@@ -503,6 +516,7 @@ impl GatewayFalso {
             "state": "pending",
             "durable": true,
             "clientRequestId": format!("c-{id}"),
+            "createdAt": criada_em,
         }));
     }
 

@@ -18,10 +18,10 @@ fn dia(a: i32, m: u8, d: u8) -> Data {
 }
 
 #[test]
-fn a_versao_do_esquema_e_a_11() {
-    assert_eq!(VERSAO_DO_ESQUEMA, 11);
+fn a_versao_do_esquema_e_a_12() {
+    assert_eq!(VERSAO_DO_ESQUEMA, 12);
     let s = servico();
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 11);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 12);
 }
 
 #[test]
@@ -51,6 +51,7 @@ fn enfileira_uma_ordem_nova_com_o_que_o_envio_trouxe() {
             criada_em: "2026-12-02T12:00:00Z".to_owned(),
             estado: "nova".to_owned(),
             resposta: None,
+            responde_a: None,
         }]
     );
 }
@@ -206,7 +207,7 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
         drop(Banco::abrir(&caminho).expect("abrir"));
         let c = Connection::open(&caminho).expect("c");
         c.execute_batch(
-            "DROP TRIGGER ordem_do_hub_sem_delete; DROP TABLE ordem_do_hub; PRAGMA user_version = 10;",
+            "DROP TRIGGER ordem_do_hub_sem_delete; DROP TABLE ordem_do_hub;\n         DROP TRIGGER proposta_do_hub_sem_delete; DROP TABLE proposta_do_hub;\n         PRAGMA user_version = 10;",
         )
         .expect("voltar à 10");
         c.execute(
@@ -217,7 +218,7 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
     }
     let mut s =
         PlanejamentoSqlite::novo(Banco::abrir(&caminho).expect("migrar"), Box::new(SemSaldos));
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 11);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 12);
     let acoes: i64 = s
         .banco
         .conexao()

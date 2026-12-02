@@ -10,11 +10,14 @@ use jsonschema::{Resource, Validator};
 use sbf_hub::despacho::{ACAO_DESFAZER, ACAO_NAO_PAGUEI, ACAO_PAGUEI};
 use sbf_hub::falso::{linha_de_teste, revisao_de};
 use sbf_hub::manifesto::{MANIFESTO, corpo_do_icone};
-use sbf_hub::plano::{EstadoDaLinha, PagamentoDoHub, ProvaDoHub, VisaoDoCiclo};
+use sbf_hub::plano::{
+    AplicadaDoHub, EstadoDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita,
+    PerguntaDoHub, PropostaDoHub, ProvaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+};
 use sbf_hub::resumo::evento;
 use sbf_hub::telas::{
-    Carimbo, TELA_INICIAL, id_da_tela_da_ocorrencia, tela_encerrada, tela_falta_pagar,
-    tela_ocorrencia, totais,
+    Carimbo, TELA_INICIAL, TELA_PROPOSTAS, id_da_tela_da_ocorrencia, tela_encerrada,
+    tela_falta_pagar, tela_ocorrencia, tela_propostas, telas_do_hub, totais,
 };
 use sbf_livro::Data;
 use serde_json::{Value, json};
@@ -231,4 +234,135 @@ fn o_manifesto_passa_no_esquema_e_pede_as_versoes_certas() {
     conferir(&v, &m, "manifesto");
     assert_eq!(m["minHubVersion"], "0.13.0");
     assert_eq!(m["minSdkVersion"], "0.7.1");
+}
+
+// ------------------------------------------------------------------ a Rita (F2)
+
+fn painel_cheio() -> PainelDaRita {
+    let proposta = |id: &str, desc: &str, sugerido: bool, revisar: bool| PropostaDoHub {
+        id: id.to_owned(),
+        descricao: desc.to_owned(),
+        sugeridos: if sugerido {
+            vec!["centro".to_owned()]
+        } else {
+            vec![]
+        },
+        precisa_revisar: revisar,
+        ordem: Some("paguei a digitalocean, coloca no centro LG".to_owned()),
+    };
+    PainelDaRita {
+        perguntas: vec![PerguntaDoHub {
+            id: "busca:acao-1-p1".to_owned(),
+            texto: "Qual das duas DigitalOcean você pagou?".to_owned(),
+            ordem: "paguei a digitalocean".to_owned(),
+            opcoes: vec![
+                OpcaoDoHub {
+                    id: "rec_a:2026-12".to_owned(),
+                    rotulo: "05/12 · R$ 120,00".to_owned(),
+                },
+                OpcaoDoHub {
+                    id: "rec_b:2026-12".to_owned(),
+                    rotulo: "10/12 · R$ 80,00".to_owned(),
+                },
+            ],
+        }],
+        propostas: (0..15)
+            .map(|i| {
+                proposta(
+                    &format!("prop_{i}"),
+                    "Mudar o centro para LG",
+                    i == 0,
+                    i == 1,
+                )
+            })
+            .collect(),
+        aplicadas: (0..12)
+            .map(|i| AplicadaDoHub {
+                alteracao: format!("alt_{i}"),
+                descricao: "Pagamento informado em DigitalOcean: R$ 120,00".to_owned(),
+            })
+            .collect(),
+        ordens: vec![
+            OrdemRecenteDoHub {
+                texto: "paguei a digitalocean".to_owned(),
+                situacao: SituacaoDaOrdem::Respondida,
+                mensagem: "Apliquei o pagamento e propus o centro".to_owned(),
+            },
+            OrdemRecenteDoHub {
+                texto: "paguei a luz".to_owned(),
+                situacao: SituacaoDaOrdem::Falhou,
+                mensagem:
+                    "a Rita não está configurada (sbf rita ordens chave anthropic|openrouter)"
+                        .to_owned(),
+            },
+            OrdemRecenteDoHub {
+                texto: "paguei o gás".to_owned(),
+                situacao: SituacaoDaOrdem::Aguardando,
+                mensagem: String::new(),
+            },
+        ],
+    }
+}
+
+#[test]
+fn a_tela_de_propostas_passa_no_esquema_cheia_e_vazia() {
+    let v = validador(&esquema("screen"));
+    let cheia = tela_propostas(&painel_cheio(), C);
+    assert_eq!(cheia["screenId"], TELA_PROPOSTAS);
+    conferir(&v, &cheia, "tela de propostas cheia");
+    conferir(
+        &v,
+        &tela_propostas(&PainelDaRita::default(), C),
+        "tela de propostas vazia",
+    );
+}
+
+#[test]
+fn todas_as_telas_com_a_rita_passam_no_esquema_inclusive_o_campo_de_ordem() {
+    let v = validador(&esquema("screen"));
+    let hoje = d("2026-12-01");
+    let telas = telas_do_hub(&visao(), &painel_cheio(), hoje, C);
+    assert!(telas.iter().any(|(id, _)| id == TELA_PROPOSTAS));
+    for (id, tela) in &telas {
+        conferir(&v, tela, &format!("tela {id}"));
+    }
+    let inicial = telas.last().unwrap();
+    let texto = inicial.1.to_string();
+    assert!(
+        texto.contains("\"type\":\"search\""),
+        "campo de ordem na inicial"
+    );
+    assert!(texto.contains("\"dictation\":true") && texto.contains("\"durable\":true"));
+    let detalhe = serde_json::to_string(&telas[0].1).unwrap();
+    assert!(
+        detalhe.contains("\"params\":{\"ocorrencia\":"),
+        "ordem do detalhe leva a ocorrência"
+    );
+}
+
+#[test]
+fn as_acoes_da_tela_de_propostas_cabem_nos_params_do_contrato() {
+    // Cada `action` da Tela de propostas: params escalares até 200 caracteres e no máximo 10.
+    let tela = tela_propostas(&painel_cheio(), C);
+    fn colher(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(m) => {
+                if m.get("type").and_then(Value::as_str) == Some("action") {
+                    out.push(v.clone());
+                }
+                m.values().for_each(|x| colher(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| colher(x, out)),
+            _ => {}
+        }
+    }
+    let mut acoes = Vec::new();
+    colher(&tela, &mut acoes);
+    assert!(acoes.len() >= 24, "perguntas, 12 propostas e 10 aplicadas");
+    for a in acoes {
+        assert_eq!(a["durable"], true);
+        for (_, v) in a["params"].as_object().unwrap() {
+            assert!(v.as_str().unwrap().len() <= 200);
+        }
+    }
 }

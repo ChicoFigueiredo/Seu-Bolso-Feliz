@@ -41,6 +41,17 @@ pub enum MotivoDaRecusa {
     DataFutura,
     PagamentoNaoEncontrado,
     OcorrenciaNaoEncontrada,
+    /// A proposta nasceu de uma ordem e a ocorrência já é outra (F2-CA-05): precisa de nova
+    /// revisão. Nada foi gravado.
+    PropostaDesatualizada,
+    /// Não há proposta com esse id.
+    PropostaNaoEncontrada,
+    /// A proposta já foi aprovada, descartada ou venceu.
+    PropostaJaDecidida,
+    /// Não há alteração da Rita com esse id (ou já foi desfeita).
+    AlteracaoNaoEncontrada,
+    /// O plano não conseguiu aplicar (versão de base velha, alteração que já não vale).
+    NaoAplicavel,
 }
 
 /// O resultado de uma operação do Hub.
@@ -151,7 +162,7 @@ pub fn revisao_da_ocorrencia(o: &Ocorrencia) -> String {
 /// O motivo gravado no item de Para resolver quando "Não paguei" bate numa conciliada.
 const MOTIVO_O_BANCO_DIZ_QUE_PAGOU: &str = "o banco diz que pagou";
 
-fn acao_ja_aplicada(c: &Connection, acao_id: &str) -> Resultado<Option<String>> {
+pub(super) fn acao_ja_aplicada(c: &Connection, acao_id: &str) -> Resultado<Option<String>> {
     let guardado: Option<String> = c
         .query_row(
             "SELECT resultado FROM hub_acao WHERE id = ?1",
@@ -170,7 +181,7 @@ fn acao_ja_aplicada(c: &Connection, acao_id: &str) -> Resultado<Option<String>> 
     }))
 }
 
-fn guardar_acao(
+pub(super) fn guardar_acao(
     c: &Connection,
     acao_id: &str,
     tipo: &str,
@@ -191,7 +202,7 @@ fn guardar_acao(
 }
 
 /// A ocorrência como está agora, ou `None` se não existe (ou o compromisso foi excluído).
-fn ocorrencia_atual(
+pub(super) fn ocorrencia_atual(
     c: &Connection,
     calculadora: &Calculadora,
     id: &IdOcorrencia,

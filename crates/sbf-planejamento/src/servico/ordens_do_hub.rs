@@ -66,9 +66,14 @@ pub struct OrdemDoHub {
     pub estado: String,
     /// A resposta em JSON, quando há.
     pub resposta: Option<String>,
+    /// `(id da pergunta, id da opção)`: a ordem é a resposta do usuário a uma pergunta da Rita.
+    pub responde_a: Option<(String, String)>,
 }
 
 const LIMITE_DO_TEXTO: usize = 2000;
+
+const COLUNAS: &str = "id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em,
+                    estado, resposta, responde_a_pergunta, responde_a_opcao";
 
 fn estado_valido(estado: &str) -> bool {
     !estado.is_empty()
@@ -94,6 +99,28 @@ impl PlanejamentoSqlite {
         ocorrencia: Option<&str>,
         documento_sha256: Option<&str>,
     ) -> Resultado<bool> {
+        self.inserir_ordem(
+            id,
+            origem,
+            texto,
+            dia_do_envio,
+            ocorrencia,
+            documento_sha256,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn inserir_ordem(
+        &mut self,
+        id: &str,
+        origem: OrigemDaOrdem,
+        texto: &str,
+        dia_do_envio: Data,
+        ocorrencia: Option<&str>,
+        documento_sha256: Option<&str>,
+        responde_a: Option<(&str, &str)>,
+    ) -> Resultado<bool> {
         let texto = texto.trim();
         if id.trim().is_empty() || texto.is_empty() {
             return Err(ErroDoPlanejamento::Invalida(
@@ -108,8 +135,9 @@ impl PlanejamentoSqlite {
         let agora = rfc3339(self.agora());
         let linhas = self.banco.conexao().execute(
             "INSERT OR IGNORE INTO ordem_do_hub
-               (id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em, estado)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+               (id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em, estado,
+                responde_a_pergunta, responde_a_opcao)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 id,
                 origem.codigo(),
@@ -118,7 +146,9 @@ impl PlanejamentoSqlite {
                 ocorrencia,
                 documento_sha256,
                 agora,
-                ESTADO_NOVA
+                ESTADO_NOVA,
+                responde_a.map(|r| r.0),
+                responde_a.map(|r| r.1)
             ],
         )?;
         Ok(linhas == 1)
@@ -129,13 +159,58 @@ impl PlanejamentoSqlite {
     /// # Errors
     /// Falha do SQLite ou linha com dado que o código não entende.
     pub fn ordens_do_hub_novas(&self) -> Resultado<Vec<OrdemDoHub>> {
-        let mut q = self.banco.conexao().prepare(
-            "SELECT id, origem, texto, dia_do_envio, ocorrencia, documento_sha256, criada_em,
-                    estado, resposta
-               FROM ordem_do_hub WHERE estado = ?1 ORDER BY criada_em, rowid",
-        )?;
+        self.ordens_do_hub_em(ESTADO_NOVA)
+    }
+
+    /// As ordens num estado (`nova`, `em_andamento`, `respondida`, `falhou`...), da mais antiga
+    /// para a mais nova.
+    ///
+    /// # Errors
+    /// Falha do SQLite ou linha com dado que o código não entende.
+    pub fn ordens_do_hub_em(&self, estado: &str) -> Resultado<Vec<OrdemDoHub>> {
+        self.ler_ordens(
+            &format!(
+                "SELECT {COLUNAS} FROM ordem_do_hub WHERE estado = ?1 ORDER BY criada_em, rowid"
+            ),
+            params![estado],
+        )
+    }
+
+    /// As `limite` ordens mais novas, em qualquer estado, da mais nova para a mais velha.
+    ///
+    /// # Errors
+    /// Falha do SQLite ou linha com dado que o código não entende.
+    pub fn ordens_do_hub_recentes(&self, limite: u32) -> Resultado<Vec<OrdemDoHub>> {
+        self.ler_ordens(
+            &format!(
+                "SELECT {COLUNAS} FROM ordem_do_hub ORDER BY criada_em DESC, rowid DESC LIMIT ?1"
+            ),
+            params![limite],
+        )
+    }
+
+    /// Uma ordem pelo id.
+    ///
+    /// # Errors
+    /// Falha do SQLite ou linha com dado que o código não entende.
+    pub fn ordem_do_hub(&self, id: &str) -> Resultado<Option<OrdemDoHub>> {
+        Ok(self
+            .ler_ordens(
+                &format!("SELECT {COLUNAS} FROM ordem_do_hub WHERE id = ?1"),
+                params![id],
+            )?
+            .into_iter()
+            .next())
+    }
+
+    fn ler_ordens(
+        &self,
+        sql: &str,
+        parametros: impl rusqlite::Params,
+    ) -> Resultado<Vec<OrdemDoHub>> {
+        let mut q = self.banco.conexao().prepare(sql)?;
         let linhas = q
-            .query_map(params![ESTADO_NOVA], |l| {
+            .query_map(parametros, |l| {
                 Ok((
                     l.get::<_, String>(0)?,
                     l.get::<_, String>(1)?,
@@ -146,6 +221,8 @@ impl PlanejamentoSqlite {
                     l.get::<_, String>(6)?,
                     l.get::<_, String>(7)?,
                     l.get::<_, Option<String>>(8)?,
+                    l.get::<_, Option<String>>(9)?,
+                    l.get::<_, Option<String>>(10)?,
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -162,6 +239,8 @@ impl PlanejamentoSqlite {
                     criada_em,
                     estado,
                     resposta,
+                    pergunta,
+                    opcao,
                 )| {
                     Ok(OrdemDoHub {
                         id,
@@ -175,10 +254,47 @@ impl PlanejamentoSqlite {
                         criada_em,
                         estado,
                         resposta,
+                        responde_a: pergunta.zip(opcao),
                     })
                 },
             )
             .collect()
+    }
+
+    /// Põe na fila a **resposta do usuário a uma pergunta da Rita** (spec 18, F2-H2): uma nova
+    /// ordem de origem `busca` que carrega `(id da pergunta, id da opção)`. Idempotente por `id`.
+    ///
+    /// # Errors
+    /// [`ErroDoPlanejamento::Invalida`] se o id ou o texto estão vazios; falha do SQLite.
+    pub fn enfileirar_resposta_do_hub(
+        &mut self,
+        id: &str,
+        texto: &str,
+        dia_do_envio: Data,
+        ocorrencia: Option<&str>,
+        responde_a: (&str, &str),
+    ) -> Resultado<bool> {
+        self.inserir_ordem(
+            id,
+            OrigemDaOrdem::Busca,
+            texto,
+            dia_do_envio,
+            ocorrencia,
+            None,
+            Some(responde_a),
+        )
+    }
+
+    /// Alguma ordem já responde a esta pergunta (o usuário já escolheu)?
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn pergunta_ja_respondida(&self, pergunta: &str) -> Resultado<bool> {
+        crate::banco::existe(
+            self.banco.conexao(),
+            "SELECT 1 FROM ordem_do_hub WHERE responde_a_pergunta = ?1",
+            params![pergunta],
+        )
     }
 
     /// Muda o estado de uma ordem e guarda a resposta (JSON). Quem atende a ordem (a Rita, F2)
