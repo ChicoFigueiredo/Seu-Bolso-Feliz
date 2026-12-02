@@ -21,8 +21,7 @@ use serde_json::Value;
 
 use crate::ordens::ferramentas::{
     AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
-    CompromissoAchado, EscopoDoCentro, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao,
-    PistaDoDocumento, Proposto,
+    CompromissoAchado, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao, PistaDoDocumento, Proposto,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
@@ -332,6 +331,54 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         })
     }
 
+    fn desfazer_pagamento(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        pagamento: &str,
+        hoje: Data,
+    ) -> Result<Aplicacao, String> {
+        let id = Self::id_de(ocorrencia)?;
+        let atual = self.achar(ocorrencia, hoje)?;
+        let alvo = atual
+            .pagamentos
+            .iter()
+            .find(|p| p.id == pagamento)
+            .ok_or("não achei esse pagamento entre os que valem na ocorrência")?;
+        if atual.estado == EstadoDaOcorrencia::Conciliada {
+            // O banco diz que pagou: nada se desfaz. Abre o item de Para resolver, como o "Não
+            // paguei" do Hub (a recusa é o resultado esperado; só o item importa).
+            let _ = self.plano.desfazer_pagamento_do_hub(
+                &format!("rita:{ordem_id}:desfazer:{pagamento}"),
+                &id,
+                &atual.revisao,
+                pagamento,
+                Autor::Rita,
+                hoje,
+            );
+            return Err("essa ocorrência já está conciliada: o banco diz que pagou. Nada foi desfeito; abri um item em Para resolver para o usuário decidir.".to_owned());
+        }
+        let texto = format!(
+            "Desfiz o pagamento informado de {} em {} ({}).",
+            reais(alvo.valor),
+            dia(alvo.data),
+            atual.nome
+        );
+        let recibo = self
+            .plano
+            .aplicar(
+                Alteracao::DesfazerPagamento {
+                    pagamento: pagamento.to_owned(),
+                },
+                Autor::Rita,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(Aplicacao {
+            alteracao_id: Some(recibo.alteracao_id).filter(|i| !i.is_empty()),
+            descricao: texto,
+        })
+    }
+
     fn vincular_documento(
         &mut self,
         _ordem_id: &str,
@@ -498,7 +545,6 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         ordem_id: &str,
         ocorrencia: &str,
         centro: &str,
-        escopo: EscopoDoCentro,
     ) -> Result<Proposto, String> {
         let id = Self::id_de(ocorrencia)?;
         let centro = self.centro_canonico(centro)?;
@@ -510,22 +556,9 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
         let atual = versao_vigente(&rec, id.competencia)
             .or_else(|| rec.versoes.first())
             .and_then(|v| v.centro.clone());
-        let (escopo_do_plano, onde) = match escopo {
-            EscopoDoCentro::SoAOcorrencia => (
-                Escopo::SoEsteMes(id.competencia),
-                "só esta ocorrência".to_owned(),
-            ),
-            EscopoDoCentro::DaquiParaAFrente => (
-                Escopo::DaquiEmDiante(id.competencia),
-                format!(
-                    "desta ocorrência em diante (a partir de {})",
-                    id.competencia
-                ),
-            ),
-        };
         let alt = Alteracao::Editar {
             recorrente: rec.id.clone(),
-            escopo: escopo_do_plano,
+            escopo: Escopo::SoEsteMes(id.competencia),
             mudanca: MudancaDeVersao {
                 centro: Some(Some(centro.clone())),
                 ..MudancaDeVersao::default()
@@ -533,7 +566,7 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
             versao_base: rec.versao_do_registro,
         };
         let descricao = format!(
-            "Mudar o centro de {} ({}) de {} para {centro}, {onde}.",
+            "Mudar o centro de {} ({}) de {} para {centro}, só esta ocorrência.",
             rec.nome,
             id.competencia,
             atual.as_deref().unwrap_or("sem centro"),

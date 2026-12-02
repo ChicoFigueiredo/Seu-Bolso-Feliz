@@ -23,10 +23,11 @@ use sbf_chaveiro::{Chaveiro, Segredo};
 use sbf_hub::Credenciais;
 use sbf_hub::manifesto::MANIFESTO;
 use sbf_hub::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote, AcaoDeOrdem,
-    AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, MotivoDaRecusa,
-    OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PlanoDoHub,
-    PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, SituacaoDaOrdem, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
+    AcaoDeOrdem, AcaoDeProposta, AplicadaDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
+    MotivoDaRecusa, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub,
+    PlanoDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub,
+    SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_livro::Data;
 use sbf_planejamento::{
@@ -78,8 +79,9 @@ pub fn credenciais_do_chaveiro(c: &Chaveiro) -> Option<Credenciais> {
 ///   e as suprimidas por pausa ou cancelamento; se uma delas chegasse, a dispensada (nada mais a
 ///   pagar) vira `Conciliada` e as suprimidas viram `Prevista`;
 /// - provas: só o documento do tipo comprovante entra (fatura, boleto, contrato, nota e outros não
-///   provam pagamento), e sem data ele fica de fora (não se inventa data). Cada conciliação
-///   confirmada vira a prova `extrato` com data e valor, sem o id do movimento;
+///   provam pagamento); sem data no documento vale a do vínculo. Cada conciliação confirmada vira
+///   a prova `pluggy` (movimento do Pluggy) ou `extrato` (linha de extrato), com data e valor, sem
+///   o id do movimento;
 /// - autor: sempre [`Autor::Hub`]; origem do pagamento: [`OrigemDoPagamento::Manual`].
 pub struct PlanoDoHubSqlite {
     cofre: PathBuf,
@@ -138,11 +140,60 @@ fn estado_da_linha(e: EstadoDaOcorrencia) -> EstadoDaLinha {
     }
 }
 
+/// O que a ocorrência é agora, em poucas palavras, para a proposta que precisa revisar (a Tela
+/// o mostra no lugar de mandar o usuário de volta à Rita). Sem CPF, conta nem ID do Pix.
+fn estado_atual_da_ocorrencia(atuais: &[OcorrenciaDoHub], id: Option<&str>) -> String {
+    let Some(o) = id.and_then(|id| atuais.iter().find(|o| o.id == id)) else {
+        return "a ocorrência saiu do ciclo".to_owned();
+    };
+    let situacao = if o.estado == EstadoDaOcorrencia::Conciliada {
+        "conciliada".to_owned()
+    } else if o.falta.0 > 0 {
+        format!("falta {}", sbf_hub::formato::brl(o.falta.0))
+    } else {
+        "nada a pagar".to_owned()
+    };
+    match &o.centro {
+        Some(c) => format!("{situacao}, centro {c}"),
+        None => format!("{situacao}, sem centro"),
+    }
+}
+
+/// Por quanto tempo uma pergunta da Rita aceita resposta em texto livre.
+const MINUTOS_DA_PERGUNTA_ABERTA: i64 = 30;
+
+/// Os ids das perguntas da Rita sem resposta, de ordens que entraram há menos de 30 minutos.
+fn perguntas_abertas_recentes(p: &PlanejamentoSqlite) -> Result<Vec<String>, ErroDoPlano> {
+    let mut abertas = Vec::new();
+    for o in p.ordens_do_hub_recentes(40).map_err(erro_do_plano)? {
+        if o.estado != "respondida"
+            || !p
+                .ordem_do_hub_e_recente(&o.id, MINUTOS_DA_PERGUNTA_ABERTA)
+                .map_err(erro_do_plano)?
+        {
+            continue;
+        }
+        let guardada = o
+            .resposta
+            .as_deref()
+            .map(crate::hub_ordens::ler_resposta)
+            .unwrap_or_default();
+        for q in guardada.perguntas {
+            if !p.pergunta_ja_respondida(&q.id).map_err(erro_do_plano)? {
+                abertas.push(q.id);
+            }
+        }
+    }
+    Ok(abertas)
+}
+
 fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
     let provas = o
         .provas
         .into_iter()
         .filter_map(|p| match p {
+            // Só o comprovante prova pagamento (fatura, boleto, contrato e nota não). A data é a
+            // do documento, ou a do vínculo quando ele não tinha (o plano já a põe aqui).
             ProvaDoPlano::Documento {
                 tipo: TipoDeDocumento::Comprovante,
                 data: Some(data),
@@ -153,8 +204,12 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
                 valor: None,
             }),
             ProvaDoPlano::Documento { .. } => None,
-            ProvaDoPlano::Conciliacao { data, valor } => Some(ProvaDoHub {
-                tipo: "extrato".to_owned(),
+            ProvaDoPlano::Conciliacao {
+                data,
+                valor,
+                pluggy,
+            } => Some(ProvaDoHub {
+                tipo: if pluggy { "pluggy" } else { "extrato" }.to_owned(),
                 data,
                 valor: Some(valor.0),
             }),
@@ -275,8 +330,10 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             .map(resultado_da_acao)
             .map_err(erro_do_plano)
     }
+}
 
-    fn painel_da_rita(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
+impl RitaDoHub for PlanoDoHubSqlite {
+    fn painel(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
         let p = self.abrir()?;
         let ordens = p.ordens_do_hub_recentes(40).map_err(erro_do_plano)?;
         let guardadas: Vec<(
@@ -317,6 +374,8 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             }
         }
 
+        // A visão do ciclo só é lida se alguma proposta precisa revisar (o estado atual dela).
+        let mut visao_atual: Option<Vec<OcorrenciaDoHub>> = None;
         let mut propostas = Vec::new();
         for prop in p.propostas(true).map_err(erro_do_plano)? {
             if prop.origem != sbf_rita::ordens::sqlite::ORIGEM_DA_PROPOSTA {
@@ -326,9 +385,29 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                 .iter()
                 .flat_map(|(o, r)| r.propostas.iter().map(move |x| (*o, x)))
                 .find(|(_, x)| x.id == prop.id);
-            let lote = achada
-                .filter(|(_, x)| x.natureza == NaturezaDaProposta::EmLote)
+            let exatas_da_ordem = achada
+                .filter(|(_, x)| x.natureza == NaturezaDaProposta::Exata)
                 .map(|(o, _)| o.id.clone());
+            let precisa_revisar = p
+                .proposta_precisa_revisar(&prop.id, hoje)
+                .map_err(erro_do_plano)?;
+            let estado_atual = if precisa_revisar {
+                let atuais = match &visao_atual {
+                    Some(v) => v,
+                    None => {
+                        let v = p.visao_para_o_hub(hoje).map_err(erro_do_plano)?;
+                        visao_atual
+                            .insert(v.no_ciclo.into_iter().chain(v.em_atraso_de_antes).collect())
+                    }
+                };
+                let alvo = p.proposta_do_hub(&prop.id).map_err(erro_do_plano)?;
+                Some(estado_atual_da_ocorrencia(
+                    atuais,
+                    alvo.as_ref().map(|r| r.ocorrencia.as_str()),
+                ))
+            } else {
+                None
+            };
             propostas.push(PropostaDoHub {
                 id: prop.id.clone(),
                 descricao: achada.map_or_else(
@@ -336,11 +415,10 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                     |(_, x)| x.descricao.clone(),
                 ),
                 sugeridos: achada.map(|(_, x)| x.sugeridos.clone()).unwrap_or_default(),
-                precisa_revisar: p
-                    .proposta_precisa_revisar(&prop.id, hoje)
-                    .map_err(erro_do_plano)?,
+                precisa_revisar,
                 ordem: achada.map(|(o, _)| o.texto.clone()),
-                lote,
+                exatas_da_ordem,
+                estado_atual,
             });
         }
         // A mais nova primeiro.
@@ -395,16 +473,33 @@ impl PlanoDoHub for PlanoDoHubSqlite {
     }
 
     fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        self.abrir()?
-            .enfileirar_ordem_do_hub(
-                &format!("busca:{}", a.acao_id),
+        let mut p = self.abrir()?;
+        let id = format!("busca:{}", a.acao_id);
+        // Texto livre em resposta (F2-CA-03): com UMA pergunta da Rita aberta há pouco, a ordem
+        // a carrega (o motor lê o texto e as opções como contexto); com mais de uma, não liga.
+        let abertas = perguntas_abertas_recentes(&p)?;
+        let resposta_a = match abertas.as_slice() {
+            [q] => Some(q.as_str()),
+            _ => None,
+        };
+        match resposta_a {
+            Some(pergunta) => p.enfileirar_resposta_do_hub(
+                &id,
+                &a.texto,
+                a.dia_do_envio,
+                a.ocorrencia.as_deref(),
+                (pergunta, ""),
+            ),
+            None => p.enfileirar_ordem_do_hub(
+                &id,
                 OrigemDaOrdem::Busca,
                 &a.texto,
                 a.dia_do_envio,
                 a.ocorrencia.as_deref(),
                 None,
-            )
-            .map_err(erro_do_plano)?;
+            ),
+        }
+        .map_err(erro_do_plano)?;
         // Reenvio da mesma ação: a ordem já está (ou já foi atendida); a frase é a mesma.
         Ok(ResultadoDaAcao::Aplicada {
             mensagem: String::new(),
@@ -468,20 +563,20 @@ impl PlanoDoHub for PlanoDoHubSqlite {
             .map_err(erro_do_plano)
     }
 
-    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
+    fn aprovar_exatas(&mut self, a: AcaoDeExatas) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let hoje = (self.hoje)();
         let mut plano = self.abrir()?;
-        // O lote é o conjunto de exatas que a Rita deixou nesta ordem: só o que a resposta
-        // guardada marcou como `em_lote` entra (nunca um id vindo do celular).
+        // O conjunto é o das exatas que a Rita deixou nesta ordem: só o que a resposta
+        // guardada marcou como `exata` entra (nunca um id vindo do celular).
         let propostas: Vec<String> = plano
-            .ordem_do_hub(&a.lote)
+            .ordem_do_hub(&a.ordem)
             .map_err(erro_do_plano)?
             .and_then(|o| o.resposta)
             .map(|r| crate::hub_ordens::ler_resposta(&r))
             .map(|r| {
                 r.propostas
                     .into_iter()
-                    .filter(|x| x.natureza == NaturezaDaProposta::EmLote)
+                    .filter(|x| x.natureza == NaturezaDaProposta::Exata)
                     .map(|x| x.id)
                     .collect()
             })
@@ -529,6 +624,18 @@ pub fn plano_do_hub(cofre: &Path) -> Option<Box<dyn PlanoDoHub>> {
     })
 }
 
+/// **Ponto de injeção da Rita do Hub** (Tela de propostas e as ações dela): o mesmo adaptador
+/// sobre o planejamento do cofre, entregue à parte do plano.
+#[must_use]
+pub fn rita_do_hub(cofre: &Path) -> Option<Box<dyn RitaDoHub>> {
+    cofre.is_dir().then(|| {
+        Box::new(PlanoDoHubSqlite::novo(
+            cofre.to_path_buf(),
+            Data::hoje_em_sao_paulo,
+        )) as Box<dyn RitaDoHub>
+    })
+}
+
 /// O ensaio sem rede: as Telas que a ponte publicaria hoje, na ordem de publicação (detalhes antes,
 /// inicial por último), como um vetor JSON. **Não escreve nada no cofre**: copia o banco para uma
 /// pasta temporária (0700, some ao fim), confere a versão do esquema na cópia, recusa o que pediria
@@ -573,7 +680,7 @@ fn telas_do_ensaio(cofre: &Path, hoje: Data, agora_ms: i64) -> Result<serde_json
     let plano = PlanoDoHubSqlite::novo(cofre.to_path_buf(), move || hoje)
         .com_banco_em(temporaria.path().to_path_buf());
     let visao = plano.visao(hoje).map_err(|e| e.to_string())?;
-    let painel = plano.painel_da_rita(hoje).map_err(|e| e.to_string())?;
+    let painel = plano.painel(hoje).map_err(|e| e.to_string())?;
     let telas = sbf_hub::telas::telas_do_hub(
         &visao,
         &painel,
@@ -631,6 +738,7 @@ pub fn preparo(cofre: &Path) -> PreparoDoHub {
             .ok()
             .and_then(|c| credenciais_do_chaveiro(&c)),
         plano: plano_do_hub(cofre),
+        rita: rita_do_hub(cofre),
         // As ordens à Rita (spec 18, F2): uma por vez, numa thread própria da ponte.
         ordens: cofre.is_dir().then(|| {
             Box::new(crate::hub_ordens::ProcessadorDoCofre::novo(
@@ -1067,7 +1175,7 @@ mod testes {
         assert_eq!(l.estado, EstadoDaLinha::Conciliada);
         // A prova do banco entra sem dado pessoal: só tipo, data e valor.
         assert_eq!(l.provas.len(), 1);
-        assert_eq!(l.provas[0].tipo, "extrato");
+        assert_eq!(l.provas[0].tipo, "pluggy", "o movimento é do Pluggy");
         assert_eq!(l.provas[0].valor, Some(60_000));
         let r = p
             .desfazer_pagamento(AcaoDeDesfazer {
@@ -1128,6 +1236,53 @@ mod testes {
         assert_eq!(l.provas.len(), 1, "{:?}", l.provas);
         assert_eq!(l.provas[0].tipo, "comprovante");
         assert_eq!(l.provas[0].data, d(2026, 11, 24));
+    }
+
+    #[test]
+    fn linha_de_extrato_vira_prova_extrato_e_comprovante_sem_data_leva_a_do_vinculo() {
+        use sbf_planejamento::AlvoDoDocumento;
+        let (cofre, alvo) = cofre_com_diarista();
+        let mut s = PlanejamentoSqlite::novo(
+            Banco::abrir(cofre.path().join("planejamento.sqlite")).unwrap(),
+            Box::new(SemSaldos),
+        );
+        let id = IdOcorrencia {
+            recorrente: alvo,
+            competencia: Competencia { ano: 2026, mes: 11 },
+            parcela: None,
+        };
+        s.aplicar(
+            Alteracao::Conciliar {
+                conciliacao: Conciliacao {
+                    ocorrencia: id.clone(),
+                    movimento: "mov_do_extrato_ficticio".into(),
+                    valor: Centavos(60_000),
+                    data: d(2026, 11, 24),
+                    confirmada: true,
+                },
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        s.aplicar(
+            Alteracao::VincularDocumento {
+                alvo: AlvoDoDocumento::Ocorrencia { id },
+                sha256: "aa".into(),
+                tipo_documento: TipoDeDocumento::Comprovante,
+                nome: "sem-data.pdf".into(),
+                data: None,
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        drop(s);
+        let l = a_ocorrencia(&plano(cofre.path()));
+        let tipos: Vec<&str> = l.provas.iter().map(|p| p.tipo.as_str()).collect();
+        assert!(tipos.contains(&"extrato"), "{tipos:?}");
+        assert!(
+            tipos.contains(&"comprovante"),
+            "o comprovante sem data não é descartado: {tipos:?}"
+        );
     }
 
     // ---------------------------------------------------------------- o ensaio sem rede

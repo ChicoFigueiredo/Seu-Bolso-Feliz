@@ -398,7 +398,7 @@ fn catalogo(cofre: &tempfile::TempDir) -> Catalogo {
 // ------------------------------------------------------------------ F4-CA-07, 08, 09, 12
 
 #[test]
-fn ca07_ca08_ca09_ca12_para_tras_propoe_em_lote_e_deixa_o_padrao_em_rascunho() {
+fn ca07_ca08_ca09_ca12_para_tras_propoe_as_exatas_e_deixa_o_padrao_em_rascunho() {
     let (mut p, rec, extrato) = cenario();
     let (cofre, mut padroes) = regras_do_cofre();
     let prov = roteiro_para_tras(&rec);
@@ -413,12 +413,12 @@ fn ca07_ca08_ca09_ca12_para_tras_propoe_em_lote_e_deixa_o_padrao_em_rascunho() {
     let resposta = r.resposta;
 
     // F4-CA-07: o histórico todo (agosto a setembro, fora do ciclo e do período aberto).
-    let em_lote: Vec<_> = resposta
+    let exatas: Vec<_> = resposta
         .propostas
         .iter()
-        .filter(|x| x.natureza == NaturezaDaProposta::EmLote)
+        .filter(|x| x.natureza == NaturezaDaProposta::Exata)
         .collect();
-    assert_eq!(em_lote.len(), 5, "quatro de agosto e um de setembro");
+    assert_eq!(exatas.len(), 5, "quatro de agosto e um de setembro");
     // F4-CA-08: as ambíguas (novembro) não entraram sem escolha do usuário.
     assert!(
         resposta
@@ -635,9 +635,13 @@ fn sem_gravador_de_padroes_o_rascunho_e_recusado_e_nada_vaza() {
 }
 
 #[test]
-fn a_lista_fechada_tem_as_duas_ferramentas_novas_e_nenhuma_que_ative() {
-    assert_eq!(FERRAMENTAS_DA_ORDEM.len(), 13);
-    for n in ["procurar_para_tras", "propor_conciliacoes"] {
+fn a_lista_fechada_tem_as_ferramentas_novas_e_nenhuma_que_ative() {
+    assert_eq!(FERRAMENTAS_DA_ORDEM.len(), 14);
+    for n in [
+        "procurar_para_tras",
+        "propor_conciliacoes",
+        "desfazer_pagamento",
+    ] {
         assert!(FERRAMENTAS_DA_ORDEM.contains(&n));
     }
     for proibida in [

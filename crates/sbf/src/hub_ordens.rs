@@ -24,7 +24,7 @@ use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
 use sbf_regras::catalogo::Catalogo;
 use sbf_rita::ordens::{
     CadeiaDeProvedores, DocumentoDaOrdem, ErroDaOrdem, FerramentasSqlite, NaturezaDaProposta,
-    Ordem, PadroesDoCofre, RespostaDaOrdem, processar,
+    Opcao, Ordem, PadroesDoCofre, PerguntaAberta, RespostaDaOrdem, processar,
 };
 use serde_json::{Value, json};
 
@@ -39,7 +39,9 @@ const INTERROMPIDA: &str = "a ordem foi interrompida";
 
 /// Como a resposta guardada marca a natureza de cada proposta.
 const INDIVIDUAL: &str = "individual";
-const EM_LOTE: &str = "em_lote";
+const EXATA: &str = "exata";
+/// O nome antigo, ainda lido de respostas já guardadas.
+const EM_LOTE_ANTIGO: &str = "em_lote";
 const RASCUNHO: &str = "rascunho";
 
 /// Estados da ordem na fila (além de `nova`).
@@ -120,10 +122,37 @@ impl ProcessadorDoCofre {
         Ok(())
     }
 
+    /// A pergunta da Rita de id `pergunta` (`<ordem>-pN`), como a resposta guardada da ordem de
+    /// origem a registrou.
+    fn pergunta_guardada(&self, pergunta: &str) -> Option<PerguntaAberta> {
+        let (origem, _) = pergunta.rsplit_once("-p")?;
+        let plano = self.abrir().ok()?;
+        let guardada = ler_resposta(plano.ordem_do_hub(origem).ok()??.resposta.as_deref()?);
+        guardada
+            .perguntas
+            .into_iter()
+            .find(|q| q.id == pergunta)
+            .map(|q| PerguntaAberta {
+                id: q.id,
+                texto: q.texto,
+                opcoes: q
+                    .opcoes
+                    .into_iter()
+                    .map(|(id, rotulo)| Opcao { id, rotulo })
+                    .collect(),
+            })
+    }
+
     fn montar(&self, o: &OrdemDoHub) -> Ordem {
         let mut ordem = Ordem::nova(o.id.clone(), o.texto.clone(), o.dia_do_envio);
         ordem.ocorrencia.clone_from(&o.ocorrencia);
-        ordem.responde_a.clone_from(&o.responde_a);
+        match &o.responde_a {
+            // Resposta em texto livre: a pergunta vai como contexto, sem opção escolhida.
+            Some((pergunta, opcao)) if opcao.is_empty() => {
+                ordem.pergunta_aberta = self.pergunta_guardada(pergunta);
+            }
+            outra => ordem.responde_a.clone_from(outra),
+        }
         ordem.documento = o
             .documento_sha256
             .as_deref()
@@ -132,21 +161,31 @@ impl ProcessadorDoCofre {
     }
 }
 
-/// O que o reconhecimento guardou do documento na Caixa de entrada (tipo, nome, resumo), sem CPF
-/// nem ID do Pix em claro. Sem a linha, só o hash.
+/// Os campos que nunca passam pelo mascaramento de texto porque só a máquina os usa e o motor os
+/// tira do que vai ao provedor: o ID do Pix (a chave `pix:<ID>:<ocorrência>`) e o documento
+/// (mascarado) do favorecido (para achar o CPF inteiro localmente).
+const CAMPOS_SO_LOCAIS: [&str; 2] = ["id_transacao", "documento_favorecido"];
+/// Nem entra: o código de autenticação não serve a nada local.
+const CAMPO_DESCARTADO: &str = "autenticacao";
+
+/// O que o reconhecimento sabe do documento: tipo, nome, resumo e estado na Caixa de entrada, e
+/// os campos que o padrão extraiu (valor em centavos, data, favorecido, ID do Pix...), lidos do
+/// catálogo de regras. Texto livre sai mascarado. Sem a linha da caixa, só o hash; um documento
+/// protegido ou não reconhecido chega sem campos e com o `estado` dizendo isso.
 fn documento_da_ordem(cofre: &Path, sha256: &str) -> DocumentoDaOrdem {
     let mut campos = std::collections::BTreeMap::new();
     if let Ok(c) = rusqlite::Connection::open_with_flags(
         cofre.join("inventario.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) && let Ok(linha) = c.query_row(
-        "SELECT tipo, nome, resumo FROM caixa_entrada WHERE content_hash = ?1",
+        "SELECT tipo, nome, resumo, estado FROM caixa_entrada WHERE content_hash = ?1",
         [sha256],
         |l| {
             Ok((
                 l.get::<_, Option<String>>(0)?,
                 l.get::<_, Option<String>>(1)?,
                 l.get::<_, Option<String>>(2)?,
+                l.get::<_, Option<String>>(3)?,
             ))
         },
     ) {
@@ -155,11 +194,55 @@ fn documento_da_ordem(cofre: &Path, sha256: &str) -> DocumentoDaOrdem {
                 campos.insert(chave.to_owned(), mascarar_texto(&v));
             }
         }
+        if let Some(estado) = linha.3.filter(|e| !e.trim().is_empty()) {
+            campos.insert("estado".to_owned(), estado);
+        }
     }
+    campos.extend(campos_do_padrao(cofre, sha256));
     DocumentoDaOrdem {
         sha256: sha256.to_owned(),
         campos,
     }
+}
+
+/// Os campos da execução mais recente de um padrão sobre o documento (o catálogo de regras é a
+/// fonte). Sem catálogo (ainda não existe) ou sem proposta, nada.
+fn campos_do_padrao(cofre: &Path, sha256: &str) -> std::collections::BTreeMap<String, String> {
+    use sbf_regras::Valor;
+    let mut saida = std::collections::BTreeMap::new();
+    let arquivo = cofre.join(ARQUIVO_DAS_REGRAS);
+    if !arquivo.is_file() {
+        return saida;
+    }
+    let Ok(catalogo) = Catalogo::abrir(&arquivo) else {
+        return saida;
+    };
+    let Ok(propostas) = catalogo.propostas_da_entrada(sha256) else {
+        return saida;
+    };
+    let Some(achada) = propostas
+        .iter()
+        .rev()
+        .find(|p| !p.conteudo.campos.is_empty())
+    else {
+        return saida;
+    };
+    for (nome, campo) in &achada.conteudo.campos {
+        if nome == CAMPO_DESCARTADO {
+            continue;
+        }
+        let texto = match &campo.valor {
+            Valor::Centavos(n) | Valor::Inteiro(n) => n.to_string(),
+            Valor::Data(t) | Valor::Competencia(t) => t.clone(),
+            Valor::Texto(t) if CAMPOS_SO_LOCAIS.contains(&nome.as_str()) => t.trim().to_owned(),
+            Valor::Texto(t) => mascarar_texto(t.trim()),
+            Valor::Booleano(_) => continue,
+        };
+        if !texto.is_empty() {
+            saida.insert(nome.clone(), texto);
+        }
+    }
+    saida
 }
 
 /// O JSON guardado em `ordem_do_hub.resposta` quando a ordem foi respondida.
@@ -177,7 +260,7 @@ pub fn resposta_em_json(r: &RespostaDaOrdem) -> Value {
             "sugeridos": p.sugeridos,
             "natureza": match p.natureza {
                 NaturezaDaProposta::Individual => INDIVIDUAL,
-                NaturezaDaProposta::EmLote => EM_LOTE,
+                NaturezaDaProposta::Exata => EXATA,
                 NaturezaDaProposta::RascunhoDePadrao => RASCUNHO,
             },
         })).collect::<Vec<_>>(),
@@ -270,7 +353,7 @@ pub fn ler_resposta(texto: &str) -> RespostaGuardada {
                     })
                     .unwrap_or_default(),
                 natureza: match s(p, "natureza").as_str() {
-                    EM_LOTE => NaturezaDaProposta::EmLote,
+                    EXATA | EM_LOTE_ANTIGO => NaturezaDaProposta::Exata,
                     RASCUNHO => NaturezaDaProposta::RascunhoDePadrao,
                     _ => NaturezaDaProposta::Individual,
                 },
@@ -555,6 +638,7 @@ mod testes {
         });
         let processador = ProcessadorDoCofre::novo(cofre.clone(), cadeia, || DIA);
         let plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        let rita = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
         let g = GatewayFalso::iniciar();
         let ponte = Ponte::nova();
         let parar = Arc::new(AtomicBool::new(false));
@@ -572,6 +656,7 @@ mod testes {
                 config,
                 Credenciais::novas(CLIENT_ID, SEGREDO),
                 Box::new(plano),
+                Some(Box::new(rita)),
                 None,
                 Some(Box::new(processador)),
                 &RelogioFalso::em(MEIO_DIA),
@@ -818,6 +903,11 @@ mod testes {
             1,
             "segue pendente"
         );
+        // A Tela diz como a ocorrência está agora (o que falta pagar e o centro), sem mandar o usuário
+        // de volta à Rita.
+        let tela = c.tela_propostas().to_string();
+        assert!(tela.contains("agora: nada a pagar, centro Casa"), "{tela}");
+        assert!(!tela.contains("peça de novo"), "{tela}");
     }
 
     #[test]
@@ -1040,6 +1130,300 @@ mod testes {
     }
 
     #[test]
+    fn a_nota_com_comprovante_lido_informa_o_valor_e_a_data_do_comprovante() {
+        let c = cenario_com_roteiro(
+            |oc, _| {
+                vec![
+                    chamadas(&[("buscar_compromisso", json!({"nome": "DigitalOcean"}))]),
+                    chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+                    fim("li o comprovante"),
+                ]
+            },
+            false,
+        );
+        let oc = id_dez(&c.rec);
+        let sha = "cd".repeat(32);
+        entrada_na_caixa(&c.cofre, &sha, "pronto");
+        proposta_do_comprovante(&c.cofre, &sha);
+        c.plano()
+            .enfileirar_ordem_do_hub(
+                "envio:s2",
+                OrigemDaOrdem::Envio,
+                "paguei a digitalocean",
+                DIA,
+                None,
+                Some(&sha),
+            )
+            .unwrap();
+        assert!(c.g.esperar(20_000, |_| c.ordem_guardada("envio:s2").estado
+            == "respondida"));
+        let pagos = c.pagamentos(&oc);
+        assert_eq!(pagos.len(), 1);
+        assert_eq!(pagos[0].valor, Centavos(14_000), "o valor do comprovante");
+        assert_eq!(pagos[0].data.to_string(), "2026-11-30");
+    }
+
+    #[test]
+    fn a_nota_com_comprovante_protegido_nao_informa_pagamento() {
+        let c = cenario_com_roteiro(
+            |oc, _| {
+                vec![
+                    chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+                    fim("pronto"),
+                ]
+            },
+            false,
+        );
+        let oc = id_dez(&c.rec);
+        let sha = "ef".repeat(32);
+        entrada_na_caixa(&c.cofre, &sha, "protegido");
+        c.plano()
+            .enfileirar_ordem_do_hub(
+                "envio:s3",
+                OrigemDaOrdem::Envio,
+                "paguei a digitalocean",
+                DIA,
+                None,
+                Some(&sha),
+            )
+            .unwrap();
+        assert!(c.g.esperar(20_000, |_| c.ordem_guardada("envio:s3").estado
+            == "respondida"));
+        assert!(c.pagamentos(&oc).is_empty());
+        assert!(c.g.esperar(20_000, |e| {
+            e.telas["propostas"]
+                .to_string()
+                .contains("o comprovante não foi lido")
+        }));
+    }
+
+    // ---------------------------------------------------- texto livre em resposta (F2-CA-03)
+
+    /// Deixa uma ordem respondida com uma pergunta aberta (`<ordem>-p1`, duas opções).
+    fn pergunta_aberta_em(cofre: &Path, ordem: &str) -> String {
+        let mut p = abrir_plano(cofre);
+        p.enfileirar_ordem_do_hub(
+            ordem,
+            OrigemDaOrdem::Busca,
+            "paguei a digitalocean",
+            DIA,
+            None,
+            None,
+        )
+        .unwrap();
+        let pergunta = format!("{ordem}-p1");
+        p.marcar_ordem_do_hub(
+            ordem,
+            "respondida",
+            &json!({
+                "mensagem": "Qual?",
+                "perguntas": [{
+                    "id": pergunta,
+                    "texto": "Qual DigitalOcean você pagou?",
+                    "opcoes": [
+                        {"id": "oc1", "rotulo": "vence 05/12, R$ 150,00"},
+                        {"id": "oc2", "rotulo": "vence 12/12, R$ 90,00"},
+                    ],
+                }],
+            })
+            .to_string(),
+        )
+        .unwrap();
+        pergunta
+    }
+
+    fn ordem_do_campo(texto: &str) -> sbf_hub::AcaoDeOrdem {
+        sbf_hub::AcaoDeOrdem {
+            acao_id: "livre-1".to_owned(),
+            texto: texto.to_owned(),
+            dia_do_envio: DIA,
+            ocorrencia: None,
+        }
+    }
+
+    fn cofre_vazio() -> (tempfile::TempDir, PathBuf) {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let cofre = raiz.path().join("cofre");
+        std::fs::create_dir_all(&cofre).expect("cofre");
+        drop(abrir_plano(&cofre));
+        (raiz, cofre)
+    }
+
+    #[test]
+    fn a_ordem_do_campo_com_uma_pergunta_aberta_recente_responde_a_ela() {
+        use sbf_hub::RitaDoHub;
+        let (_raiz, cofre) = cofre_vazio();
+        let pergunta = pergunta_aberta_em(&cofre, "busca:q1");
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, Some((pergunta.clone(), String::new())));
+        // A pergunta não fica mais aberta na Tela.
+        assert!(
+            abrir_plano(&cofre)
+                .pergunta_ja_respondida(&pergunta)
+                .unwrap()
+        );
+        // E o processador monta a ordem com o texto e as opções da pergunta.
+        let cadeia: FonteDaCadeia = Box::new(|| Err("sem chave".to_owned()));
+        let proc = ProcessadorDoCofre::novo(cofre.clone(), cadeia, || DIA);
+        let montada = proc.montar(&o);
+        let q = montada.pergunta_aberta.expect("a pergunta aberta");
+        assert_eq!(q.texto, "Qual DigitalOcean você pagou?");
+        assert_eq!(q.opcoes.len(), 2);
+        assert_eq!(montada.responde_a, None, "nenhuma opção foi tocada");
+    }
+
+    #[test]
+    fn com_mais_de_uma_pergunta_aberta_ou_com_a_pergunta_velha_a_ordem_nao_liga() {
+        use sbf_hub::RitaDoHub;
+        // Duas abertas.
+        let (_r1, cofre) = cofre_vazio();
+        pergunta_aberta_em(&cofre, "busca:q1");
+        pergunta_aberta_em(&cofre, "busca:q2");
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, None);
+        // Uma só, mas de duas horas atrás.
+        let (_r2, cofre) = cofre_vazio();
+        pergunta_aberta_em(&cofre, "busca:q1");
+        rusqlite::Connection::open(cofre.join("planejamento.sqlite"))
+            .unwrap()
+            .execute(
+                "UPDATE ordem_do_hub SET criada_em = '2020-01-01T00:00:00Z' WHERE id = 'busca:q1'",
+                [],
+            )
+            .unwrap();
+        let mut plano = crate::hub::PlanoDoHubSqlite::novo(cofre.clone(), || DIA);
+        plano
+            .enfileirar_ordem(ordem_do_campo("a de 12/12"))
+            .unwrap();
+        let o = abrir_plano(&cofre)
+            .ordem_do_hub("busca:livre-1")
+            .unwrap()
+            .unwrap();
+        assert_eq!(o.responde_a, None, "passou de 30 minutos");
+    }
+
+    /// Um cofre só com o inventário migrado (a caixa de entrada) e o catálogo de regras.
+    fn cofre_de_documento() -> (tempfile::TempDir, PathBuf) {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let cofre = raiz.path().join("cofre");
+        std::fs::create_dir_all(&cofre).expect("cofre");
+        let mut inv = Inventario::abrir(cofre.join("inventario.sqlite")).expect("abrir");
+        inv.migrar(raiz.path().join("copia.sqlite"))
+            .expect("migrar");
+        (raiz, cofre)
+    }
+
+    fn entrada_na_caixa(cofre: &Path, sha: &str, estado: &str) {
+        let inv = rusqlite::Connection::open(cofre.join("inventario.sqlite")).unwrap();
+        inv.execute(
+            "INSERT INTO caixa_entrada (content_hash, nome, canal, tipo, resumo, estado)
+             VALUES (?1, 'comprovante.png', 'celular', 'Comprovante Pix', 'Pix de R$ 140,00', ?2)",
+            [sha, estado],
+        )
+        .unwrap();
+    }
+
+    fn proposta_do_comprovante(cofre: &Path, sha: &str) {
+        use sbf_regras::{Campo, DeOnde, Estado, Reconhecimento, Valor};
+        let campo = |valor| Campo {
+            valor,
+            de_onde: DeOnde::Trecho { inicio: 0, fim: 1 },
+        };
+        let rec = Reconhecimento {
+            regra: "comprovante-pix-banco-exemplo".to_owned(),
+            versao: 1,
+            checksum: "x".to_owned(),
+            tipo_documental: "comprovante-pix-banco-exemplo".to_owned(),
+            estado: Estado::Ativa,
+            campos: [
+                ("valor_centavos".to_owned(), campo(Valor::Centavos(14_000))),
+                (
+                    "data".to_owned(),
+                    campo(Valor::Data("2026-11-30".to_owned())),
+                ),
+                (
+                    "favorecido".to_owned(),
+                    campo(Valor::Texto("Fulana de Tal".to_owned())),
+                ),
+                (
+                    "id_transacao".to_owned(),
+                    campo(Valor::Texto("E00000000202611301200ABCDEF123456".to_owned())),
+                ),
+            ]
+            .into(),
+            leitor: None,
+            revisar: false,
+            motivos: vec![],
+            evidencias: vec![],
+            exibir: vec![],
+            propostas: vec![],
+            identidade: None,
+            repetido_de: None,
+            chave: format!("chave-{sha}"),
+        };
+        let mut cat = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).unwrap();
+        cat.registrar_proposta(&rec, sha).unwrap();
+    }
+
+    #[test]
+    fn o_documento_da_ordem_traz_os_campos_do_comprovante_e_o_estado_da_caixa() {
+        let (_raiz, cofre) = cofre_de_documento();
+        let sha = "cd".repeat(32);
+        entrada_na_caixa(&cofre, &sha, "pronto");
+        proposta_do_comprovante(&cofre, &sha);
+        let d = documento_da_ordem(&cofre, &sha);
+        assert_eq!(
+            d.campos.get("valor_centavos").map(String::as_str),
+            Some("14000")
+        );
+        assert_eq!(d.campos.get("data").map(String::as_str), Some("2026-11-30"));
+        assert_eq!(
+            d.campos.get("favorecido").map(String::as_str),
+            Some("Fulana de Tal")
+        );
+        assert_eq!(
+            d.campos.get("id_transacao").map(String::as_str),
+            Some("E00000000202611301200ABCDEF123456"),
+            "o ID do Pix fica para a chave local; o motor não o manda ao provedor"
+        );
+        assert_eq!(d.campos.get("estado").map(String::as_str), Some("pronto"));
+        assert_eq!(
+            d.campos.get("tipo").map(String::as_str),
+            Some("Comprovante Pix")
+        );
+    }
+
+    #[test]
+    fn documento_protegido_ou_sem_padrao_chega_sem_campos_e_com_o_estado() {
+        let (_raiz, cofre) = cofre_de_documento();
+        let sha = "ef".repeat(32);
+        entrada_na_caixa(&cofre, &sha, "protegido");
+        let d = documento_da_ordem(&cofre, &sha);
+        assert_eq!(
+            d.campos.get("estado").map(String::as_str),
+            Some("protegido")
+        );
+        assert!(!d.campos.contains_key("valor_centavos"));
+        // Sem a linha na caixa: só o hash.
+        let sem_linha = documento_da_ordem(&cofre, &"00".repeat(32));
+        assert!(sem_linha.campos.is_empty());
+    }
+
+    #[test]
     fn a_ordem_que_ficou_em_andamento_volta_para_a_fila_ao_subir() {
         let c = cenario_com_roteiro(|oc, _| roteiro_da_digitalocean(oc), false);
         // Para a ponte e deixa uma ordem "em andamento" (o worker caiu no meio).
@@ -1097,7 +1481,7 @@ mod testes {
                 proposta_id: id.clone(),
                 descricao: "Conciliar o Pix de 05/12 com Diarista: R$ 200,00".to_owned(),
                 sugeridos: Vec::new(),
-                natureza: NaturezaDaProposta::EmLote,
+                natureza: NaturezaDaProposta::Exata,
             })
             .collect();
         lista.push(PropostaDaOrdem {
@@ -1148,7 +1532,7 @@ mod testes {
     }
 
     #[test]
-    fn as_exatas_do_para_tras_aparecem_juntas_e_o_lote_aprova_so_as_que_ainda_valem() {
+    fn as_exatas_do_para_tras_aparecem_juntas_e_aprovar_exatas_aprova_so_as_que_ainda_valem() {
         let c = cenario(vec![fim("ok")], true, false);
         let (propostas, recs) = semear_para_tras(&c);
         // A terceira ocorrência mudou depois de a proposta nascer.
@@ -1175,11 +1559,11 @@ mod testes {
             "o id do padrão não vai ao celular"
         );
         assert!(tela.contains("precisa revisar"), "a terceira mudou: {tela}");
-        // O botão do lote leva o id da ordem de origem, nunca ids de proposta.
-        let params = c.params_de("aprovar-lote");
-        assert_eq!(params, json!({"lote": "busca:para-tras"}));
+        // O botão das exatas leva o id da ordem de origem, nunca ids de proposta.
+        let params = c.params_de("aprovar-exatas");
+        assert_eq!(params, json!({"ordem": "busca:para-tras"}));
 
-        let r = c.agir("lt-1", "aprovar-lote", &params);
+        let r = c.agir("lt-1", "aprovar-exatas", &params);
         assert_eq!(r["ok"], true, "{r}");
         assert!(
             r["message"].as_str().unwrap().contains("2 aprovadas"),
@@ -1205,13 +1589,21 @@ mod testes {
         assert!(c.g.esperar(5000, |e| e.pendentes.is_empty()));
         std::thread::sleep(Duration::from_millis(400));
         assert_eq!(c.plano().historico(None, 100).unwrap().len(), antes);
-        // Outro id para o mesmo lote: sobrou só a desatualizada, que segue recusada.
-        let r = c.agir("lt-2", "aprovar-lote", &json!({"lote": "busca:para-tras"}));
+        // Outro id para o mesmo conjunto: sobrou só a desatualizada, que segue recusada.
+        let r = c.agir(
+            "lt-2",
+            "aprovar-exatas",
+            &json!({"ordem": "busca:para-tras"}),
+        );
         assert_eq!(r["ok"], false, "{r}");
-        // Um lote que não existe, ou o id de uma proposta no lugar do lote, não aprova nada.
-        let r = c.agir("lt-3", "aprovar-lote", &json!({"lote": "busca:nao-existe"}));
+        // Um conjunto que não existe, ou o id de uma proposta no lugar da ordem, não aprova nada.
+        let r = c.agir(
+            "lt-3",
+            "aprovar-exatas",
+            &json!({"ordem": "busca:nao-existe"}),
+        );
         assert_eq!(r["ok"], false, "{r}");
-        let r = c.agir("lt-4", "aprovar-lote", &json!({"lote": propostas[2]}));
+        let r = c.agir("lt-4", "aprovar-exatas", &json!({"ordem": propostas[2]}));
         assert_eq!(r["ok"], false, "{r}");
         assert_eq!(c.plano().propostas(true).unwrap().len(), 1);
     }

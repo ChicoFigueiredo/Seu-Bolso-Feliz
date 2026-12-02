@@ -196,11 +196,11 @@ pub struct AcaoDeProposta {
 
 /// Aprovar de uma vez as conciliações exatas de uma busca "para trás".
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AcaoDeLote {
+pub struct AcaoDeExatas {
     /// O id da ação do Gateway: a chave de idempotência do conjunto inteiro.
     pub acao_id: String,
-    /// O id do conjunto (o `lote` da proposta).
-    pub lote: String,
+    /// O id da ordem de origem do conjunto (o `exatas_da_ordem` da proposta).
+    pub ordem: String,
 }
 
 /// Desfazer uma alteração que a Rita aplicou.
@@ -248,9 +248,12 @@ pub struct PropostaDoHub {
     /// A ordem de onde veio.
     pub ordem: Option<String>,
     /// O id do conjunto das conciliações exatas do "para trás" a que ela pertence (o id da ordem
-    /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-lote`).
+    /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-exatas`).
     /// `None` = proposta que se aprova sozinha.
-    pub lote: Option<String>,
+    pub exatas_da_ordem: Option<String>,
+    /// Quando precisa revisar: o que a ocorrência é agora (falta, centro), para o usuário
+    /// decidir sem voltar à Rita. `None` = o adaptador não soube dizer.
+    pub estado_atual: Option<String>,
 }
 
 /// Um rascunho de padrão que a Rita criou. Não se aprova no celular: só a janela o ativa. A Tela
@@ -310,7 +313,7 @@ pub struct PainelDaRita {
 impl PainelDaRita {
     /// Propostas pendentes e perguntas abertas, para o item da Tela inicial.
     #[must_use]
-    pub fn pendencias(&self) -> (usize, usize) {
+    pub fn a_decidir(&self) -> (usize, usize) {
         (self.propostas.len(), self.perguntas.len())
     }
 
@@ -378,82 +381,57 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn desfazer_pagamento(&mut self, a: AcaoDeDesfazer) -> Result<ResultadoDaAcao, ErroDoPlano>;
+}
 
-    /// O que a Tela de propostas mostra (F2). O padrão é vazio: um plano sem a Rita.
+/// A Rita no Hub (F2): a Tela de propostas e as ações que ela recebe. Injetada à parte do
+/// [`PlanoDoHub`] (`Option`): sem ela a ponte atende o controle mensal e responde "o computador
+/// ainda não sabe fazer isso" às ações da Rita.
+pub trait RitaDoHub: Send {
+    /// O que a Tela de propostas mostra.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para ler.
-    fn painel_da_rita(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano> {
-        let _ = hoje;
-        Ok(PainelDaRita::default())
-    }
+    fn painel(&self, hoje: Data) -> Result<PainelDaRita, ErroDoPlano>;
 
     /// Põe a ordem do campo de busca na fila da Rita e responde na hora; nunca espera o modelo.
     /// Idempotente por [`AcaoDeOrdem::acao_id`].
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para gravar.
-    fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
+    fn enfileirar_ordem(&mut self, a: AcaoDeOrdem) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
     /// Põe na fila a resposta do usuário a uma pergunta da Rita.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para gravar.
-    fn escolher(&mut self, a: AcaoDeEscolher) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
+    fn escolher(&mut self, a: AcaoDeEscolher) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
     /// Aprova a proposta (a mesma operação do MCP `aplicar_proposta`, autor `hub`), uma vez só por
     /// id de ação; recusa se a ocorrência mudou desde que a proposta nasceu.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
-    fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
+    fn aprovar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
-    /// Aprova as propostas do conjunto `lote` (as conciliações exatas do "para trás") na mesma
-    /// operação idempotente: cada uma como em [`Self::aprovar_proposta`]; as cuja ocorrência
-    /// mudou ficam "precisa revisar" e a mensagem diz quantas.
+    /// Aprova as propostas do conjunto da `ordem` (as conciliações exatas do "para trás") na
+    /// mesma operação idempotente: cada uma como em [`Self::aprovar_proposta`]; as cuja
+    /// ocorrência mudou ficam "precisa revisar" e a mensagem diz quantas.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
-    fn aprovar_lote(&mut self, a: AcaoDeLote) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
+    fn aprovar_exatas(&mut self, a: AcaoDeExatas) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
     /// Descarta a proposta (como `recusar_proposta`), uma vez só por id de ação.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
-    fn descartar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
+    fn descartar_proposta(&mut self, a: AcaoDeProposta) -> Result<ResultadoDaAcao, ErroDoPlano>;
 
     /// Desfaz uma alteração que a Rita aplicou (autor `hub` no Desfazer), uma vez só por id de
     /// ação.
     ///
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
-    fn desfazer_da_rita(
-        &mut self,
-        a: AcaoDeDesfazerDaRita,
-    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
-        let _ = a;
-        Ok(nao_suportada())
-    }
-}
-
-fn nao_suportada() -> ResultadoDaAcao {
-    ResultadoDaAcao::Recusada {
-        motivo: MotivoDaRecusa::NaoSuportada,
-        mensagem: String::new(),
-    }
+    fn desfazer_da_rita(&mut self, a: AcaoDeDesfazerDaRita)
+    -> Result<ResultadoDaAcao, ErroDoPlano>;
 }

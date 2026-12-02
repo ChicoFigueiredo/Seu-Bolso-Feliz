@@ -311,6 +311,7 @@ pub fn processar(
         &perguntas,
         parada,
         falha.as_ref(),
+        despacho.comprovante_nao_lido,
         &mascarar(ultimo_texto.trim()),
     );
     let ultimo = provedores
@@ -344,6 +345,7 @@ fn montar_mensagem(
     perguntas: &[Pergunta],
     parada: Parada,
     falha: Option<&ErroDaOrdem>,
+    comprovante_nao_lido: bool,
     fala_do_modelo: &str,
 ) -> String {
     let mut partes: Vec<String> = Vec::new();
@@ -364,16 +366,16 @@ fn montar_mensagem(
         let itens: Vec<String> = a_aprovar
             .iter()
             .map(|p| {
-                let lote = if p.natureza == NaturezaDaProposta::EmLote {
+                let exata = if p.natureza == NaturezaDaProposta::Exata {
                     " (exata: aprova junto das outras)"
                 } else {
                     ""
                 };
                 if p.sugeridos.is_empty() {
-                    format!("- {}{lote}", p.descricao)
+                    format!("- {}{exata}", p.descricao)
                 } else {
                     format!(
-                        "- {}{lote} (sugerido por mim: {})",
+                        "- {}{exata} (sugerido por mim: {})",
                         p.descricao,
                         p.sugeridos.join(", ")
                     )
@@ -390,6 +392,12 @@ fn montar_mensagem(
                 .map(|p| p.descricao.clone())
                 .collect::<Vec<_>>()
                 .join("\n"),
+        );
+    }
+    if comprovante_nao_lido {
+        partes.push(
+            "Não informei nenhum pagamento: o comprovante não foi lido (protegido por senha, não reconhecido ou sem dados). Mande de novo, mais nítido, ou diga o valor e a data."
+                .to_owned(),
         );
     }
     for p in perguntas {

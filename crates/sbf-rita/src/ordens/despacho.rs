@@ -9,18 +9,22 @@
 
 use std::collections::BTreeMap;
 
-use sbf_planejamento::{Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, ProvaDoHub};
+use sbf_planejamento::{
+    Centavos, Data, EstadoDaOcorrencia, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub,
+};
 use sbf_regras::definicao::normalizar;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
 use crate::ordens::ferramentas::{
-    AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, EscopoDoCentro, FERRAMENTAS_DA_ORDEM,
+    AchadoParaTras, CandidatoDeMovimento, CompromissoAchado, FERRAMENTAS_DA_ORDEM,
     FerramentasDaOrdem, NovoAvulso, PERGUNTAR, PedidoDePadrao, PistaDoDocumento,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
-use crate::ordens::tipos::{Aplicada, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem};
+use crate::ordens::tipos::{
+    Aplicada, DocumentoDaOrdem, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem,
+};
 
 /// Quantos achados de cada lista a busca "para trás" mostra ao modelo.
 const MAXIMO_DE_EXATAS: usize = 40;
@@ -85,12 +89,15 @@ fn ocorrencia_json(o: &OcorrenciaDoHub) -> Value {
     })
 }
 
-fn ocorrencia_completa_json(o: &OcorrenciaDoHub) -> Value {
+fn ocorrencia_completa_json(o: &OcorrenciaDoHub, ordem_id: &str) -> Value {
+    let ordem_id = ordem_id.to_owned();
     let mut v = ocorrencia_json(o);
     v["pagamentos"] = json!(
         o.pagamentos
             .iter()
             .map(|p| json!({
+                "id": p.id,
+                "da_propria_ordem": p.ordem.as_deref() == Some(ordem_id.as_str()),
                 "valor_centavos": p.valor.0,
                 "data": p.data.to_string(),
                 "origem": p.origem.texto(),
@@ -107,7 +114,7 @@ fn ocorrencia_completa_json(o: &OcorrenciaDoHub) -> Value {
                     "nome": nome,
                     "data": data.map(|d| d.to_string()),
                 }),
-                ProvaDoHub::Conciliacao { data, valor } => json!({
+                ProvaDoHub::Conciliacao { data, valor, .. } => json!({
                     "tipo_de_prova": "conciliacao",
                     "data": data.to_string(),
                     "valor_centavos": valor.0,
@@ -162,6 +169,22 @@ pub(crate) struct Despacho<'a> {
     pub aplicadas: Vec<Aplicada>,
     pub propostas: Vec<PropostaDaOrdem>,
     pub perguntas: Vec<Pergunta>,
+    /// A ordem trouxe um comprovante que não foi lido e o modelo tentou informar pagamento: a
+    /// resposta ao usuário diz isso (F3-CA-07).
+    pub comprovante_nao_lido: bool,
+}
+
+/// O padrão de reconhecimento leu o comprovante: o documento não está protegido nem sem padrão e
+/// tem ao menos um campo extraído (`valor_centavos`, `data`, `id_transacao`, `favorecido`).
+fn documento_lido(d: &DocumentoDaOrdem) -> bool {
+    let sem_leitura = d
+        .campos
+        .get("estado")
+        .is_some_and(|e| matches!(e.as_str(), "protegido" | "nao_reconhecido"));
+    !sem_leitura
+        && ["valor_centavos", "data", "id_transacao", "favorecido"]
+            .iter()
+            .any(|c| d.campos.get(*c).is_some_and(|v| !v.trim().is_empty()))
 }
 
 impl<'a> Despacho<'a> {
@@ -176,12 +199,24 @@ impl<'a> Despacho<'a> {
             aplicadas: Vec::new(),
             propostas: Vec::new(),
             perguntas: Vec::new(),
+            comprovante_nao_lido: false,
         }
     }
 
     /// A opção que o usuário escolheu, se a ordem responde a uma pergunta.
     fn escolha(&self) -> Option<&str> {
         self.ordem.responde_a.as_ref().map(|(_, o)| o.as_str())
+    }
+
+    /// `id` é o que o usuário escolheu: o botão que ele tocou, ou uma das opções da pergunta
+    /// aberta que o texto livre dele respondeu (F2-CA-03).
+    fn escolhida(&self, id: &str) -> bool {
+        self.escolha() == Some(id)
+            || self
+                .ordem
+                .pergunta_aberta
+                .as_ref()
+                .is_some_and(|q| q.opcoes.iter().any(|o| o.id == id))
     }
 
     /// Executa uma chamada. Nome fora da lista: recusa sem tocar em nada.
@@ -199,6 +234,7 @@ impl<'a> Despacho<'a> {
             "candidatos_de_conciliacao" => self.candidatos(args),
             "procurar_para_tras" => self.procurar_para_tras(args),
             "informar_pagamento" => self.informar_pagamento(args),
+            "desfazer_pagamento" => self.desfazer_pagamento(args),
             "vincular_documento" => self.vincular_documento(args),
             "propor_conciliacao" => self.propor_conciliacao(args),
             "propor_conciliacoes" => self.propor_conciliacoes(args),
@@ -231,7 +267,7 @@ impl<'a> Despacho<'a> {
     fn ver_ocorrencia(&mut self, args: &Value) -> Result<Saida, String> {
         let id = texto_do(args, "ocorrencia")?;
         match self.ferramentas.ocorrencia(&id, self.hoje)? {
-            Some(o) => Ok(ok(&ocorrencia_completa_json(&o))),
+            Some(o) => Ok(ok(&ocorrencia_completa_json(&o, &self.ordem.id))),
             None => Err("não achei essa ocorrência no ciclo nem entre as atrasadas".to_owned()),
         }
     }
@@ -316,7 +352,7 @@ impl<'a> Despacho<'a> {
     /// Outra ocorrência aberta com o mesmo nome: a ordem não diz qual. Só passa se o usuário
     /// escolheu esta (resposta a pergunta) ou partiu dela.
     fn conferir_ambiguidade(&mut self, alvo: &str) -> Result<(), Saida> {
-        if self.escolha() == Some(alvo) || self.ordem.ocorrencia.as_deref() == Some(alvo) {
+        if self.escolhida(alvo) || self.ordem.ocorrencia.as_deref() == Some(alvo) {
             return Ok(());
         }
         let visao = self.ferramentas.ocorrencias(self.hoje).map_err(erro)?;
@@ -373,26 +409,48 @@ impl<'a> Despacho<'a> {
             .ferramentas
             .ocorrencia(&id, self.hoje)?
             .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
-        // O valor: o da chamada; senão o que o padrão tirou do comprovante da ordem (não a
-        // leitura da imagem pela Rita); senão o que falta pagar.
-        let do_documento = self
-            .ordem
-            .documento
-            .as_ref()
+        // Com comprovante na ordem: o que o padrão de reconhecimento tirou dele vale; a leitura
+        // da imagem pela Rita, não. Documento protegido, não reconhecido ou sem campos: nada
+        // se informa (F3-CA-07).
+        let do_documento = match &self.ordem.documento {
+            Some(d) if !documento_lido(d) => {
+                self.comprovante_nao_lido = true;
+                return Ok(recusa(
+                    "o comprovante não foi lido (protegido por senha, não reconhecido ou sem campos): não informe o pagamento com dado seu. Nada foi aplicado; diga ao usuário que o comprovante não foi lido.",
+                ));
+            }
+            Some(d) => Some(d),
+            None => None,
+        };
+        let valor_do_documento = do_documento
             .and_then(|d| d.campos.get("valor_centavos"))
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|v| (1..=100_000_000_000).contains(v))
             .map(Centavos);
-        let valor = match centavos_do(args, "valor_centavos")?.or(do_documento) {
+        let valor_do_modelo = centavos_do(args, "valor_centavos")?;
+        if let (Some(doc), Some(modelo)) = (valor_do_documento, valor_do_modelo)
+            && doc != modelo
+        {
+            return Ok(recusa(format!(
+                "o valor não bate com o do comprovante ({} no comprovante, {} no que você mandou). Nada foi aplicado. Chame `perguntar` com duas opções: o valor do comprovante e o valor da ordem.",
+                reais(doc),
+                reais(modelo)
+            )));
+        }
+        let valor = match valor_do_documento.or(valor_do_modelo) {
             Some(v) => v,
             None if atual.falta.0 > 0 => atual.falta,
             None => {
                 return Err("sem valor: a ocorrência não tem o que falta pagar. Não invente: chame `perguntar` e peça o valor ao usuário.".to_owned());
             }
         };
-        let quando = match args.get("data").and_then(Value::as_str) {
-            Some(d) => Data::de_iso(d).ok_or("`data` deve ser AAAA-MM-DD")?,
-            None => self.hoje,
+        let data_do_documento = do_documento
+            .and_then(|d| d.campos.get("data"))
+            .and_then(|d| Data::de_iso(d.trim()));
+        let quando = match (data_do_documento, args.get("data").and_then(Value::as_str)) {
+            (Some(d), _) => d,
+            (None, Some(d)) => Data::de_iso(d).ok_or("`data` deve ser AAAA-MM-DD")?,
+            (None, None) => self.hoje,
         };
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());
@@ -428,6 +486,105 @@ impl<'a> Despacho<'a> {
             "descricao": a.descricao,
             "aviso": "fica a conferir até o banco provar; o usuário pode desfazer",
         })))
+    }
+
+    /// Desfaz UM pagamento informado. Sozinha só o que esta ordem informou, ou o que o usuário
+    /// escolheu respondendo a uma pergunta; de outro autor, pergunta qual (as opções são os
+    /// pagamentos da ocorrência).
+    fn desfazer_pagamento(&mut self, args: &Value) -> Result<Saida, String> {
+        let id = texto_do(args, "ocorrencia")?;
+        if let Err(s) = self.conferir_ambiguidade(&id) {
+            return Ok(s);
+        }
+        let atual = self
+            .ferramentas
+            .ocorrencia(&id, self.hoje)?
+            .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
+        if atual.pagamentos.is_empty() {
+            return Err("essa ocorrência não tem pagamento informado para desfazer".to_owned());
+        }
+        let da_ordem: Vec<&PagamentoDoHub> = atual
+            .pagamentos
+            .iter()
+            .filter(|p| p.ordem.as_deref() == Some(self.ordem.id.as_str()))
+            .collect();
+        let pedido = args
+            .get("pagamento")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+        let alvo: Option<&PagamentoDoHub> = match pedido {
+            Some(p) => Some(
+                atual
+                    .pagamentos
+                    .iter()
+                    .find(|x| x.id == p)
+                    .ok_or("não achei esse pagamento entre os que valem na ocorrência (já foi desfeito, ou o `id` está errado: veja `ver_ocorrencia`)")?,
+            ),
+            None if da_ordem.len() == 1 => Some(da_ordem[0]),
+            None => None,
+        };
+        let escolhido = alvo.is_some_and(|p| self.escolhida(&p.id));
+        let permitido =
+            alvo.is_some_and(|p| p.ordem.as_deref() == Some(self.ordem.id.as_str()) || escolhido);
+        let (Some(alvo), true) = (alvo, permitido) else {
+            return Ok(self.perguntar_qual_pagamento(&atual));
+        };
+        let a = self
+            .ferramentas
+            .desfazer_pagamento(&self.ordem.id, &id, &alvo.id, self.hoje)?;
+        if let Some(alteracao_id) = &a.alteracao_id
+            && !self
+                .aplicadas
+                .iter()
+                .any(|x| &x.alteracao_id == alteracao_id)
+        {
+            self.aplicadas.push(Aplicada {
+                alteracao_id: alteracao_id.clone(),
+                descricao: a.descricao.clone(),
+            });
+        }
+        Ok(ok(&json!({
+            "aplicado": a.alteracao_id.is_some(),
+            "descricao": a.descricao,
+            "aviso": "o usuário pode desfazer o desfazer",
+        })))
+    }
+
+    /// A pergunta "qual pagamento?": uma opção por pagamento da ocorrência (id = o do
+    /// pagamento) e uma para deixar como está. Encerra a ordem.
+    fn perguntar_qual_pagamento(&mut self, o: &OcorrenciaDoHub) -> Saida {
+        let mut opcoes: Vec<Opcao> = o
+            .pagamentos
+            .iter()
+            .take(5)
+            .map(|p| Opcao {
+                id: p.id.clone(),
+                rotulo: format!(
+                    "{} em {} ({})",
+                    reais(p.valor),
+                    dia(p.data),
+                    p.origem.texto()
+                ),
+            })
+            .collect();
+        opcoes.push(Opcao {
+            id: "nenhum".to_owned(),
+            rotulo: "Deixar como está".to_owned(),
+        });
+        let numero = self.perguntas.len() + 1;
+        self.perguntas.push(Pergunta {
+            id: format!("{}-p{numero}", self.ordem.id),
+            texto: format!(
+                "Qual pagamento de {} você quer desfazer? Só desfaço sozinha o que eu mesma informei nesta ordem.",
+                o.nome
+            ),
+            opcoes,
+        });
+        ok(&json!({
+            "pergunta": "enviada",
+            "aviso": "o pagamento não é desta ordem nem foi escolhido pelo usuário: nada foi desfeito; a ordem termina aqui e o usuário escolhe pelo celular",
+        }))
     }
 
     fn vincular_documento(&mut self, args: &Value) -> Result<Saida, String> {
@@ -580,13 +737,9 @@ impl<'a> Despacho<'a> {
     fn propor_centro(&mut self, args: &Value) -> Result<Saida, String> {
         let id = texto_do(args, "ocorrencia")?;
         let centro = texto_do(args, "centro")?;
-        let escopo = match args.get("escopo").and_then(Value::as_str) {
-            None | Some("so_a_ocorrencia") => EscopoDoCentro::SoAOcorrencia,
-            Some("daqui_para_a_frente") => EscopoDoCentro::DaquiParaAFrente,
-            Some(_) => {
-                return Err("`escopo` deve ser so_a_ocorrencia ou daqui_para_a_frente".to_owned());
-            }
-        };
+        if args.get("escopo").is_some() {
+            return Err("não existe `escopo`: o centro muda só nesta ocorrência. Para valer dali em diante, o usuário edita o compromisso na janela. Nada foi proposto.".to_owned());
+        }
         if let Err(s) = self.conferir_ambiguidade(&id) {
             return Ok(s);
         }
@@ -613,9 +766,9 @@ impl<'a> Despacho<'a> {
                 recusada: false,
             });
         };
-        let p =
-            self.ferramentas
-                .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico, escopo)?;
+        let p = self
+            .ferramentas
+            .propor_mudanca_de_centro(&self.ordem.id, &id, &canonico)?;
         let sugeridos = self.sugeridos(&[("centro", Some(&canonico))]);
         Ok(self.registrar_proposta(p.proposta_id, p.descricao, sugeridos))
     }
@@ -766,7 +919,7 @@ impl<'a> Despacho<'a> {
                 recusados.push(json!({"id": alias, "erro": "id desconhecido: use os `id` de `procurar_para_tras`"}));
                 continue;
             };
-            if !exata && self.escolha() != Some(alias) {
+            if !exata && !self.escolhida(alias) {
                 recusados.push(json!({
                     "id": alias,
                     "erro": "ambígua: o usuário ainda não a escolheu. Chame `perguntar` com uma opção por débito (id = este `id`)"
@@ -779,7 +932,7 @@ impl<'a> Despacho<'a> {
             {
                 Ok(p) => {
                     let natureza = if exata {
-                        NaturezaDaProposta::EmLote
+                        NaturezaDaProposta::Exata
                     } else {
                         NaturezaDaProposta::Individual
                     };

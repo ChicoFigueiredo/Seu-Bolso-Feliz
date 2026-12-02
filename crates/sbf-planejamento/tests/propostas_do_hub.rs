@@ -518,3 +518,39 @@ fn aprovar_varias_sem_nenhuma_valida_recusa_e_nao_guarda_o_id() {
         .expect("n");
     assert_eq!(c, 0);
 }
+
+#[test]
+fn duas_propostas_de_centro_na_mesma_ocorrencia_a_segunda_precisa_revisar() {
+    let mut s = servico();
+    let rec = criar(&mut s, "Diarista");
+    let primeira = s
+        .propor(centro(&rec, "LG"), "rita", "rita:o1:centro")
+        .expect("propor 1");
+    let segunda = s
+        .propor(centro(&rec, "Samsung"), "rita", "rita:o2:centro")
+        .expect("propor 2");
+    for (p, ordem) in [(&primeira, "busca:o1"), (&segunda, "busca:o2")] {
+        s.registrar_proposta_do_hub(&p.id, Some(ordem), HOJE)
+            .expect("registrar")
+            .expect("tem ocorrência");
+    }
+    let r = s
+        .aprovar_proposta_do_hub("acao-1", &primeira.id, HOJE)
+        .expect("aprovar a primeira");
+    assert!(aplicada(&r), "{r:?}");
+    // O centro da ocorrência mudou: a segunda foi pensada sobre outro estado.
+    assert!(
+        s.proposta_precisa_revisar(&segunda.id, HOJE)
+            .expect("revisar"),
+        "a segunda proposta de centro vira precisa revisar"
+    );
+    let r = s
+        .aprovar_proposta_do_hub("acao-2", &segunda.id, HOJE)
+        .expect("aprovar a segunda");
+    assert_eq!(
+        r,
+        ResultadoDoHub::Recusada {
+            motivo: MotivoDaRecusa::PropostaDesatualizada
+        }
+    );
+}

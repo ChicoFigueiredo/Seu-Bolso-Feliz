@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use super::{PlanejamentoSqlite, banco, fotografar};
-use crate::banco::{novo_id, rfc3339};
+use crate::banco::{de_rfc3339, novo_id, rfc3339};
 use crate::escrita::aplicar_na;
 use crate::modelo::Calculadora;
 use crate::{
@@ -79,6 +79,8 @@ pub struct PagamentoDoHub {
     pub valor: Centavos,
     pub data: Data,
     pub origem: OrigemDoPagamento,
+    /// A ordem à Rita que informou este pagamento (a Rita só desfaz o que a própria ordem fez).
+    pub ordem: Option<String>,
     /// O Hub pode oferecer "Não paguei" para este pagamento. Conciliada não esconde o botão:
     /// a recusa abre o item de Para resolver e a Tela explica.
     pub desfazivel: bool,
@@ -94,8 +96,13 @@ pub enum ProvaDoHub {
         nome: String,
         data: Option<Data>,
     },
-    /// Uma conciliação confirmada: do movimento só a data e o valor.
-    Conciliacao { data: Data, valor: Centavos },
+    /// Uma conciliação confirmada: do movimento só a data, o valor e se veio do Pluggy (o id
+    /// do movimento nunca sai). O comprovante sem data entra com a data do vínculo.
+    Conciliacao {
+        data: Data,
+        valor: Centavos,
+        pluggy: bool,
+    },
 }
 
 /// Uma ocorrência de saída do ciclo (ou em atraso de antes), como o Hub a vê.
@@ -138,19 +145,23 @@ pub struct VisaoDoPlano {
 }
 
 /// A revisão de uma ocorrência: 12 hexadecimais do sha256 de previsto, vencimento, estado,
-/// soma informada e conciliado. Muda quando qualquer um deles muda; o Hub a leva na ação e o
-/// SBF recusa a ação se a ocorrência já é outra (F1-CA-14).
+/// soma informada, conciliado, centro, grupo e a versão vigente (o que as exceções de centro e
+/// de valor e as versões novas mexem). Muda quando qualquer um deles muda; o Hub a leva na ação
+/// e o SBF recusa a ação se a ocorrência já é outra (F1-CA-14, F2-CA-05).
 #[must_use]
 pub fn revisao_da_ocorrencia(o: &Ocorrencia) -> String {
     let valor = |v: Option<Centavos>| v.map_or_else(|| "-".to_owned(), |c| c.0.to_string());
     let estado = serde_json::to_string(&o.estado).unwrap_or_default();
     let texto = format!(
-        "previsto={}|vencimento={}|estado={}|informado={}|conciliado={}",
+        "previsto={}|vencimento={}|estado={}|informado={}|conciliado={}|centro={}|grupo={}|versao={}",
         valor(o.previsto),
         o.vencimento,
         estado,
         valor(o.pago_informado),
         valor(o.conciliado),
+        o.centro.as_deref().unwrap_or("-"),
+        o.grupo,
+        o.versao,
     );
     Sha256::digest(texto.as_bytes())
         .iter()
@@ -448,6 +459,7 @@ impl PlanejamentoSqlite {
                                 valor: p.valor,
                                 data: p.data,
                                 origem: p.origem,
+                                ordem: p.ordem.clone(),
                                 desfazivel: true,
                             })
                             .collect();
@@ -460,7 +472,11 @@ impl PlanejamentoSqlite {
                             .map(|d| ProvaDoHub::Documento {
                                 tipo: d.tipo,
                                 nome: d.nome,
-                                data: d.data,
+                                // Sem data no documento, vale o dia (de São Paulo) em que ele
+                                // foi ligado: a prova não se descarta por falta de data.
+                                data: d.data.or_else(|| {
+                                    de_rfc3339(&d.quando).map(Data::de_instante_em_sao_paulo)
+                                }),
                             })
                             .collect();
                         provas.extend(
@@ -472,6 +488,7 @@ impl PlanejamentoSqlite {
                                 .map(|x| ProvaDoHub::Conciliacao {
                                     data: x.data,
                                     valor: x.valor,
+                                    pluggy: x.movimento.starts_with("pluggy:"),
                                 }),
                         );
                         Ok(OcorrenciaDoHub {

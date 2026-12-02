@@ -3,7 +3,8 @@
 //! - **Lê**: ocorrências do ciclo e atrasadas, uma ocorrência com pagamentos e provas (sem
 //!   número sensível), compromisso por nome aproximado, centros, candidatos de conciliação e a
 //!   busca "para trás" (os outros Pix do favorecido no histórico todo, F4).
-//! - **Aplica** (autor `rita`, com Desfazer): informar pagamento (soma) e vincular documento.
+//! - **Aplica** (autor `rita`, com Desfazer): informar pagamento (soma), desfazer um pagamento
+//!   informado (só o da própria ordem, ou o que o usuário escolheu) e vincular documento.
 //! - **Propõe** (grava proposta no planejamento, nada vale até o usuário aprovar): conciliação
 //!   (uma ou várias, as retroativas da busca "para trás"), compromisso avulso, mudança de
 //!   centro, rascunho de padrão.
@@ -19,7 +20,7 @@ use serde_json::{Value, json};
 
 /// Os nomes das ferramentas que o provedor recebe, e só estes. É a tabela "Operações da Rita
 /// no Hub" (spec 18, D15); a ordem aqui é a ordem em que aparecem para o modelo.
-pub const FERRAMENTAS_DA_ORDEM: [&str; 13] = [
+pub const FERRAMENTAS_DA_ORDEM: [&str; 14] = [
     "listar_ocorrencias",
     "ver_ocorrencia",
     "buscar_compromisso",
@@ -27,6 +28,7 @@ pub const FERRAMENTAS_DA_ORDEM: [&str; 13] = [
     "candidatos_de_conciliacao",
     "procurar_para_tras",
     "informar_pagamento",
+    "desfazer_pagamento",
     "vincular_documento",
     "propor_conciliacao",
     "propor_conciliacoes",
@@ -147,15 +149,6 @@ pub struct PedidoDePadrao<'a> {
     pub pistas: &'a [PistaDoDocumento],
 }
 
-/// Onde a mudança de centro vale (R11 da spec 18: o padrão é só a ocorrência).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum EscopoDoCentro {
-    /// Só esta ocorrência (vira exceção do mês).
-    SoAOcorrencia,
-    /// Esta ocorrência e as seguintes (versão nova do compromisso).
-    DaquiParaAFrente,
-}
-
 /// Um compromisso avulso que a ordem pede (D20).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NovoAvulso {
@@ -223,6 +216,21 @@ pub trait FerramentasDaOrdem {
         id_do_pix: Option<&str>,
     ) -> Result<Aplicacao, String>;
 
+    /// APLICA: desfaz UM pagamento informado da ocorrência (autor `rita`, com Desfazer; os
+    /// outros ficam). Quem decide se pode (o da própria ordem, ou o que o usuário escolheu) é o
+    /// despacho. Com a ocorrência conciliada nada é desfeito: abre o item de Para resolver, como
+    /// o "Não paguei" do Hub, e devolve erro.
+    ///
+    /// # Errors
+    /// Ocorrência ou pagamento inexistente, ocorrência conciliada.
+    fn desfazer_pagamento(
+        &mut self,
+        ordem_id: &str,
+        ocorrencia: &str,
+        pagamento: &str,
+        hoje: Data,
+    ) -> Result<Aplicacao, String>;
+
     /// APLICA: vincula o documento à ocorrência (autor `rita`, com Desfazer). Se outro
     /// documento já ligado à MESMA ocorrência tem o mesmo ID do Pix (`id_do_pix`, o que o
     /// padrão extraiu do comprovante), é a mesma prova: nada é ligado de novo.
@@ -261,7 +269,8 @@ pub trait FerramentasDaOrdem {
         dia: Data,
     ) -> Result<Proposto, String>;
 
-    /// PROPÕE: mudar o centro de uma ocorrência.
+    /// PROPÕE: mudar o centro de uma ocorrência. Vale só para ela (exceção do mês): "daqui para
+    /// a frente" é edição do compromisso, na janela (R11 da spec 18).
     ///
     /// # Errors
     /// Centro inexistente, ocorrência inexistente.
@@ -270,7 +279,6 @@ pub trait FerramentasDaOrdem {
         ordem_id: &str,
         ocorrencia: &str,
         centro: &str,
-        escopo: EscopoDoCentro,
     ) -> Result<Proposto, String>;
 
     /// PROPÕE: um rascunho de padrão de reconhecimento (nunca ativa). Quem não tem catálogo
@@ -389,6 +397,17 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
             ),
         ),
         ferramenta(
+            "desfazer_pagamento",
+            "APLICA: desfaz UM pagamento informado da ocorrência (o usuário pode desfazer o desfazer). Só desfaz sozinha o pagamento que ESTA ordem informou ou o que o usuário escolheu numa pergunta; de outro, a ferramenta pergunta ao usuário qual. Ocorrência conciliada não se desfaz: o banco diz que pagou. `pagamento` é o `id` de `ver_ocorrencia`; sem ele, vale o único pagamento desta ordem.",
+            objeto(
+                &json!({
+                    "ocorrencia": ocorrencia,
+                    "pagamento": {"type": "string", "description": "O `id` do pagamento, de `ver_ocorrencia`."}
+                }),
+                &["ocorrencia"],
+            ),
+        ),
+        ferramenta(
             "vincular_documento",
             "APLICA: liga o documento que veio com a ordem à ocorrência (o usuário pode desfazer). Só existe documento quando a ordem trouxe um.",
             objeto(&json!({"ocorrencia": ocorrencia}), &["ocorrencia"]),
@@ -433,12 +452,11 @@ pub fn definicoes() -> Vec<DefinicaoDeFerramenta> {
         ),
         ferramenta(
             "propor_mudanca_de_centro",
-            "PROPÕE (nada vale até o usuário aprovar): mudar o centro de uma ocorrência. O padrão é só esta ocorrência; use `daqui_para_a_frente` só se o usuário pediu para valer dali em diante. O centro precisa existir (`listar_centros`); se não existir, pergunte.",
+            "PROPÕE (nada vale até o usuário aprovar): mudar o centro de uma ocorrência, só dela (para valer dali em diante o usuário edita o compromisso na janela). O centro precisa existir (`listar_centros`); se não existir, pergunte.",
             objeto(
                 &json!({
                     "ocorrencia": ocorrencia,
-                    "centro": {"type": "string"},
-                    "escopo": {"type": "string", "enum": ["so_a_ocorrencia", "daqui_para_a_frente"]}
+                    "centro": {"type": "string"}
                 }),
                 &["ocorrencia", "centro"],
             ),
@@ -496,7 +514,10 @@ mod testes {
     #[test]
     fn nenhuma_ferramenta_aplica_alem_de_pagamento_e_vinculo() {
         for n in FERRAMENTAS_DA_ORDEM {
-            let aplica = matches!(n, "informar_pagamento" | "vincular_documento");
+            let aplica = matches!(
+                n,
+                "informar_pagamento" | "desfazer_pagamento" | "vincular_documento"
+            );
             let propoe = n.starts_with("propor_");
             let le = matches!(
                 n,

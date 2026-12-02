@@ -1180,11 +1180,12 @@ fn visao_marca_estimativa_e_traz_provas_sem_dado_pessoal() {
     assert!(provas.contains(&ProvaDoHub::Conciliacao {
         data: data(2026, 11, 5),
         valor: Centavos(100_000),
+        pluggy: true,
     }));
     // Nada do movimento (id do banco) vaza para a visão serializada.
     let json = serde_json::to_string(&v).expect("json");
     assert!(
-        !json.contains("pluggy") && !json.contains("segredo"),
+        !json.contains("txn_") && !json.contains("segredo"),
         "{json}"
     );
 
@@ -1233,4 +1234,51 @@ fn a_revisao_da_visao_e_a_que_a_acao_do_hub_confere() {
     let rev = v.no_ciclo[0].revisao.clone();
     let r = paguei_com(&mut s, "acao-1", &o, &rev, 100, data(2026, 11, 10));
     assert!(matches!(r, ResultadoDoHub::Aplicada { .. }), "{r:?}");
+}
+
+#[test]
+fn a_prova_diz_se_o_movimento_e_do_pluggy_ou_do_extrato_e_o_comprovante_sem_data_leva_a_do_vinculo()
+{
+    let mut s = servico().com_relogio(|| 1_796_212_800); // 2026-12-02 12:00:00Z
+    let id = criar(&mut s, "Aluguel", 100_000, 16);
+    let o = oc(&id, comp(2026, 11));
+    conciliar(&mut s, &o, 60_000, "pluggy:txn_a");
+    conciliar(&mut s, &o, 40_000, "mov_do_extrato");
+    s.aplicar(
+        Alteracao::VincularDocumento {
+            alvo: AlvoDoDocumento::Ocorrencia { id: o.clone() },
+            sha256: "ab".repeat(32),
+            tipo_documento: TipoDeDocumento::Comprovante,
+            nome: "sem-data.pdf".into(),
+            data: None,
+        },
+        Autor::Usuario,
+    )
+    .expect("vincular");
+    let v = s.visao_para_o_hub(HOJE).expect("visão");
+    let provas = &v.no_ciclo[0].provas;
+    assert!(
+        provas.contains(&ProvaDoHub::Conciliacao {
+            data: data(2026, 11, 5),
+            valor: Centavos(60_000),
+            pluggy: true,
+        }),
+        "{provas:?}"
+    );
+    assert!(
+        provas.contains(&ProvaDoHub::Conciliacao {
+            data: data(2026, 11, 5),
+            valor: Centavos(40_000),
+            pluggy: false,
+        }),
+        "{provas:?}"
+    );
+    assert!(
+        provas.contains(&ProvaDoHub::Documento {
+            tipo: TipoDeDocumento::Comprovante,
+            nome: "sem-data.pdf".into(),
+            data: Some(data(2026, 12, 2)),
+        }),
+        "a data do vínculo no lugar da que faltava: {provas:?}"
+    );
 }

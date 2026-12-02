@@ -10,7 +10,7 @@
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
 
 use super::PlanejamentoSqlite;
-use crate::banco::rfc3339;
+use crate::banco::{de_rfc3339, rfc3339};
 use crate::{Data, ErroDoPlanejamento, Resultado};
 
 /// De onde veio a ordem.
@@ -283,6 +283,19 @@ impl PlanejamentoSqlite {
             None,
             Some(responde_a),
         )
+    }
+
+    /// A ordem entrou na fila há menos de `minutos` minutos (pelo relógio do plano)? Ordem que
+    /// não existe, ou com data ilegível, não é recente.
+    ///
+    /// # Errors
+    /// Falha do SQLite.
+    pub fn ordem_do_hub_e_recente(&self, id: &str, minutos: i64) -> Resultado<bool> {
+        let Some(ordem) = self.ordem_do_hub(id)? else {
+            return Ok(false);
+        };
+        Ok(de_rfc3339(&ordem.criada_em)
+            .is_some_and(|criada| self.agora() - criada < minutos.saturating_mul(60)))
     }
 
     /// Alguma ordem já responde a esta pergunta (o usuário já escolheu)?

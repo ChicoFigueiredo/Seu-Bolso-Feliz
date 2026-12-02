@@ -10,8 +10,8 @@ use sbf_livro::Data;
 use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeInformar, AcaoDeLote,
-    AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao,
+    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
+    AcaoDeOrdem, AcaoDeProposta, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao, RitaDoHub,
 };
 use crate::privacidade::mascarar_texto;
 
@@ -29,7 +29,7 @@ pub const ACAO_ESCOLHER: &str = "escolher";
 /// O `actionId` de Aprovar uma proposta da Rita.
 pub const ACAO_APROVAR: &str = "aprovar";
 /// O `actionId` de Aprovar de uma vez as conciliações exatas do "para trás".
-pub const ACAO_APROVAR_LOTE: &str = "aprovar-lote";
+pub const ACAO_APROVAR_EXATAS: &str = "aprovar-exatas";
 /// O `actionId` de Descartar uma proposta da Rita.
 pub const ACAO_DESCARTAR: &str = "descartar";
 /// O `actionId` de Desfazer o que a Rita aplicou.
@@ -137,10 +137,21 @@ fn ordem_recebida(r: ResultadoDaAcao) -> Resposta {
 
 /// Aplica uma ação do celular no plano e diz o que responder ao Gateway. `agora_ms` só entra
 /// quando a ação não traz o `createdAt` (o dia da ordem é o do envio, não o do processamento).
-pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) -> Resposta {
+///
+/// As ações da Rita (`ordem`, `escolher`, `aprovar`, `descartar`, `aprovar-exatas`,
+/// `desfazer-rita`) vão para `rita`; sem ela, o computador diz que ainda não sabe fazer isso.
+pub fn despachar(
+    plano: &mut dyn PlanoDoHub,
+    rita: Option<&mut dyn RitaDoHub>,
+    a: &AcaoRecebida,
+    agora_ms: i64,
+) -> Resposta {
     let p = &a.params;
     match a.acao.as_str() {
         ACAO_ORDEM => {
+            let Some(rita) = rita else {
+                return sem_a_rita();
+            };
             let escrito = texto(p, "query")
                 .map(|t| t.trim().to_owned())
                 .unwrap_or_default();
@@ -153,12 +164,15 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
                 dia_do_envio: dia_de(a.criada_em_ms.unwrap_or(agora_ms)),
                 ocorrencia: texto_de(p, "ocorrencia").filter(|o| !o.is_empty()),
             };
-            match plano.enfileirar_ordem(acao) {
+            match rita.enfileirar_ordem(acao) {
                 Ok(r) => ordem_recebida(r),
                 Err(_) => indisponivel(),
             }
         }
         ACAO_ESCOLHER => {
+            let Some(rita) = rita else {
+                return sem_a_rita();
+            };
             let (Some(pergunta), Some(opcao)) = (texto_de(p, "pergunta"), texto_de(p, "opcao"))
             else {
                 return pedido_invalido();
@@ -169,12 +183,15 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
                 opcao,
                 dia_do_envio: dia_de(a.criada_em_ms.unwrap_or(agora_ms)),
             };
-            match plano.escolher(acao) {
+            match rita.escolher(acao) {
                 Ok(r) => ordem_recebida(r),
                 Err(_) => indisponivel(),
             }
         }
         ACAO_APROVAR | ACAO_DESCARTAR => {
+            let Some(rita) = rita else {
+                return sem_a_rita();
+            };
             let Some(proposta) = texto_de(p, "proposta") else {
                 return pedido_invalido();
             };
@@ -183,29 +200,35 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
                 proposta,
             };
             let (resultado, padrao) = if a.acao == ACAO_APROVAR {
-                (plano.aprovar_proposta(acao), "Proposta aprovada e aplicada")
+                (rita.aprovar_proposta(acao), "Proposta aprovada e aplicada")
             } else {
-                (plano.descartar_proposta(acao), "Proposta descartada")
+                (rita.descartar_proposta(acao), "Proposta descartada")
             };
             match resultado {
                 Ok(r) => traduzir(r, padrao),
                 Err(_) => indisponivel(),
             }
         }
-        ACAO_APROVAR_LOTE => {
-            let Some(lote) = texto_de(p, "lote").filter(|l| !l.is_empty()) else {
+        ACAO_APROVAR_EXATAS => {
+            let Some(rita) = rita else {
+                return sem_a_rita();
+            };
+            let Some(ordem) = texto_de(p, "ordem").filter(|l| !l.is_empty()) else {
                 return pedido_invalido();
             };
-            let acao = AcaoDeLote {
+            let acao = AcaoDeExatas {
                 acao_id: a.id.clone(),
-                lote,
+                ordem,
             };
-            match plano.aprovar_lote(acao) {
+            match rita.aprovar_exatas(acao) {
                 Ok(r) => traduzir(r, "Propostas aprovadas e aplicadas"),
                 Err(_) => indisponivel(),
             }
         }
         ACAO_DESFAZER_RITA => {
+            let Some(rita) = rita else {
+                return sem_a_rita();
+            };
             let Some(alteracao) = texto_de(p, "alteracao") else {
                 return pedido_invalido();
             };
@@ -213,7 +236,7 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
                 acao_id: a.id.clone(),
                 alteracao,
             };
-            match plano.desfazer_da_rita(acao) {
+            match rita.desfazer_da_rita(acao) {
                 Ok(r) => traduzir(r, "Alteração desfeita"),
                 Err(_) => indisponivel(),
             }
@@ -264,6 +287,11 @@ pub fn despachar(plano: &mut dyn PlanoDoHub, a: &AcaoRecebida, agora_ms: i64) ->
     }
 }
 
+/// A ação é da Rita e esta ponte subiu sem ela.
+fn sem_a_rita() -> Resposta {
+    Resposta::nao(frase_do_motivo(MotivoDaRecusa::NaoSuportada))
+}
+
 fn indisponivel() -> Resposta {
     Resposta::nao("O computador não conseguiu aplicar agora; tente de novo mais tarde")
 }
@@ -280,6 +308,12 @@ mod testes {
 
     fn d(t: &str) -> Data {
         Data::de_iso(t).expect("data")
+    }
+
+    /// O plano falso é também a Rita (o estado é compartilhado entre os clones).
+    fn despachar(plano: &mut PlanoFalso, a: &AcaoRecebida, agora_ms: i64) -> Resposta {
+        let mut rita = plano.clone();
+        super::despachar(plano, Some(&mut rita), a, agora_ms)
     }
 
     fn plano() -> PlanoFalso {
@@ -315,12 +349,8 @@ mod testes {
     #[test]
     fn paguei_informa_o_pagamento_e_diz_o_valor() {
         let p = plano();
-        let mut usado: Box<dyn PlanoDoHub> = Box::new(p.clone());
-        let r = despachar(
-            usado.as_mut(),
-            &paguei(&p, "a1", 15_000, "2026-12-01"),
-            AGORA,
-        );
+        let mut usado = p.clone();
+        let r = despachar(&mut usado, &paguei(&p, "a1", 15_000, "2026-12-01"), AGORA);
         assert_eq!(
             r,
             Resposta {
@@ -490,7 +520,8 @@ mod testes {
                     sugeridos: vec!["centro".into()],
                     precisa_revisar: false,
                     ordem: Some("paguei a digitalocean".into()),
-                    lote: None,
+                    exatas_da_ordem: None,
+                    estado_atual: None,
                 },
                 PropostaDoHub {
                     id: "prop_b".into(),
@@ -498,7 +529,8 @@ mod testes {
                     sugeridos: vec![],
                     precisa_revisar: true,
                     ordem: None,
-                    lote: None,
+                    exatas_da_ordem: None,
+                    estado_atual: None,
                 },
             ],
             rascunhos: vec![],
@@ -671,27 +703,10 @@ mod testes {
 
     #[test]
     fn as_acoes_da_rita_num_plano_sem_a_rita_dizem_que_nao_sabem() {
-        struct SemRita(PlanoFalso);
-        impl PlanoDoHub for SemRita {
-            fn visao(&self, h: Data) -> Result<crate::plano::VisaoDoCiclo, crate::ErroDoPlano> {
-                self.0.visao(h)
-            }
-            fn informar_pagamento(
-                &mut self,
-                a: AcaoDeInformar,
-            ) -> Result<ResultadoDaAcao, crate::ErroDoPlano> {
-                self.0.informar_pagamento(a)
-            }
-            fn desfazer_pagamento(
-                &mut self,
-                a: AcaoDeDesfazer,
-            ) -> Result<ResultadoDaAcao, crate::ErroDoPlano> {
-                self.0.desfazer_pagamento(a)
-            }
-        }
-        let mut usado = SemRita(plano());
-        let r = despachar(
+        let mut usado = plano();
+        let r = super::despachar(
             &mut usado,
+            None,
             &acao("a1", "ordem", &json!({"query": "x"})),
             AGORA,
         );

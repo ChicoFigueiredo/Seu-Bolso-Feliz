@@ -25,6 +25,18 @@ pub struct Ordem {
     pub documento: Option<DocumentoDaOrdem>,
     /// `(id da pergunta, id da opção escolhida)`, quando a ordem responde a uma pergunta.
     pub responde_a: Option<(String, String)>,
+    /// A pergunta aberta da Rita a que esta ordem, escrita em texto livre, pode estar
+    /// respondendo (só quando havia UMA aberta há pouco: F2-CA-03). O motor a lê como contexto
+    /// e pode tratar o texto como resposta; as opções dela valem como "o usuário escolheu".
+    pub pergunta_aberta: Option<PerguntaAberta>,
+}
+
+/// O texto e as opções de uma pergunta da Rita que ainda espera resposta.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PerguntaAberta {
+    pub id: String,
+    pub texto: String,
+    pub opcoes: Vec<Opcao>,
 }
 
 impl Ordem {
@@ -38,6 +50,7 @@ impl Ordem {
             ocorrencia: None,
             documento: None,
             responde_a: None,
+            pergunta_aberta: None,
         }
     }
 }
@@ -77,9 +90,9 @@ pub enum NaturezaDaProposta {
     /// Uma proposta do planejamento, aprovada sozinha.
     #[default]
     Individual,
-    /// Uma das conciliações exatas de uma busca "para trás": o celular as mostra num
-    /// `checklist` que se aprova junto, com um toque.
-    EmLote,
+    /// Uma das conciliações exatas de uma busca "para trás": o celular as mostra juntas, com
+    /// uma action que aprova as exatas com um toque.
+    Exata,
     /// Um rascunho de padrão de reconhecimento. Não se aprova no celular: só quem ativa é o
     /// usuário, na janela. O celular mostra "rascunho criado; ative na janela".
     RascunhoDePadrao,
