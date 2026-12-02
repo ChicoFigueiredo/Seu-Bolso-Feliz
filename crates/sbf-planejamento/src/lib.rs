@@ -1042,6 +1042,13 @@ pub enum Alteracao {
         desde: Competencia,
         versao_base: i64,
     },
+    /// Remove por inteiro a pausa que começa em `desde` (a esvazia: fim igual ao início). Fica no
+    /// histórico, com inversa.
+    DesfazerPausa {
+        recorrente: String,
+        desde: Competencia,
+        versao_base: i64,
+    },
     Cancelar {
         recorrente: String,
         desde: Competencia,

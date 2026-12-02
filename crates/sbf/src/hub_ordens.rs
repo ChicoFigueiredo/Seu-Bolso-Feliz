@@ -2013,8 +2013,15 @@ mod testes {
             "retomar",
             &json!({"ocorrencia": dez, "revisao": rev_dez}),
         );
-        assert_eq!(c.resultado("r-0")["ok"], false);
+        let r0 = c.resultado("r-0");
+        assert_eq!(r0["ok"], false);
+        assert_eq!(
+            r0["message"],
+            "A pausa começa neste mês: use Desfazer a pausa."
+        );
         assert_eq!(c.pausas_da_digitalocean()[0].ate, None);
+        // No mês em que a pausa começa o botão é Desfazer a pausa.
+        assert!(tela_de(&c, &tela_dez).contains("\"actionId\":\"desfazer-pausa\""));
 
         // Retomar a partir de janeiro: abre o detalhe de janeiro (sob demanda) e toca em Retomar.
         let jan = format!("{}:2027-01", c.rec);
@@ -2043,5 +2050,46 @@ mod testes {
             tela_de(&c, "ciclo-2026-11").contains("\"id\":\"pausadas\""),
             "dezembro segue pausado"
         );
+    }
+
+    #[test]
+    fn desfazer_a_pausa_pelo_detalhe_remove_a_pausa_inteira_no_plano_real_e_sai_das_pausadas() {
+        let c = cenario(Vec::new(), true, false);
+        let dez = id_dez(&c.rec);
+        let (tela_dez, rev) = detalhe_e_revisao(&c, "2026-11", &dez);
+        assert!(c.g.esperar(5000, |e| e.telas.contains_key(&tela_dez)));
+        c.g.enfileirar(
+            "p-1",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": rev, "motivo": "por engano"}),
+        );
+        assert_eq!(c.resultado("p-1")["ok"], true);
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", true));
+        let (_, rev2) = detalhe_e_revisao(&c, "2026-11", &dez);
+        c.g.enfileirar(
+            "d-1",
+            &tela_dez,
+            "desfazer-pausa",
+            &json!({"ocorrencia": dez, "revisao": rev2}),
+        );
+        assert_eq!(
+            c.resultado("d-1"),
+            json!({"ok": true, "message": "Pausa de 12/2026 desfeita."})
+        );
+        assert!(c.card_tem("ciclo-2026-11", "\"id\":\"pausadas\"", false));
+        assert!(c.card_tem("ciclo-2026-12", "\"id\":\"pausadas\"", false));
+        // A pausa vazia fica no histórico (com Desfazer na janela) e já não suprime nada.
+        let historico = c.plano().historico(Some(&c.rec), 10).unwrap();
+        assert!(historico.iter().filter(|e| e.autor == Autor::Hub).count() >= 2);
+        // Outra pausa no mesmo lugar volta a valer.
+        let (_, rev3) = detalhe_e_revisao(&c, "2026-11", &dez);
+        c.g.enfileirar(
+            "p-2",
+            &tela_dez,
+            "pausar",
+            &json!({"ocorrencia": dez, "revisao": rev3, "motivo": "de novo"}),
+        );
+        assert_eq!(c.resultado("p-2")["ok"], true);
     }
 }

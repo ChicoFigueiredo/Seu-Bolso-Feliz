@@ -15,7 +15,7 @@ use sha2::{Digest, Sha256};
 
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
-use crate::despacho::{ACAO_PAGUEI_MARCADOS, ACAO_PAUSAR, ACAO_RETOMAR};
+use crate::despacho::{ACAO_DESFAZER_PAUSA, ACAO_PAGUEI_MARCADOS, ACAO_PAUSAR, ACAO_RETOMAR};
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
     EntradasDoHub, ErroDoPlano, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, PagamentoDoHub,
@@ -936,9 +936,11 @@ fn formulario_paguei(l: &LinhaDoHub, hoje: Data) -> Value {
     })
 }
 
-/// "Pausar daqui para frente" vale para a ocorrência que não está paga nem pausada nem conciliada.
+/// "Pausar daqui para frente" vale para a ocorrência sem pagamento e que não está pausada.
 fn pode_pausar(l: &LinhaDoHub) -> bool {
-    !esta_paga(l) && !matches!(l.estado, EstadoDaLinha::Pausada | EstadoDaLinha::Conciliada)
+    // Com algum pagamento (paga, a conferir, parcial ou conciliada) o plano recusa: a pausa é do
+    // mês seguinte em diante.
+    l.estado != EstadoDaLinha::Pausada && l.informado == 0 && l.conciliado == 0
 }
 
 /// O formulário "Pausar daqui para frente": motivo opcional e uma confirmação. É decisão direta do
@@ -955,6 +957,20 @@ fn formulario_pausar(l: &LinhaDoHub) -> Value {
         "fields": [
             {"name": "motivo", "label": "Motivo", "kind": "text", "required": false, "maxLength": 200},
         ],
+    })
+}
+
+/// O botão "Desfazer a pausa" de uma ocorrência cuja pausa começa no mês dela.
+fn acao_de_desfazer_pausa(l: &LinhaDoHub) -> Value {
+    json!({
+        "type": "action",
+        "id": format!("desfazer-pausa-{}", curto(&l.id)),
+        "actionId": ACAO_DESFAZER_PAUSA,
+        "label": "Desfazer a pausa",
+        "style": "secondary",
+        "durable": true,
+        "confirm": "Desfazer a pausa? O compromisso volta a gerar o que pagar a partir deste mês.",
+        "params": {"ocorrencia": l.id, "revisao": l.revisao},
     })
 }
 
@@ -1014,13 +1030,21 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
             "type": "metric", "id": "falta", "label": "Falta pagar: sem valor definido",
             "value": 0, "caption": "Informe o valor ao registrar o pagamento",
         })
+    } else if l.estado == EstadoDaLinha::Pausada {
+        // Pausada não está paga: nada de faixa de "ok" nem de barra. O texto da pausa diz o estado.
+        json!({
+            "type": "metric", "id": "falta", "label": "Falta pagar",
+            "value": 0, "unit": "R$", "caption": "pausada: fica o previsto e o a pagar é zero",
+        })
     } else {
         json!({
             "type": "metric", "id": "falta", "label": "Falta pagar",
             "value": reais(l.falta), "unit": "R$", "band": band,
         })
     };
-    if let Some(p) = l.previsto.filter(|p| *p > 0) {
+    if let Some(p) = l.previsto.filter(|p| *p > 0)
+        && l.estado != EstadoDaLinha::Pausada
+    {
         metrica["max"] = json!(reais(p));
     }
     let mut componentes = vec![json!({"type": "text", "id": "resumo", "text": resumo})];
@@ -1079,8 +1103,12 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
     if pode_pausar(l) {
         componentes.push(formulario_pausar(l));
     }
-    if l.pausa.as_ref().is_some_and(|p| p.pode_retomar) {
-        componentes.push(acao_de_retomar(l));
+    if let Some(p) = &l.pausa {
+        componentes.push(if p.comeca_neste_mes {
+            acao_de_desfazer_pausa(l)
+        } else {
+            acao_de_retomar(l)
+        });
     }
     let mut ordem = campo_de_ordem(Some(&l.id));
     // A ordem leva o ciclo da ocorrência: a Rita lista o ciclo dela, também o de um card antigo.
@@ -2236,7 +2264,11 @@ mod testes {
         assert_eq!(tela["screenId"], det("oc9"));
         assert_eq!(tela["title"], "Diarista");
         let forms = componentes_de(&tela, "form");
-        assert_eq!(forms.len(), 2, "o Paguei e o Pausar");
+        assert_eq!(
+            forms.len(),
+            1,
+            "com pagamento só o Paguei: o Pausar não vale"
+        );
         let f = forms[0];
         assert_eq!(f["actionId"], "paguei");
         assert_eq!(f["durable"], true);
@@ -3282,31 +3314,70 @@ mod testes {
         }
     }
 
+    fn botoes_de<'a>(tela: &'a Value, acao: &str) -> Vec<&'a Value> {
+        componentes_de(tela, "action")
+            .into_iter()
+            .filter(|a| a["actionId"] == acao)
+            .collect()
+    }
+
     #[test]
-    fn a_pausada_oferece_retomar_a_partir_deste_mes_so_se_o_plano_aceita() {
+    fn a_pausada_oferece_retomar_nos_meses_seguintes_e_desfazer_a_pausa_no_mes_em_que_ela_comeca() {
         let mut l = pausada_de_teste("q", "Luz", d("2026-12-04"), 10_000, "08/2026", "x");
         let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
-        let botoes: Vec<&Value> = componentes_de(&tela, "action")
-            .into_iter()
-            .filter(|a| a["actionId"] == "retomar")
-            .collect();
-        assert_eq!(botoes.len(), 1);
-        assert_eq!(botoes[0]["label"], "Retomar a partir deste mês");
-        assert_eq!(botoes[0]["durable"], true);
+        let retomar = botoes_de(&tela, "retomar");
+        assert_eq!(retomar.len(), 1);
+        assert_eq!(retomar[0]["label"], "Retomar a partir deste mês");
+        assert_eq!(retomar[0]["durable"], true);
         assert_eq!(
-            botoes[0]["params"],
+            retomar[0]["params"],
             json!({"ocorrencia": "q", "revisao": l.revisao})
         );
+        assert!(botoes_de(&tela, "desfazer-pausa").is_empty());
         // O Paguei continua e Pausar não.
         assert_eq!(forms_de(&tela, "paguei").len(), 1);
         assert!(forms_de(&tela, "pausar").is_empty());
-        // No mês em que a pausa começa, o plano não retoma: sem botão.
-        l.pausa.as_mut().unwrap().pode_retomar = false;
+        // No mês em que a pausa começa, o botão vira "Desfazer a pausa" (remove a pausa inteira).
+        l.pausa.as_mut().unwrap().comeca_neste_mes = true;
         let tela = tela_ocorrencia(&l, d("2026-12-01"), C);
+        assert!(botoes_de(&tela, "retomar").is_empty());
+        let desfazer = botoes_de(&tela, "desfazer-pausa");
+        assert_eq!(desfazer.len(), 1);
+        assert_eq!(desfazer[0]["label"], "Desfazer a pausa");
+        assert_eq!(desfazer[0]["durable"], true);
+        assert_eq!(
+            desfazer[0]["params"],
+            json!({"ocorrencia": "q", "revisao": l.revisao})
+        );
+    }
+
+    #[test]
+    fn parcial_ou_com_pagamento_nao_oferece_pausar_e_a_pausada_nao_tem_faixa_de_pago() {
+        let mut parcial = linha_de_teste("a", "Luz", d("2026-12-04"), 10_000);
+        parcial.estado = EstadoDaLinha::Parcial;
+        parcial.informado = 4_000;
+        parcial.falta = 6_000;
+        assert!(forms_de(&tela_ocorrencia(&parcial, d("2026-12-01"), C), "pausar").is_empty());
+        let mut a_conferir = linha_de_teste("b", "Luz", d("2026-12-04"), 10_000);
+        a_conferir.conciliado = 3_000;
+        assert!(forms_de(&tela_ocorrencia(&a_conferir, d("2026-12-01"), C), "pausar").is_empty());
+
+        let pausada = pausada_de_teste("q", "Luz", d("2026-12-04"), 10_000, "08/2026", "viagem");
+        let tela = tela_ocorrencia(&pausada, d("2026-12-01"), C);
+        let metrica = tela["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "metric")
+            .unwrap();
         assert!(
-            componentes_de(&tela, "action")
-                .iter()
-                .all(|a| a["actionId"] != "retomar")
+            metrica.get("band").is_none(),
+            "sem faixa de pago: {metrica}"
+        );
+        assert!(metrica.get("max").is_none(), "sem barra: {metrica}");
+        assert_eq!(
+            texto_de(&tela, "pausa").as_deref(),
+            Some("Pausada desde 08/2026 — viagem")
         );
     }
 

@@ -15,8 +15,8 @@ use serde_json::json;
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
 use crate::despacho::{
-    ACAO_ABRIR_TELA, ACAO_ESCOLHER, ACAO_ORDEM, ACAO_PAUSAR, ACAO_RETOMAR, Resposta, despachar,
-    indisponivel,
+    ACAO_ABRIR_TELA, ACAO_DESFAZER_PAUSA, ACAO_ESCOLHER, ACAO_ORDEM, ACAO_PAUSAR, ACAO_RETOMAR,
+    Resposta, despachar, indisponivel,
 };
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
@@ -1132,8 +1132,10 @@ impl Laco<'_> {
         }
         // Pausar e retomar valem "daqui para frente": todos os cards publicados do ciclo da
         // ocorrência em diante mudam (as ocorrências de cada um entram ou saem das Pausadas).
-        if matches!(a.acao.as_str(), ACAO_PAUSAR | ACAO_RETOMAR)
-            && let Some(desde) = ciclos.iter().map(ordem_do_ciclo).min()
+        if matches!(
+            a.acao.as_str(),
+            ACAO_PAUSAR | ACAO_RETOMAR | ACAO_DESFAZER_PAUSA
+        ) && let Some(desde) = ciclos.iter().map(ordem_do_ciclo).min()
         {
             ciclos.extend(self.janela.range(desde..).map(|(_, c)| *c));
         }

@@ -108,6 +108,11 @@ pub(crate) fn aplicar_na(
             desde,
             versao_base,
         } => retomar(c, recorrente, *desde, *versao_base)?,
+        Alteracao::DesfazerPausa {
+            recorrente,
+            desde,
+            versao_base,
+        } => desfazer_pausa(c, recorrente, *desde, *versao_base)?,
         Alteracao::Cancelar {
             recorrente,
             desde,
@@ -965,6 +970,43 @@ fn retomar(c: &Connection, id: &str, desde: Competencia, base: i64) -> Resultado
         alvo: id.to_owned(),
         recorrente: Some(id.to_owned()),
         resumo: format!("Retomou em {desde}."),
+        versao_nova,
+        grava_historico: true,
+        inversa: Some(Inversa::AjustarPausa {
+            recorrente: id.to_owned(),
+            pausa,
+            ate: ate_antes,
+        }),
+    })
+}
+
+fn desfazer_pausa(c: &Connection, id: &str, desde: Competencia, base: i64) -> Resultado<Feito> {
+    carregar_com_base(c, id, base)?;
+    let pausa: Option<(String, Option<String>)> = c
+        .query_row(
+            "SELECT id, ate FROM pausas
+             WHERE recorrente_id = ?1 AND desde = ?2 AND (ate IS NULL OR ate > ?2)
+             ORDER BY rowid DESC LIMIT 1",
+            params![id, desde.to_string()],
+            |l| Ok((l.get(0)?, l.get(1)?)),
+        )
+        .optional()?;
+    let Some((pausa, ate_antes)) = pausa else {
+        return invalida("não há pausa que comece nesta competência");
+    };
+    let ate_antes = ate_antes
+        .as_deref()
+        .map(banco::ler_competencia)
+        .transpose()?;
+    c.execute(
+        "UPDATE pausas SET ate = ?2 WHERE id = ?1",
+        params![pausa, desde.to_string()],
+    )?;
+    let versao_nova = subir_versao(c, id)?;
+    Ok(Feito {
+        alvo: id.to_owned(),
+        recorrente: Some(id.to_owned()),
+        resumo: format!("Desfez a pausa de {desde}."),
         versao_nova,
         grava_historico: true,
         inversa: Some(Inversa::AjustarPausa {

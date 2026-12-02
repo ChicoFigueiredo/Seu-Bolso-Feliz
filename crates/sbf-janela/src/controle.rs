@@ -1596,6 +1596,13 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
                 competencia_texto(*desde)
             )
         }
+        Alteracao::DesfazerPausa {
+            recorrente, desde, ..
+        } => format!(
+            "Desfazer a pausa de \u{201c}{}\u{201d} de {}.",
+            nome(recorrente),
+            competencia_texto(*desde)
+        ),
         Alteracao::Cancelar {
             recorrente,
             desde,

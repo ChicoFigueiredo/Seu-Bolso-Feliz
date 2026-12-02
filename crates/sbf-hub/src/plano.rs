@@ -77,9 +77,9 @@ pub struct PausaDaLinha {
     pub ate: Option<String>,
     /// O motivo que o usuário deu (texto livre: a Tela o mascara).
     pub motivo: String,
-    /// "Retomar a partir deste mês" vale: a pausa começou antes do mês da ocorrência (o plano
-    /// só retoma depois do começo de uma pausa).
-    pub pode_retomar: bool,
+    /// A pausa começa no mês desta ocorrência: o botão é "Desfazer a pausa" (remove a pausa
+    /// inteira); nos meses seguintes ao começo é "Retomar a partir deste mês".
+    pub comeca_neste_mes: bool,
 }
 
 /// Uma ocorrência como a Tela a mostra.
@@ -234,6 +234,19 @@ pub struct AcaoDePausar {
 /// "Retomar a partir deste mês": encerra a pausa que cobre a ocorrência, a partir do mês dela.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AcaoDeRetomar {
+    /// O id da ação do Gateway: a chave de idempotência.
+    pub acao_id: String,
+    /// A ocorrência pausada de onde o usuário tocou.
+    pub ocorrencia: String,
+    /// A revisão que a Tela mostrava.
+    pub revisao: String,
+    /// O "hoje" do pedido (o dia de São Paulo, injetado).
+    pub hoje: Data,
+}
+
+/// "Desfazer a pausa": remove por inteiro a pausa que começa no mês da ocorrência.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeDesfazerPausa {
     /// O id da ação do Gateway: a chave de idempotência.
     pub acao_id: String,
     /// A ocorrência pausada de onde o usuário tocou.
@@ -537,6 +550,18 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn pausar(&mut self, a: AcaoDePausar) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
+
+    /// Remove a pausa que começa no mês da ocorrência (mesmas garantias).
+    ///
+    /// # Errors
+    /// [`ErroDoPlano`] se não deu para avaliar.
+    fn desfazer_pausa(&mut self, a: AcaoDeDesfazerPausa) -> Result<ResultadoDaAcao, ErroDoPlano> {
         let _ = a;
         Ok(ResultadoDaAcao::Recusada {
             motivo: MotivoDaRecusa::NaoSuportada,

@@ -11,11 +11,11 @@ use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar,
-    AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar,
-    EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa,
-    NaturezaDaLinha, PagamentoDoHub, PainelDaRita, PausaDaLinha, PlanoDoHub, PropostaDoHub,
-    ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
+    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas,
+    AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta,
+    AcaoDeRetomar, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub,
+    MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita, PausaDaLinha, PlanoDoHub,
+    PropostaDoHub, ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
 };
 use crate::telas::ciclo_a;
 
@@ -74,7 +74,7 @@ pub fn pausada_de_teste(
         desde: desde.to_owned(),
         ate: None,
         motivo: motivo.to_owned(),
-        pode_retomar: true,
+        comeca_neste_mes: false,
     });
     l.revisao = revisao_de(&l);
     l
@@ -452,12 +452,46 @@ impl PlanoDoHub for PlanoFalso {
                 } else {
                     a.motivo.trim().to_owned()
                 },
-                pode_retomar: false,
+                comeca_neste_mes: true,
             });
             l.revisao = revisao_de(l);
             ResultadoDaAcao::Aplicada {
                 mensagem: format!(
                     "Pausado a partir de {:02}/{:04}.",
+                    l.vencimento.mes, l.vencimento.ano
+                ),
+            }
+        };
+        if matches!(resultado, ResultadoDaAcao::Aplicada { .. }) {
+            d.efeitos += 1;
+        }
+        d.aplicadas.insert(a.acao_id, resultado.clone());
+        Ok(resultado)
+    }
+
+    fn desfazer_pausa(&mut self, a: AcaoDeDesfazerPausa) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if d.indisponivel {
+            return Err(ErroDoPlano::Indisponivel);
+        }
+        if let Some(r) = d.aplicadas.get(&a.acao_id) {
+            return Ok(ja_aplicada(r));
+        }
+        let Some(l) = achar(&mut d, &a.ocorrencia) else {
+            return Ok(recusa(MotivoDaRecusa::OcorrenciaNaoEncontrada));
+        };
+        let resultado = if l.revisao != a.revisao {
+            recusa(MotivoDaRecusa::OcorrenciaMudou)
+        } else if l.pausa.as_ref().is_none_or(|p| !p.comeca_neste_mes) {
+            recusa(MotivoDaRecusa::NaoAplicavel)
+        } else {
+            l.estado = EstadoDaLinha::Prevista;
+            l.falta = l.previsto.unwrap_or(0);
+            l.pausa = None;
+            l.revisao = revisao_de(l);
+            ResultadoDaAcao::Aplicada {
+                mensagem: format!(
+                    "Pausa de {:02}/{:04} desfeita.",
                     l.vencimento.mes, l.vencimento.ano
                 ),
             }

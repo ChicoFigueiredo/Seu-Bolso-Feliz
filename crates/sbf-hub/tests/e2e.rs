@@ -1270,7 +1270,7 @@ fn abrir_tela_publica_o_detalhe_de_uma_pausada_de_outro_ciclo() {
 }
 
 #[test]
-fn pausar_daqui_para_frente_aplica_uma_vez_republica_o_card_e_retomar_volta() {
+fn pausar_daqui_para_frente_aplica_uma_vez_republica_o_card_e_desfazer_a_pausa_volta() {
     let c = Cenario::iniciar(MEIO_DIA);
     c.esperar_tudo();
     let oc = c.plano.linha("oc1").unwrap();
@@ -1330,19 +1330,25 @@ fn pausar_daqui_para_frente_aplica_uma_vez_republica_o_card_e_retomar_volta() {
     std::thread::sleep(std::time::Duration::from_millis(200));
     assert_eq!(c.plano.efeitos(), 1);
 
-    // Retomar: volta para o Falta pagar e sai das Pausadas.
+    // A pausa começa nesta ocorrência: o botão é "Desfazer a pausa", não "Retomar".
+    assert!(
+        detalhe.contains("\"actionId\":\"desfazer-pausa\""),
+        "{detalhe}"
+    );
+    assert!(!detalhe.contains("\"actionId\":\"retomar\""));
+    // Desfazer a pausa: volta para o Falta pagar e sai das Pausadas.
     let pausada = c.plano.linha("oc1").unwrap();
     c.relogio.avancar(5_000);
     c.g.enfileirar(
-        "retoma-1",
+        "desfaz-1",
         &tela_id,
-        "retomar",
+        "desfazer-pausa",
         &json!({"ocorrencia": "oc1", "revisao": pausada.revisao}),
     );
-    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("retoma-1")));
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("desfaz-1")));
     assert_eq!(
-        c.g.resultado("retoma-1").unwrap(),
-        json!({"ok": true, "message": "Retomado a partir de 12/2026."})
+        c.g.resultado("desfaz-1").unwrap(),
+        json!({"ok": true, "message": "Pausa de 12/2026 desfeita."})
     );
     assert!(
         c.g.esperar(3000, |e| e
