@@ -1,12 +1,7 @@
-//! O que a ponte publica passa nos JSON Schemas do SDK (cópia 0.7.1 em `tests/esquemas/`): o card
-//! de ciclo, a Tela de detalhe (com `form`, `list.items[].screenId` e `durable`), o corpo de
-//! resultado de ação, o alerta do resumo, o ícone e o manifesto.
-//!
-//! **PROVISÓRIO até o SDK 0.8 sair.** O card usa o que o contrato 0.8 acrescenta (`group.order`,
-//! `home`, `edge`, `extend`, `section.collapsed/summary`, seção e checklist dentro de seção) e o
-//! manifesto, `homeGroup` e `onDemand`. `esquema_de_tela()` e `esquema_do_manifesto()` aplicam
-//! esses acréscimos, tal como o contrato os descreve, sobre a cópia 0.7.1. Quando o SDK 0.8 sair,
-//! copie os schemas novos para `tests/esquemas/` e apague os dois remendos.
+//! O que a ponte publica passa nos JSON Schemas do SDK (cópia 0.8.0 em `tests/esquemas/`): o card
+//! de ciclo (com `group.order/home/edge/extend`, `section.collapsed/summary`, seção e checklist
+//! dentro de seção), a Tela de detalhe (com `form`, `list.items[].screenId` e `durable`), o corpo
+//! de resultado de ação, o alerta do resumo, o ícone e o manifesto (`homeGroup`, `onDemand`).
 
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
@@ -47,43 +42,12 @@ fn esquema(nome: &str) -> Value {
     serde_json::from_str(&std::fs::read_to_string(caminho).expect("ler")).expect("json")
 }
 
-/// O esquema de Tela com os acréscimos do contrato 0.8 (PROVISÓRIO: apague quando o SDK 0.8 sair).
-fn esquema_de_tela() -> Value {
-    let mut s = esquema("screen");
-    let d = &mut s["$defs"];
-    d["screenGroup"]["properties"]["order"] = json!({"type": "integer"});
-    d["screenGroup"]["properties"]["home"] = json!({"type": "boolean"});
-    d["screenGroup"]["properties"]["edge"] = json!({"enum": ["first", "last"]});
-    d["screenGroup"]["properties"]["extend"] = json!({
-        "type": "object", "additionalProperties": false, "required": ["actionId"],
-        "properties": {"actionId": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
-    });
-    d["section"]["properties"]["collapsed"] = json!({"type": "boolean"});
-    d["section"]["properties"]["summary"] = json!({"type": "string", "maxLength": 80});
-    // Seção dentro de seção (um nível) e checklist dentro de seção.
-    d["section"]["properties"]["children"]["items"] = json!({"oneOf": [
-        {"$ref": "#/$defs/leaf"}, {"$ref": "#/$defs/section"}, {"$ref": "#/$defs/checklist"},
-    ]});
-    s
-}
-
-/// O esquema do manifesto com `homeGroup` e `onDemand` (PROVISÓRIO, como o de Tela).
-fn esquema_do_manifesto() -> Value {
-    let mut s = esquema("plugin-manifest");
-    s["properties"]["homeGroup"] = json!({"type": "string", "pattern": "^[a-z][a-z0-9-]{0,23}$"});
-    s["properties"]["onDemand"] = json!({
-        "type": "object", "additionalProperties": false, "required": ["actionId"],
-        "properties": {"actionId": {"type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$"}},
-    });
-    s
-}
-
 /// Um validador para `raiz` (um `$ref` ou o próprio esquema), com `screen` e `action` à mão.
 fn validador(raiz: &Value) -> Validator {
     jsonschema::options()
         .with_resource(
             format!("{BASE}screen.schema.json"),
-            Resource::from_contents(esquema_de_tela()).expect("recurso"),
+            Resource::from_contents(esquema("screen")).expect("recurso"),
         )
         .with_resource(
             format!("{BASE}action.schema.json"),
@@ -194,7 +158,7 @@ fn vazia() -> VisaoDoCiclo {
 
 #[test]
 fn o_card_do_ciclo_passa_no_esquema_de_tela() {
-    let v = validador(&esquema_de_tela());
+    let v = validador(&esquema("screen"));
     let casa = LugarNoCarrossel {
         home: true,
         borda: None,
@@ -228,7 +192,7 @@ fn o_card_do_ciclo_passa_no_esquema_de_tela() {
 
 #[test]
 fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
-    let v = validador(&esquema_de_tela());
+    let v = validador(&esquema("screen"));
     let visao = visao();
     let card = serde_json::to_string(&tela_do_ciclo(
         &visao,
@@ -259,7 +223,7 @@ fn as_telas_de_detalhe_passam_com_form_screen_id_e_durable() {
 #[test]
 fn o_esquema_recusa_o_que_nao_e_do_contrato() {
     // Prova de que o validador pega coisa errada (e não passa tudo por engano).
-    let v = validador(&esquema_de_tela());
+    let v = validador(&esquema("screen"));
     let hoje = d("2026-12-01");
     let mut tela = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
     tela["screenId"] = json!("Ciclo 2026-11");
@@ -325,7 +289,7 @@ fn o_icone_passa_no_esquema() {
 
 #[test]
 fn o_manifesto_passa_no_esquema_e_pede_as_versoes_certas() {
-    let v = validador(&esquema_do_manifesto());
+    let v = validador(&esquema("plugin-manifest"));
     let arquivo =
         std::fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("manifesto.json"))
             .expect("ler");
@@ -336,17 +300,6 @@ fn o_manifesto_passa_no_esquema_e_pede_as_versoes_certas() {
     assert_eq!(m["minSdkVersion"], "0.8.0");
     assert_eq!(m["homeGroup"], "ciclos");
     assert_eq!(m["onDemand"]["actionId"], "abrir-tela");
-    // O manifesto sem os campos novos ainda é o do 0.7.1 (a prova de que o remendo é só o que o
-    // contrato acrescenta).
-    let mut antigo = m.clone();
-    for k in ["homeGroup", "onDemand"] {
-        antigo.as_object_mut().unwrap().remove(k);
-    }
-    conferir(
-        &validador(&esquema("plugin-manifest")),
-        &antigo,
-        "manifesto 0.7.1",
-    );
 }
 
 // ------------------------------------------------------------------ a Rita (F2)
@@ -442,7 +395,7 @@ fn a_tela_de_propostas_passa_no_esquema_cheia_e_vazia() {
 
 #[test]
 fn o_card_e_os_detalhes_com_a_rita_passam_no_esquema_inclusive_o_campo_de_ordem() {
-    let v = validador(&esquema_de_tela());
+    let v = validador(&esquema("screen"));
     let hoje = d("2026-12-01");
     let painel = painel_cheio();
     let card = tela_do_ciclo_com(&visao(), &painel, LugarNoCarrossel::default(), hoje, C);
