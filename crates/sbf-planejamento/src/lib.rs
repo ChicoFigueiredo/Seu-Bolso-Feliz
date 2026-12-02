@@ -44,6 +44,7 @@ pub use servico::hub::{
     MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub, ProvaDoHub, ResultadoDoHub, VisaoDoPlano,
     revisao_da_ocorrencia,
 };
+pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
 
 use serde::{Deserialize, Serialize};
 
