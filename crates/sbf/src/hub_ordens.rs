@@ -822,6 +822,11 @@ mod testes {
             1,
             "segue pendente"
         );
+        // A Tela diz como a ocorrência está agora (o que falta pagar e o centro), sem mandar o usuário
+        // de volta à Rita.
+        let tela = c.tela_propostas().to_string();
+        assert!(tela.contains("agora: nada a pagar, centro Casa"), "{tela}");
+        assert!(!tela.contains("peça de novo"), "{tela}");
     }
 
     #[test]

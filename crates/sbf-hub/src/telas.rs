@@ -768,7 +768,13 @@ fn itens_da_proposta(p: &PropostaDoHub, filhos: &mut Vec<Value>) {
         ));
     }
     if p.precisa_revisar {
-        texto.push_str(" · precisa revisar: a ocorrência mudou, peça de novo à Rita");
+        match &p.estado_atual {
+            Some(agora) => texto.push_str(&format!(
+                " · precisa revisar: a ocorrência mudou (agora: {})",
+                texto_seguro(agora, 120)
+            )),
+            None => texto.push_str(" · precisa revisar: a ocorrência mudou, peça de novo à Rita"),
+        }
     }
     if let Some(o) = &p.ordem {
         texto.push_str(&format!(" · ordem: {}", texto_seguro(o, 80)));
@@ -1553,6 +1559,7 @@ mod testes {
             precisa_revisar: false,
             ordem: None,
             exatas_da_ordem: None,
+            estado_atual: None,
         }
     }
 
@@ -1792,9 +1799,30 @@ mod testes {
         }
     }
 
+    #[test]
+    fn proposta_que_precisa_revisar_mostra_o_estado_atual_da_ocorrencia() {
+        let painel = PainelDaRita {
+            propostas: vec![PropostaDoHub {
+                precisa_revisar: true,
+                estado_atual: Some("falta R$ 600,00, centro LG".to_owned()),
+                ..proposta("prop_b", "Mudar o centro para Samsung")
+            }],
+            ..PainelDaRita::default()
+        };
+        let tela = tela_propostas(&painel, C);
+        let texto = tela.to_string();
+        assert!(
+            texto.contains("precisa revisar")
+                && texto.contains("agora: falta R$ 600,00, centro LG"),
+            "{texto}"
+        );
+        assert!(!texto.contains("peça de novo à Rita"), "{texto}");
+    }
+
     fn exata(id: &str, revisar: bool) -> PropostaDoHub {
         PropostaDoHub {
             exatas_da_ordem: Some("busca:o9".to_owned()),
+            estado_atual: None,
             precisa_revisar: revisar,
             ordem: Some("procura para trás os outros Pix da Josi".to_owned()),
             ..proposta(id, "Conciliar o Pix de 05/12 com Diarista: R$ 150,00")

@@ -139,6 +139,25 @@ fn estado_da_linha(e: EstadoDaOcorrencia) -> EstadoDaLinha {
     }
 }
 
+/// O que a ocorrência é agora, em poucas palavras, para a proposta que precisa revisar (a Tela
+/// o mostra no lugar de mandar o usuário de volta à Rita). Sem CPF, conta nem ID do Pix.
+fn estado_atual_da_ocorrencia(atuais: &[OcorrenciaDoHub], id: Option<&str>) -> String {
+    let Some(o) = id.and_then(|id| atuais.iter().find(|o| o.id == id)) else {
+        return "a ocorrência saiu do ciclo".to_owned();
+    };
+    let situacao = if o.estado == EstadoDaOcorrencia::Conciliada {
+        "conciliada".to_owned()
+    } else if o.falta.0 > 0 {
+        format!("falta {}", sbf_hub::formato::brl(o.falta.0))
+    } else {
+        "nada a pagar".to_owned()
+    };
+    match &o.centro {
+        Some(c) => format!("{situacao}, centro {c}"),
+        None => format!("{situacao}, sem centro"),
+    }
+}
+
 fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
     let provas = o
         .provas
@@ -320,6 +339,8 @@ impl RitaDoHub for PlanoDoHubSqlite {
             }
         }
 
+        // A visão do ciclo só é lida se alguma proposta precisa revisar (o estado atual dela).
+        let mut visao_atual: Option<Vec<OcorrenciaDoHub>> = None;
         let mut propostas = Vec::new();
         for prop in p.propostas(true).map_err(erro_do_plano)? {
             if prop.origem != sbf_rita::ordens::sqlite::ORIGEM_DA_PROPOSTA {
@@ -332,6 +353,26 @@ impl RitaDoHub for PlanoDoHubSqlite {
             let exatas_da_ordem = achada
                 .filter(|(_, x)| x.natureza == NaturezaDaProposta::Exata)
                 .map(|(o, _)| o.id.clone());
+            let precisa_revisar = p
+                .proposta_precisa_revisar(&prop.id, hoje)
+                .map_err(erro_do_plano)?;
+            let estado_atual = if precisa_revisar {
+                let atuais = match &visao_atual {
+                    Some(v) => v,
+                    None => {
+                        let v = p.visao_para_o_hub(hoje).map_err(erro_do_plano)?;
+                        visao_atual
+                            .insert(v.no_ciclo.into_iter().chain(v.em_atraso_de_antes).collect())
+                    }
+                };
+                let alvo = p.proposta_do_hub(&prop.id).map_err(erro_do_plano)?;
+                Some(estado_atual_da_ocorrencia(
+                    atuais,
+                    alvo.as_ref().map(|r| r.ocorrencia.as_str()),
+                ))
+            } else {
+                None
+            };
             propostas.push(PropostaDoHub {
                 id: prop.id.clone(),
                 descricao: achada.map_or_else(
@@ -339,11 +380,10 @@ impl RitaDoHub for PlanoDoHubSqlite {
                     |(_, x)| x.descricao.clone(),
                 ),
                 sugeridos: achada.map(|(_, x)| x.sugeridos.clone()).unwrap_or_default(),
-                precisa_revisar: p
-                    .proposta_precisa_revisar(&prop.id, hoje)
-                    .map_err(erro_do_plano)?,
+                precisa_revisar,
                 ordem: achada.map(|(o, _)| o.texto.clone()),
                 exatas_da_ordem,
+                estado_atual,
             });
         }
         // A mais nova primeiro.

@@ -72,6 +72,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                     precisa_revisar: false,
                     ordem: Some(ordem.texto.clone()),
                     exatas_da_ordem: None,
+                    estado_atual: None,
                 });
                 painel.aplicadas.push(AplicadaDoHub {
                     alteracao: format!("alt_{}", self.feitas),
@@ -91,6 +92,7 @@ impl ProcessadorDeOrdens for ProcessadorFalso {
                         precisa_revisar: i == 2,
                         ordem: Some(ordem.texto.clone()),
                         exatas_da_ordem: Some(format!("busca:{}", ordem.acao_id)),
+                        estado_atual: None,
                     });
                 }
                 painel.rascunhos.push(RascunhoDoHub {

@@ -521,6 +521,7 @@ mod testes {
                     precisa_revisar: false,
                     ordem: Some("paguei a digitalocean".into()),
                     exatas_da_ordem: None,
+                    estado_atual: None,
                 },
                 PropostaDoHub {
                     id: "prop_b".into(),
@@ -529,6 +530,7 @@ mod testes {
                     precisa_revisar: true,
                     ordem: None,
                     exatas_da_ordem: None,
+                    estado_atual: None,
                 },
             ],
             rascunhos: vec![],

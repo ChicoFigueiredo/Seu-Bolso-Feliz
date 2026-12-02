@@ -251,6 +251,9 @@ pub struct PropostaDoHub {
     /// de origem): as do mesmo conjunto se aprovam juntas, com um toque (`aprovar-exatas`).
     /// `None` = proposta que se aprova sozinha.
     pub exatas_da_ordem: Option<String>,
+    /// Quando precisa revisar: o que a ocorrência é agora (falta, centro), para o usuário
+    /// decidir sem voltar à Rita. `None` = o adaptador não soube dizer.
+    pub estado_atual: Option<String>,
 }
 
 /// Um rascunho de padrão que a Rita criou. Não se aprova no celular: só a janela o ativa. A Tela

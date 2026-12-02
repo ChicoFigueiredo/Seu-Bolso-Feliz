@@ -250,6 +250,7 @@ fn painel_cheio() -> PainelDaRita {
         precisa_revisar: revisar,
         ordem: Some("paguei a digitalocean, coloca no centro LG".to_owned()),
         exatas_da_ordem: None,
+        estado_atual: None,
     };
     PainelDaRita {
         perguntas: vec![PerguntaDoHub {
