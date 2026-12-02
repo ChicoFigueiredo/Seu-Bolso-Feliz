@@ -1285,3 +1285,163 @@ fn ca12_chave_pix_crua_no_nome_da_ocorrencia_nao_chega_ao_provedor() {
     assert!(enviado.contains(&oc), "o id da ocorrência foi mexido");
     assert!(enviado.contains("2026-12-05") && enviado.contains("15000"));
 }
+
+// ------------------------------------------------------------------ comprovante (F3-CA-05/07, D14)
+
+fn com_comprovante(texto: &str, campos: &[(&str, &str)]) -> Ordem {
+    let mut o = ordem(texto);
+    o.documento = Some(DocumentoDaOrdem {
+        sha256: "ab".repeat(32),
+        campos: campos
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect(),
+    });
+    o
+}
+
+fn pagamentos_de(p: &PlanejamentoSqlite, oc: &str) -> Vec<sbf_planejamento::PagamentoInformado> {
+    p.pagamentos_informados(&IdOcorrencia::de_texto(oc).expect("id"))
+        .expect("pagamentos")
+}
+
+#[test]
+fn valor_e_data_do_documento_prevalecem_sobre_o_que_o_modelo_manda() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let o = com_comprovante(
+        "Paguei a DigitalOcean, segue o comprovante",
+        &[
+            ("valor_centavos", "14000"),
+            ("data", "2026-11-30"),
+            ("tipo", "Comprovante"),
+        ],
+    );
+    // O modelo manda só uma data diferente: a do documento vale.
+    let prov = falso(vec![
+        chamadas(&[(
+            "informar_pagamento",
+            json!({"ocorrencia": oc, "data": "2026-12-01"}),
+        )]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    assert_eq!(r.expect("resposta").aplicadas.len(), 1);
+    let pagos = pagamentos_de(&p, &oc);
+    assert_eq!(pagos.len(), 1);
+    assert_eq!(pagos[0].valor, Centavos(14_000), "o valor do comprovante");
+    assert_eq!(
+        pagos[0].data,
+        Data {
+            ano: 2026,
+            mes: 11,
+            dia: 30
+        },
+        "a data do comprovante"
+    );
+}
+
+#[test]
+fn valor_do_modelo_diferente_do_documento_nao_aplica_e_manda_perguntar() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let o = com_comprovante(
+        "Paguei a DigitalOcean",
+        &[("valor_centavos", "14000"), ("data", "2026-12-01")],
+    );
+    let prov = falso(vec![
+        chamadas(&[(
+            "informar_pagamento",
+            json!({"ocorrencia": oc, "valor_centavos": 15_000}),
+        )]),
+        chamadas(&[(
+            "perguntar",
+            json!({"texto": "O comprovante diz R$ 140,00 e você falou R$ 150,00. Qual vale?", "opcoes": [
+                {"id": "comprovante", "rotulo": "R$ 140,00 (o comprovante)"},
+                {"id": "ordem", "rotulo": "R$ 150,00 (o que você disse)"},
+            ]}),
+        )]),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    let r = r.expect("resposta");
+    assert!(r.aplicadas.is_empty(), "nada foi aplicado");
+    assert!(pagamentos_de(&p, &oc).is_empty());
+    assert_eq!(r.perguntas.len(), 1);
+}
+
+#[test]
+fn valor_igual_ao_do_documento_aplica() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let o = com_comprovante(
+        "Paguei a DigitalOcean",
+        &[("valor_centavos", "14000"), ("data", "2026-12-01")],
+    );
+    let prov = falso(vec![
+        chamadas(&[(
+            "informar_pagamento",
+            json!({"ocorrencia": oc, "valor_centavos": 14_000}),
+        )]),
+        fim("ok"),
+    ]);
+    let (r, _) = rodar(&mut p, &o, &prov);
+    assert_eq!(r.expect("resposta").aplicadas.len(), 1);
+    assert_eq!(pagamentos_de(&p, &oc)[0].valor, Centavos(14_000));
+}
+
+#[test]
+fn comprovante_nao_lido_nao_informa_pagamento_e_a_resposta_diz() {
+    let casos: [(&str, &[(&str, &str)]); 3] = [
+        ("protegido", &[("estado", "protegido")]),
+        ("não reconhecido", &[("estado", "nao_reconhecido")]),
+        ("sem campos", &[]),
+    ];
+    for (nome, campos) in casos {
+        let mut p = plano();
+        let rec = criar(&mut p, "DigitalOcean", Some(15_000), 5, Some("Casa"));
+        let oc = id_dez(&rec);
+        let o = com_comprovante("Paguei a DigitalOcean", campos);
+        // O modelo tenta informar o pagamento mesmo assim.
+        let prov = falso(vec![
+            chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+            fim("pronto"),
+        ]);
+        let (r, _) = rodar(&mut p, &o, &prov);
+        let r = r.expect("resposta");
+        assert!(r.aplicadas.is_empty(), "{nome}");
+        assert!(pagamentos_de(&p, &oc).is_empty(), "{nome}: nada informado");
+        assert!(
+            r.mensagem.contains("o comprovante não foi lido"),
+            "{nome}: {}",
+            r.mensagem
+        );
+    }
+}
+
+#[test]
+fn o_mesmo_pix_em_duas_ordens_nao_soma() {
+    let mut p = plano();
+    let rec = criar(&mut p, "DigitalOcean", Some(30_000), 5, Some("Casa"));
+    let oc = id_dez(&rec);
+    let campos = [
+        ("valor_centavos", "10000"),
+        ("data", "2026-12-01"),
+        ("id_transacao", "E00000000202612011200ABCDEF123456"),
+    ];
+    for n in 1..=2 {
+        let mut o = com_comprovante("Paguei a DigitalOcean", &campos);
+        o.id = format!("ordem-{n}");
+        let prov = falso(vec![
+            chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+            fim("ok"),
+        ]);
+        let (r, _) = rodar(&mut p, &o, &prov);
+        r.expect("resposta");
+    }
+    let pagos = pagamentos_de(&p, &oc);
+    assert_eq!(pagos.len(), 1, "o mesmo Pix, um pagamento só");
+    assert_eq!(pagos[0].valor, Centavos(10_000));
+}

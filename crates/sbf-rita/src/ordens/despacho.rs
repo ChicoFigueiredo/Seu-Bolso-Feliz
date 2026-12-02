@@ -20,7 +20,9 @@ use crate::ordens::ferramentas::{
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
-use crate::ordens::tipos::{Aplicada, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem};
+use crate::ordens::tipos::{
+    Aplicada, DocumentoDaOrdem, NaturezaDaProposta, Opcao, Ordem, Pergunta, PropostaDaOrdem,
+};
 
 /// Quantos achados de cada lista a busca "para trás" mostra ao modelo.
 const MAXIMO_DE_EXATAS: usize = 40;
@@ -162,6 +164,22 @@ pub(crate) struct Despacho<'a> {
     pub aplicadas: Vec<Aplicada>,
     pub propostas: Vec<PropostaDaOrdem>,
     pub perguntas: Vec<Pergunta>,
+    /// A ordem trouxe um comprovante que não foi lido e o modelo tentou informar pagamento: a
+    /// resposta ao usuário diz isso (F3-CA-07).
+    pub comprovante_nao_lido: bool,
+}
+
+/// O padrão de reconhecimento leu o comprovante: o documento não está protegido nem sem padrão e
+/// tem ao menos um campo extraído (`valor_centavos`, `data`, `id_transacao`, `favorecido`).
+fn documento_lido(d: &DocumentoDaOrdem) -> bool {
+    let sem_leitura = d
+        .campos
+        .get("estado")
+        .is_some_and(|e| matches!(e.as_str(), "protegido" | "nao_reconhecido"));
+    !sem_leitura
+        && ["valor_centavos", "data", "id_transacao", "favorecido"]
+            .iter()
+            .any(|c| d.campos.get(*c).is_some_and(|v| !v.trim().is_empty()))
 }
 
 impl<'a> Despacho<'a> {
@@ -176,6 +194,7 @@ impl<'a> Despacho<'a> {
             aplicadas: Vec::new(),
             propostas: Vec::new(),
             perguntas: Vec::new(),
+            comprovante_nao_lido: false,
         }
     }
 
@@ -373,26 +392,48 @@ impl<'a> Despacho<'a> {
             .ferramentas
             .ocorrencia(&id, self.hoje)?
             .ok_or("não achei essa ocorrência no ciclo nem entre as atrasadas")?;
-        // O valor: o da chamada; senão o que o padrão tirou do comprovante da ordem (não a
-        // leitura da imagem pela Rita); senão o que falta pagar.
-        let do_documento = self
-            .ordem
-            .documento
-            .as_ref()
+        // Com comprovante na ordem: o que o padrão de reconhecimento tirou dele vale; a leitura
+        // da imagem pela Rita, não. Documento protegido, não reconhecido ou sem campos: nada
+        // se informa (F3-CA-07).
+        let do_documento = match &self.ordem.documento {
+            Some(d) if !documento_lido(d) => {
+                self.comprovante_nao_lido = true;
+                return Ok(recusa(
+                    "o comprovante não foi lido (protegido por senha, não reconhecido ou sem campos): não informe o pagamento com dado seu. Nada foi aplicado; diga ao usuário que o comprovante não foi lido.",
+                ));
+            }
+            Some(d) => Some(d),
+            None => None,
+        };
+        let valor_do_documento = do_documento
             .and_then(|d| d.campos.get("valor_centavos"))
             .and_then(|v| v.trim().parse::<i64>().ok())
             .filter(|v| (1..=100_000_000_000).contains(v))
             .map(Centavos);
-        let valor = match centavos_do(args, "valor_centavos")?.or(do_documento) {
+        let valor_do_modelo = centavos_do(args, "valor_centavos")?;
+        if let (Some(doc), Some(modelo)) = (valor_do_documento, valor_do_modelo)
+            && doc != modelo
+        {
+            return Ok(recusa(format!(
+                "o valor não bate com o do comprovante ({} no comprovante, {} no que você mandou). Nada foi aplicado. Chame `perguntar` com duas opções: o valor do comprovante e o valor da ordem.",
+                reais(doc),
+                reais(modelo)
+            )));
+        }
+        let valor = match valor_do_documento.or(valor_do_modelo) {
             Some(v) => v,
             None if atual.falta.0 > 0 => atual.falta,
             None => {
                 return Err("sem valor: a ocorrência não tem o que falta pagar. Não invente: chame `perguntar` e peça o valor ao usuário.".to_owned());
             }
         };
-        let quando = match args.get("data").and_then(Value::as_str) {
-            Some(d) => Data::de_iso(d).ok_or("`data` deve ser AAAA-MM-DD")?,
-            None => self.hoje,
+        let data_do_documento = do_documento
+            .and_then(|d| d.campos.get("data"))
+            .and_then(|d| Data::de_iso(d.trim()));
+        let quando = match (data_do_documento, args.get("data").and_then(Value::as_str)) {
+            (Some(d), _) => d,
+            (None, Some(d)) => Data::de_iso(d).ok_or("`data` deve ser AAAA-MM-DD")?,
+            (None, None) => self.hoje,
         };
         if quando > self.hoje {
             return Err("a data não pode ser depois do dia da ordem".to_owned());

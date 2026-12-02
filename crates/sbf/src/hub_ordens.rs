@@ -134,21 +134,31 @@ impl ProcessadorDoCofre {
     }
 }
 
-/// O que o reconhecimento guardou do documento na Caixa de entrada (tipo, nome, resumo), sem CPF
-/// nem ID do Pix em claro. Sem a linha, só o hash.
+/// Os campos que nunca passam pelo mascaramento de texto porque só a máquina os usa e o motor os
+/// tira do que vai ao provedor: o ID do Pix (a chave `pix:<ID>:<ocorrência>`) e o documento
+/// (mascarado) do favorecido (para achar o CPF inteiro localmente).
+const CAMPOS_SO_LOCAIS: [&str; 2] = ["id_transacao", "documento_favorecido"];
+/// Nem entra: o código de autenticação não serve a nada local.
+const CAMPO_DESCARTADO: &str = "autenticacao";
+
+/// O que o reconhecimento sabe do documento: tipo, nome, resumo e estado na Caixa de entrada, e
+/// os campos que o padrão extraiu (valor em centavos, data, favorecido, ID do Pix...), lidos do
+/// catálogo de regras. Texto livre sai mascarado. Sem a linha da caixa, só o hash; um documento
+/// protegido ou não reconhecido chega sem campos e com o `estado` dizendo isso.
 fn documento_da_ordem(cofre: &Path, sha256: &str) -> DocumentoDaOrdem {
     let mut campos = std::collections::BTreeMap::new();
     if let Ok(c) = rusqlite::Connection::open_with_flags(
         cofre.join("inventario.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     ) && let Ok(linha) = c.query_row(
-        "SELECT tipo, nome, resumo FROM caixa_entrada WHERE content_hash = ?1",
+        "SELECT tipo, nome, resumo, estado FROM caixa_entrada WHERE content_hash = ?1",
         [sha256],
         |l| {
             Ok((
                 l.get::<_, Option<String>>(0)?,
                 l.get::<_, Option<String>>(1)?,
                 l.get::<_, Option<String>>(2)?,
+                l.get::<_, Option<String>>(3)?,
             ))
         },
     ) {
@@ -157,11 +167,55 @@ fn documento_da_ordem(cofre: &Path, sha256: &str) -> DocumentoDaOrdem {
                 campos.insert(chave.to_owned(), mascarar_texto(&v));
             }
         }
+        if let Some(estado) = linha.3.filter(|e| !e.trim().is_empty()) {
+            campos.insert("estado".to_owned(), estado);
+        }
     }
+    campos.extend(campos_do_padrao(cofre, sha256));
     DocumentoDaOrdem {
         sha256: sha256.to_owned(),
         campos,
     }
+}
+
+/// Os campos da execução mais recente de um padrão sobre o documento (o catálogo de regras é a
+/// fonte). Sem catálogo (ainda não existe) ou sem proposta, nada.
+fn campos_do_padrao(cofre: &Path, sha256: &str) -> std::collections::BTreeMap<String, String> {
+    use sbf_regras::Valor;
+    let mut saida = std::collections::BTreeMap::new();
+    let arquivo = cofre.join(ARQUIVO_DAS_REGRAS);
+    if !arquivo.is_file() {
+        return saida;
+    }
+    let Ok(catalogo) = Catalogo::abrir(&arquivo) else {
+        return saida;
+    };
+    let Ok(propostas) = catalogo.propostas_da_entrada(sha256) else {
+        return saida;
+    };
+    let Some(achada) = propostas
+        .iter()
+        .rev()
+        .find(|p| !p.conteudo.campos.is_empty())
+    else {
+        return saida;
+    };
+    for (nome, campo) in &achada.conteudo.campos {
+        if nome == CAMPO_DESCARTADO {
+            continue;
+        }
+        let texto = match &campo.valor {
+            Valor::Centavos(n) | Valor::Inteiro(n) => n.to_string(),
+            Valor::Data(t) | Valor::Competencia(t) => t.clone(),
+            Valor::Texto(t) if CAMPOS_SO_LOCAIS.contains(&nome.as_str()) => t.trim().to_owned(),
+            Valor::Texto(t) => mascarar_texto(t.trim()),
+            Valor::Booleano(_) => continue,
+        };
+        if !texto.is_empty() {
+            saida.insert(nome.clone(), texto);
+        }
+    }
+    saida
 }
 
 /// O JSON guardado em `ordem_do_hub.resposta` quando a ordem foi respondida.
@@ -1046,6 +1100,181 @@ mod testes {
                 .to_string()
                 .contains("li o comprovante")
         }));
+    }
+
+    #[test]
+    fn a_nota_com_comprovante_lido_informa_o_valor_e_a_data_do_comprovante() {
+        let c = cenario_com_roteiro(
+            |oc, _| {
+                vec![
+                    chamadas(&[("buscar_compromisso", json!({"nome": "DigitalOcean"}))]),
+                    chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+                    fim("li o comprovante"),
+                ]
+            },
+            false,
+        );
+        let oc = id_dez(&c.rec);
+        let sha = "cd".repeat(32);
+        entrada_na_caixa(&c.cofre, &sha, "pronto");
+        proposta_do_comprovante(&c.cofre, &sha);
+        c.plano()
+            .enfileirar_ordem_do_hub(
+                "envio:s2",
+                OrigemDaOrdem::Envio,
+                "paguei a digitalocean",
+                DIA,
+                None,
+                Some(&sha),
+            )
+            .unwrap();
+        assert!(c.g.esperar(20_000, |_| c.ordem_guardada("envio:s2").estado
+            == "respondida"));
+        let pagos = c.pagamentos(&oc);
+        assert_eq!(pagos.len(), 1);
+        assert_eq!(pagos[0].valor, Centavos(14_000), "o valor do comprovante");
+        assert_eq!(pagos[0].data.to_string(), "2026-11-30");
+    }
+
+    #[test]
+    fn a_nota_com_comprovante_protegido_nao_informa_pagamento() {
+        let c = cenario_com_roteiro(
+            |oc, _| {
+                vec![
+                    chamadas(&[("informar_pagamento", json!({"ocorrencia": oc}))]),
+                    fim("pronto"),
+                ]
+            },
+            false,
+        );
+        let oc = id_dez(&c.rec);
+        let sha = "ef".repeat(32);
+        entrada_na_caixa(&c.cofre, &sha, "protegido");
+        c.plano()
+            .enfileirar_ordem_do_hub(
+                "envio:s3",
+                OrigemDaOrdem::Envio,
+                "paguei a digitalocean",
+                DIA,
+                None,
+                Some(&sha),
+            )
+            .unwrap();
+        assert!(c.g.esperar(20_000, |_| c.ordem_guardada("envio:s3").estado
+            == "respondida"));
+        assert!(c.pagamentos(&oc).is_empty());
+        assert!(c.g.esperar(20_000, |e| {
+            e.telas["propostas"]
+                .to_string()
+                .contains("o comprovante não foi lido")
+        }));
+    }
+
+    /// Um cofre só com o inventário migrado (a caixa de entrada) e o catálogo de regras.
+    fn cofre_de_documento() -> (tempfile::TempDir, PathBuf) {
+        let raiz = tempfile::tempdir().expect("raiz");
+        let cofre = raiz.path().join("cofre");
+        std::fs::create_dir_all(&cofre).expect("cofre");
+        let mut inv = Inventario::abrir(cofre.join("inventario.sqlite")).expect("abrir");
+        inv.migrar(raiz.path().join("copia.sqlite"))
+            .expect("migrar");
+        (raiz, cofre)
+    }
+
+    fn entrada_na_caixa(cofre: &Path, sha: &str, estado: &str) {
+        let inv = rusqlite::Connection::open(cofre.join("inventario.sqlite")).unwrap();
+        inv.execute(
+            "INSERT INTO caixa_entrada (content_hash, nome, canal, tipo, resumo, estado)
+             VALUES (?1, 'comprovante.png', 'celular', 'Comprovante Pix', 'Pix de R$ 140,00', ?2)",
+            [sha, estado],
+        )
+        .unwrap();
+    }
+
+    fn proposta_do_comprovante(cofre: &Path, sha: &str) {
+        use sbf_regras::{Campo, DeOnde, Estado, Reconhecimento, Valor};
+        let campo = |valor| Campo {
+            valor,
+            de_onde: DeOnde::Trecho { inicio: 0, fim: 1 },
+        };
+        let rec = Reconhecimento {
+            regra: "comprovante-pix-banco-exemplo".to_owned(),
+            versao: 1,
+            checksum: "x".to_owned(),
+            tipo_documental: "comprovante-pix-banco-exemplo".to_owned(),
+            estado: Estado::Ativa,
+            campos: [
+                ("valor_centavos".to_owned(), campo(Valor::Centavos(14_000))),
+                (
+                    "data".to_owned(),
+                    campo(Valor::Data("2026-11-30".to_owned())),
+                ),
+                (
+                    "favorecido".to_owned(),
+                    campo(Valor::Texto("Fulana de Tal".to_owned())),
+                ),
+                (
+                    "id_transacao".to_owned(),
+                    campo(Valor::Texto("E00000000202611301200ABCDEF123456".to_owned())),
+                ),
+            ]
+            .into(),
+            leitor: None,
+            revisar: false,
+            motivos: vec![],
+            evidencias: vec![],
+            exibir: vec![],
+            propostas: vec![],
+            identidade: None,
+            repetido_de: None,
+            chave: format!("chave-{sha}"),
+        };
+        let mut cat = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).unwrap();
+        cat.registrar_proposta(&rec, sha).unwrap();
+    }
+
+    #[test]
+    fn o_documento_da_ordem_traz_os_campos_do_comprovante_e_o_estado_da_caixa() {
+        let (_raiz, cofre) = cofre_de_documento();
+        let sha = "cd".repeat(32);
+        entrada_na_caixa(&cofre, &sha, "pronto");
+        proposta_do_comprovante(&cofre, &sha);
+        let d = documento_da_ordem(&cofre, &sha);
+        assert_eq!(
+            d.campos.get("valor_centavos").map(String::as_str),
+            Some("14000")
+        );
+        assert_eq!(d.campos.get("data").map(String::as_str), Some("2026-11-30"));
+        assert_eq!(
+            d.campos.get("favorecido").map(String::as_str),
+            Some("Fulana de Tal")
+        );
+        assert_eq!(
+            d.campos.get("id_transacao").map(String::as_str),
+            Some("E00000000202611301200ABCDEF123456"),
+            "o ID do Pix fica para a chave local; o motor não o manda ao provedor"
+        );
+        assert_eq!(d.campos.get("estado").map(String::as_str), Some("pronto"));
+        assert_eq!(
+            d.campos.get("tipo").map(String::as_str),
+            Some("Comprovante Pix")
+        );
+    }
+
+    #[test]
+    fn documento_protegido_ou_sem_padrao_chega_sem_campos_e_com_o_estado() {
+        let (_raiz, cofre) = cofre_de_documento();
+        let sha = "ef".repeat(32);
+        entrada_na_caixa(&cofre, &sha, "protegido");
+        let d = documento_da_ordem(&cofre, &sha);
+        assert_eq!(
+            d.campos.get("estado").map(String::as_str),
+            Some("protegido")
+        );
+        assert!(!d.campos.contains_key("valor_centavos"));
+        // Sem a linha na caixa: só o hash.
+        let sem_linha = documento_da_ordem(&cofre, &"00".repeat(32));
+        assert!(sem_linha.campos.is_empty());
     }
 
     #[test]
