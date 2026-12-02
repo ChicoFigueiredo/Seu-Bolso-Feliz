@@ -314,6 +314,37 @@ fn o_formulario_pausar_e_o_detalhe_sem_valor_passam_no_esquema() {
 }
 
 #[test]
+fn o_campo_de_ordem_do_card_e_do_detalhe_leva_o_rotulo_do_envio_e_passa_no_esquema_081() {
+    let v = validador(&esquema("screen"));
+    let hoje = d("2026-12-01");
+    let visao = visao();
+    let card = tela_do_ciclo(&visao, LugarNoCarrossel::default(), hoje, C);
+    let detalhe = tela_ocorrencia(&visao.linhas[0], hoje, C);
+    for (nome, tela) in [("card", &card), ("detalhe", &detalhe)] {
+        conferir(&v, tela, nome);
+        let busca = tela["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["type"] == "search")
+            .unwrap_or_else(|| panic!("{nome} sem campo de ordem"));
+        assert_eq!(busca["submitLabel"], "Mandar para a Rita", "{nome}");
+    }
+    // O esquema 0.8.1 recusa rótulo vazio, longo ou com quebra de linha.
+    for ruim in ["", "   ", "x".repeat(25).as_str(), "a\nb"] {
+        let mut t = card.clone();
+        let i = t["components"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .position(|c| c["type"] == "search")
+            .unwrap();
+        t["components"][i]["submitLabel"] = json!(ruim);
+        recusa(&v, &t, &format!("submitLabel {ruim:?}"));
+    }
+}
+
+#[test]
 fn o_esquema_recusa_o_que_nao_e_do_contrato() {
     // Prova de que o validador pega coisa errada (e não passa tudo por engano).
     let v = validador(&esquema("screen"));

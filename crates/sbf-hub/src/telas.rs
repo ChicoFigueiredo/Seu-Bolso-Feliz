@@ -30,6 +30,9 @@ pub const GRUPO_DOS_CICLOS: &str = "ciclos";
 pub const ACAO_CARREGAR_CICLOS: &str = "carregar-ciclos";
 /// O `screenId` da Tela de propostas da Rita.
 pub const TELA_PROPOSTAS: &str = "propostas";
+/// O texto do botão de envio do campo de ordem (`search.submitLabel`, 1 a 24 caracteres); sem ele
+/// o app mostraria "Buscar".
+pub const ROTULO_DO_ENVIO_DA_ORDEM: &str = "Mandar para a Rita";
 /// O `placeholder` do campo de ordem.
 pub const PLACEHOLDER_DA_ORDEM: &str = "Diga o que pagou ou pergunte";
 /// Quantas propostas abertas a Tela mostra por vez (o resto aparece depois de decidir).
@@ -375,6 +378,7 @@ fn campo_de_ordem(ocorrencia: Option<&str>) -> Value {
     let mut c = json!({
         "type": "search", "id": "ordem", "actionId": "ordem",
         "placeholder": PLACEHOLDER_DA_ORDEM, "dictation": true, "durable": true,
+        "submitLabel": ROTULO_DO_ENVIO_DA_ORDEM,
     });
     if let Some(o) = ocorrencia {
         c["params"] = json!({"ocorrencia": o});
