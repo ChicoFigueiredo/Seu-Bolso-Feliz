@@ -235,7 +235,7 @@ fn o_esquema_recusa_o_que_nao_e_do_contrato() {
     edge_torto["group"]["edge"] = json!("meio");
     recusa(&v, &edge_torto, "edge fora de first/last");
     let mut item_longo = tela_do_ciclo(&visao(), LugarNoCarrossel::default(), hoje, C);
-    let ck = &mut item_longo["components"][5]["children"][0]["children"];
+    let ck = &mut item_longo["components"][6]["children"];
     let pos = ck
         .as_array()
         .unwrap()

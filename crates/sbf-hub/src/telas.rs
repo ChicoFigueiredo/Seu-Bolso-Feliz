@@ -43,6 +43,7 @@ pub const MAXIMO_DE_PERGUNTAS: usize = 5;
 pub const MAXIMO_DE_ORDENS: usize = 5;
 /// O `id` do componente do rodapé: fora da chave de conteúdo (a hora de leitura anda sozinha).
 pub const ID_DO_RODAPE: &str = "rodape";
+const ID_DAS_SAIDAS: &str = "saidas";
 /// Quantos itens cabem numa lista (limite do SDK).
 pub const MAXIMO_POR_LISTA: usize = 100;
 /// Quantas Telas de detalhe a ponte mantém publicadas no máximo (cache por uso recente; o Gateway
@@ -692,13 +693,13 @@ pub fn tela_do_ciclo_com(
             json!({"type": "text", "id": "vazio", "text": "Nenhuma saída prevista neste ciclo"}),
         );
     } else {
-        let filhos: Vec<Value> = grupos
-            .iter()
-            .map(|(nome, linhas)| secao_do_grupo(nome, linhas, hoje, &mut truncou))
-            .collect();
-        componentes.push(
-            json!({"type": "section", "id": "saidas", "title": "Saídas", "children": filhos}),
-        );
+        // "Saídas" é só um título: o contrato 0.8 aceita uma seção dentro de seção, não três
+        // níveis. Os grupos são seções de topo e as pagas ficam aninhadas dentro do grupo.
+        componentes
+            .push(json!({"type": "text", "id": ID_DAS_SAIDAS, "style": "title", "text": "Saídas"}));
+        for (nome, linhas) in &grupos {
+            componentes.push(secao_do_grupo(nome, linhas, hoje, &mut truncou));
+        }
     }
     for (id, titulo, natureza) in [
         (
@@ -1393,12 +1394,35 @@ mod testes {
         None
     }
 
+    /// A fundura de seções: uma seção sozinha vale 1, uma dentro de outra vale 2.
+    fn fundura_de_secoes(c: &Value) -> usize {
+        let filhas = c["children"].as_array().map_or(0, |f| {
+            f.iter()
+                .filter(|x| x["type"] == "section")
+                .map(fundura_de_secoes)
+                .max()
+                .unwrap_or(0)
+        });
+        usize::from(c["type"] == "section") + filhas
+    }
+
+    /// Falha se alguma seção da Tela tem seção dentro de seção dentro de seção.
+    fn assert_sem_tres_niveis(tela: &Value) {
+        for c in tela["components"].as_array().unwrap() {
+            assert!(
+                fundura_de_secoes(c) <= 2,
+                "seção dentro de seção dentro de seção: {}",
+                c["id"]
+            );
+        }
+    }
+
     fn secao_do_grupo_de<'a>(tela: &'a Value, nome: &str) -> &'a Value {
-        secao(tela, "saidas").unwrap()["children"]
+        tela["components"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|g| g["title"] == nome)
+            .find(|g| g["type"] == "section" && g["title"] == nome)
             .unwrap_or_else(|| panic!("grupo {nome}"))
     }
 
@@ -1581,13 +1605,14 @@ mod testes {
             ),
         ]);
         let tela = card(&v, hoje);
-        let saidas = secao(&tela, "saidas").unwrap();
-        assert_eq!(saidas["title"], "Saídas");
-        assert!(saidas.get("collapsed").is_none(), "Saídas vem expandida");
-        let titulos: Vec<&str> = saidas["children"]
-            .as_array()
-            .unwrap()
+        // "Saídas" é um título; os grupos vêm logo abaixo, como seções de topo, na ordem do usuário.
+        let comps = tela["components"].as_array().unwrap();
+        let pos = comps.iter().position(|c| c["id"] == "saidas").unwrap();
+        assert_eq!(comps[pos]["type"], "text");
+        assert_eq!(comps[pos]["text"], "Saídas");
+        let titulos: Vec<&str> = comps[pos + 1..]
             .iter()
+            .take_while(|c| c["type"] == "section" && c["id"].as_str().unwrap().starts_with("g-"))
             .map(|g| g["title"].as_str().unwrap())
             .collect();
         assert_eq!(
@@ -1677,20 +1702,8 @@ mod testes {
         assert!(listas[0].get("title").is_none(), "sem subgrupo, sem título");
         assert_eq!(listas[1]["title"], "Telas");
         assert_eq!(listas[1]["items"].as_array().unwrap().len(), 2);
-        // Nunca um terceiro nível de seção: dentro de Saídas, o grupo e dentro dele só "Pagas".
-        fn fundura(c: &Value) -> usize {
-            1 + c["children"].as_array().map_or(0, |f| {
-                f.iter()
-                    .filter(|x| x["type"] == "section")
-                    .map(fundura)
-                    .max()
-                    .unwrap_or(0)
-            })
-        }
-        assert!(
-            fundura(secao(&tela, "saidas").unwrap()) <= 3,
-            "Saídas > grupo > Pagas"
-        );
+        // Nunca um terceiro nível de seção (o contrato 0.8 aceita um só dentro de outra).
+        assert_sem_tres_niveis(&tela);
     }
 
     #[test]
@@ -1795,6 +1808,68 @@ mod testes {
         assert!(secao(&tela, "fatura").is_none(), "só se houver");
         // Não entram no que falta pagar.
         assert_eq!(tela["components"][1]["value"], 1_000.0);
+    }
+
+    #[test]
+    fn nenhuma_tela_tem_secao_dentro_de_secao_dentro_de_secao() {
+        let hoje = d("2026-12-01");
+        let mut inss = linha_de_teste("d1", "INSS", d("2026-11-25"), 50_000);
+        inss.natureza = NaturezaDaLinha::DescontoEmFolha;
+        let mut v = visao(vec![
+            no_grupo(
+                linha_de_teste("a1", "Luz", d("2026-12-10"), 12_000),
+                "Essencial",
+                None,
+            ),
+            no_grupo(
+                paga_de_teste("g1", "Gás", "2026-11-28", 9_000),
+                "Essencial",
+                Some("Casa"),
+            ),
+            no_grupo(
+                paga_de_teste("n1", "Streaming", "2026-12-02", 4_000),
+                "Lazer",
+                None,
+            ),
+        ]);
+        v.outras = vec![inss];
+        let tela = card(&v, hoje);
+        assert_sem_tres_niveis(&tela);
+        // O mesmo, com a Rita no card e nos detalhes.
+        let c = Carimbo {
+            versao: 1,
+            agora_ms: 1,
+        };
+        let com_rita = tela_do_ciclo_com(
+            &v,
+            &PainelDaRita::default(),
+            LugarNoCarrossel::default(),
+            hoje,
+            c,
+        );
+        assert_sem_tres_niveis(&com_rita);
+        for l in &v.linhas {
+            assert_sem_tres_niveis(&tela_ocorrencia(l, hoje, c));
+        }
+        // Prova de que o teste pega o terceiro nível.
+        let mut torta = tela.clone();
+        let g = torta["components"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["id"].as_str().is_some_and(|i| i.starts_with("g-")))
+            .unwrap();
+        let pagas = g["children"]
+            .as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|c| c["type"] == "section")
+            .unwrap();
+        pagas["children"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"type": "section", "id": "x", "children": []}));
+        assert!(std::panic::catch_unwind(|| assert_sem_tres_niveis(&torta)).is_err());
     }
 
     #[test]
