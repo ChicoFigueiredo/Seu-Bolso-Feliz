@@ -60,6 +60,7 @@ impl Cenario {
             republicar_ms: 15 * 60_000,
             recuo_inicial_ms: 10,
             recuo_maximo_ms: 80,
+            arquivo_dos_ciclos: None,
         };
         let recebedor: Option<Box<dyn sbf_hub::RecebedorDeEnvios>> =
             com_recebedor.then(|| Box::new(self.recebedor.clone()) as _);

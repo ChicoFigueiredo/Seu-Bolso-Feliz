@@ -2141,7 +2141,7 @@ fn as_ferramentas_de_pausa_aparecem_na_lista_e_so_propoem() {
 }
 
 #[test]
-fn o_prompt_manda_propor_a_pausa_perguntar_na_duvida_e_resolve_o_mes_pelo_ciclo_do_card() {
+fn o_prompt_manda_propor_a_pausa_perguntar_na_duvida_e_resolve_o_mes_sem_ano_pelo_mais_proximo() {
     let i = sbf_rita::ordens::prompt::instrucoes();
     for trecho in [
         "`propor_pausa`",
@@ -2149,8 +2149,9 @@ fn o_prompt_manda_propor_a_pausa_perguntar_na_duvida_e_resolve_o_mes_pelo_ciclo_
         "TIRAR, REMOVER, DELETAR, EXCLUIR ou PARAR",
         "NUNCA EXCLUI, CANCELA NEM DELETA",
         "`perguntar` em vez de chutar",
-        "NÃO está depois do ciclo do card",
-        "mais recente",
+        "MAIS PRÓXIMA do mês de referência",
+        "empate para o futuro",
+        "\"junho\" vira 2027-06",
     ] {
         assert!(i.contains(trecho), "falta no prompt: {trecho}");
     }
@@ -2192,45 +2193,106 @@ fn ordem_no_ciclo(ciclo: &str) -> Ordem {
 }
 
 #[test]
-fn a_pausa_nao_passa_do_ultimo_mes_que_comeca_ate_o_fim_do_ciclo_ou_do_dia() {
+fn a_pausa_futura_vale_ate_24_meses_depois_do_mes_do_ciclo_ou_de_hoje() {
     let mut p = plano();
     let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
-    // Sem ciclo, hoje é 01/12/2026: janeiro de 2027 é depois.
+    // Sem ciclo, hoje é 01/12/2026: janeiro de 2027 é uma pausa futura legítima.
     let (r, erro) = pausa_com(
         &mut p,
         &ordem("pausa"),
         json!({"compromisso": rec, "desde": "2027-01", "motivo": "x"}),
         None,
     );
-    assert!(r.expect("resposta").propostas.is_empty());
-    assert!(
-        erro.contains("depois do ciclo da ordem") && erro.contains("12/2026"),
-        "{erro}"
-    );
-    // Do card 2026-11 (20/11 a 19/12), dezembro vale e janeiro não.
-    let (r, _) = pausa_com(
-        &mut p,
-        &ordem_no_ciclo("2026-11"),
-        json!({"compromisso": rec, "desde": "2026-12", "motivo": "x"}),
-        Some("2026-11"),
-    );
-    assert_eq!(r.expect("resposta").propostas.len(), 1);
+    assert_eq!(r.expect("resposta").propostas.len(), 1, "{erro}");
+    // No card 2026-11, 2027-01 também vale; 2029-01 passa dos 24 meses e é recusado.
     let (r, erro) = pausa_com(
         &mut p,
         &ordem_no_ciclo("2026-11"),
-        json!({"compromisso": rec, "desde": "2027-01", "motivo": "x"}),
+        json!({"compromisso": rec, "desde": "2027-01", "motivo": "y"}),
+        Some("2026-11"),
+    );
+    assert_eq!(r.expect("resposta").propostas.len(), 1, "{erro}");
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2029-01", "motivo": "z"}),
         Some("2026-11"),
     );
     assert!(r.expect("resposta").propostas.is_empty(), "{erro}");
-    assert!(erro.contains("depois do ciclo"), "{erro}");
-    // Num card futuro (2027-02, até 19/03/2027), março vale.
+    assert!(erro.contains("mais de 24 meses à frente"), "{erro}");
+    // O limite é o mês do ciclo mais 24: 2028-11 passa, 2028-12 não.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2028-11", "motivo": "w"}),
+        Some("2026-11"),
+    );
+    assert_eq!(r.expect("resposta").propostas.len(), 1, "{erro}");
     let (r, _) = pausa_com(
         &mut p,
-        &ordem_no_ciclo("2027-02"),
-        json!({"compromisso": rec, "desde": "2027-03", "motivo": "x"}),
-        Some("2027-02"),
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2028-12", "motivo": "v"}),
+        Some("2026-11"),
     );
-    assert_eq!(r.expect("resposta").propostas.len(), 1);
+    assert!(r.expect("resposta").propostas.is_empty());
+}
+
+#[test]
+fn mes_sem_ano_e_resolvido_em_codigo_pelo_mais_proximo_do_mes_de_referencia() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    // Sem ciclo a referência é hoje (dezembro/2026). "janeiro" -> 2027-01, aceito pela validação.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "janeiro", "motivo": "x"}),
+        None,
+    );
+    let r = r.expect("resposta");
+    assert_eq!(r.propostas.len(), 1, "{erro}");
+    assert!(
+        r.propostas[0].descricao.contains("01/2027"),
+        "{:?}",
+        r.propostas[0]
+    );
+    // No ciclo 2026-11 (referência novembro), "janeiro" também é 2027-01 (2 à frente).
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "Janeiro", "motivo": "y"}),
+        Some("2026-11"),
+    );
+    let r = r.expect("resposta");
+    assert_eq!(r.propostas.len(), 1, "{erro}");
+    assert!(
+        r.propostas[0].descricao.contains("01/2027"),
+        "{:?}",
+        r.propostas[0]
+    );
+    // O ano que a Rita passa vale o dela, com a validação de 24 meses.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem_no_ciclo("2026-11"),
+        json!({"compromisso": rec, "desde": "2029-01", "motivo": "z"}),
+        Some("2026-11"),
+    );
+    assert!(r.expect("resposta").propostas.is_empty(), "{erro}");
+}
+
+#[test]
+fn mes_sem_ano_antes_da_primeira_versao_do_compromisso_e_recusado_para_perguntar() {
+    let mut p = plano();
+    let rec = criar(&mut p, "Psicóloga", Some(40_000), 5, Some("Casa"));
+    // O compromisso existe desde 12/2026; "agosto" resolve para 2026-08 e é antes disso.
+    let (r, erro) = pausa_com(
+        &mut p,
+        &ordem("pausa"),
+        json!({"compromisso": rec, "desde": "agosto", "motivo": "x"}),
+        None,
+    );
+    assert!(r.expect("resposta").propostas.is_empty());
+    assert!(erro.contains("só existe a partir de 12/2026"), "{erro}");
+    assert!(p.propostas(false).expect("propostas").is_empty());
 }
 
 #[test]

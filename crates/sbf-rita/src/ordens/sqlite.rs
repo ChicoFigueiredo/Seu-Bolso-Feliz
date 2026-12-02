@@ -21,8 +21,8 @@ use serde_json::Value;
 
 use crate::ordens::ferramentas::{
     AchadoParaTras, Aplicacao, BuscaParaTras, CandidatoDeMovimento, CatalogoDaOrdem,
-    CompromissoAchado, FerramentasDaOrdem, NovoAvulso, PedidoDePadrao, PedidoDePausa,
-    PedidoDeRetomada, PistaDoDocumento, Proposto,
+    CompromissoAchado, FerramentasDaOrdem, MESES_DA_PAUSA, NovoAvulso, PedidoDePadrao,
+    PedidoDePausa, PedidoDeRetomada, PistaDoDocumento, Proposto, mes_de_referencia,
 };
 use crate::ordens::formato::{dia, reais};
 use crate::ordens::similar::similaridade;
@@ -615,18 +615,18 @@ impl FerramentasDaOrdem for FerramentasSqlite<'_> {
                 mes_e_ano(c.desde)
             ));
         }
-        // A data tem de fazer sentido: nem depois do que o card (ou o dia de hoje) alcança, nem
-        // muito no passado, nem antes de o compromisso existir. A recusa volta à Rita, que
-        // pergunta ao usuário em vez de chutar.
-        let limite = Competencia::de_data(pedido.ciclo.map_or(pedido.hoje, |c| c.fim));
+        // A data tem de fazer sentido: até 24 meses depois do mês do ciclo da ordem (ou de hoje),
+        // até 24 meses antes de hoje, e nunca antes de o compromisso existir. A recusa volta à
+        // Rita, que pergunta ao usuário em vez de chutar.
+        let limite = mes_de_referencia(pedido.ciclo, pedido.hoje).somar_meses(MESES_DA_PAUSA);
         if pedido.desde > limite {
             return Err(format!(
-                "o mês {} é depois do ciclo da ordem (o último mês possível é {}): pergunte ao usuário a partir de que mês pausar. Nada foi proposto.",
+                "o mês {} está a mais de 24 meses à frente (o último possível é {}): confira o ano com o usuário (`perguntar`). Nada foi proposto.",
                 mes_e_ano(pedido.desde),
                 mes_e_ano(limite)
             ));
         }
-        let mais_antigo = Competencia::de_data(pedido.hoje).somar_meses(-24);
+        let mais_antigo = Competencia::de_data(pedido.hoje).somar_meses(-MESES_DA_PAUSA);
         if pedido.desde < mais_antigo {
             return Err(format!(
                 "o mês {} tem mais de 24 meses: confira o ano com o usuário (`perguntar`). Nada foi proposto.",

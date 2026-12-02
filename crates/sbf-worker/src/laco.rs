@@ -1253,6 +1253,7 @@ impl Worker {
         let config = sbf_hub::Config {
             base: self.config.hub.base.clone(),
             plugin: self.config.hub.plugin.clone(),
+            arquivo_dos_ciclos: Some(self.dados.pasta.join("hub-ciclos.json")),
             ..sbf_hub::Config::default()
         };
         let (ponte, parar) = (self.ponte.clone(), Arc::clone(parar));

@@ -194,6 +194,7 @@ impl Cenario {
             republicar_ms: 15 * 60_000,
             recuo_inicial_ms: 10,
             recuo_maximo_ms: 80,
+            arquivo_dos_ciclos: None,
         };
         let (p, pl, rita, r, pa) = (
             ponte.clone(),
