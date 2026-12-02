@@ -15,23 +15,29 @@
 //! | [`cliente`] | o cliente M2M do Gateway (HTTP síncrono) |
 //! | [`despacho`] | a ação do Gateway vira chamada ao plano e resultado em português |
 //! | [`resumo`] | o alerta das 8h |
+//! | [`envio`] | a costura do comprovante compartilhado: o recebedor que grava no cofre |
 //! | [`ponte`] | a ponte rodando numa thread, com estado observável |
 //!
 //! Privacidade (D10): nenhuma Tela, alerta ou log leva CPF, CNPJ, conta, chave nem ID do Pix.
 
 pub mod cliente;
 pub mod despacho;
+pub mod envio;
 pub mod falso;
 pub mod formato;
 pub mod manifesto;
 pub mod plano;
 pub mod ponte;
 pub mod privacidade;
+mod recebimento;
 pub mod resumo;
 pub mod telas;
 
+pub use envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 pub use plano::{
     AUTOR_HUB, AcaoDeDesfazer, AcaoDeInformar, ErroDoPlano, EstadoDaLinha, LinhaDoHub,
     MotivoDaRecusa, PagamentoDoHub, PlanoDoHub, ProvaDoHub, ResultadoDaAcao, VisaoDoCiclo,
 };
-pub use ponte::{Config, Credenciais, EstadoDaPonte, Ponte, Relogio, RelogioDoSistema};
+pub use ponte::{
+    Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, Relogio, RelogioDoSistema,
+};

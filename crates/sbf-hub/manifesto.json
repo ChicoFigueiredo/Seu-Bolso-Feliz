@@ -6,7 +6,15 @@
   "type": "declarative",
   "minHubVersion": "0.13.0",
   "minSdkVersion": "0.7.1",
-  "requestedCapabilities": [],
+  "requestedCapabilities": ["share.receive"],
+  "shareTargets": [
+    {
+      "id": "comprovante",
+      "label": "Comprovante no SBF",
+      "accepts": ["image", "pdf"],
+      "suggestFor": ["receipt"]
+    }
+  ],
   "enabled": true,
   "icon": "bolso",
   "homeScreen": "falta-pagar"

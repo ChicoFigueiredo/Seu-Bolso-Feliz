@@ -23,7 +23,9 @@
 //!     decisão, proposta nem Caixa de entrada). Lotes pequenos com pausa, com retomada.
 //! 11. **Ponte com o Chico Hub** (spec 18): se `hub.ativo` e o plano está injetado, o worker
 //!     sobe a thread da ponte (o long-poll não cabe no passo de 1 s); a cada passo o laço copia o
-//!     estado dela para `worker-estado.json` e os eventos dela para o log.
+//!     estado dela para `worker-estado.json` e os eventos dela para o log. Com o recebedor
+//!     injetado, a ponte também consome o comprovante que o celular compartilha (F3); o log só
+//!     ganha "envio recebido" com o tamanho e o tipo.
 //!
 //! O que cada etapa **faz** de verdade vem por trait ([`ColetorDeNuvem`], [`Triador`]), para
 //! o laço ser testável sem rclone nem `claude`. O estado vai para `worker-estado.json` a cada
@@ -39,7 +41,7 @@ use rusqlite::Connection;
 use sbf_coleta::pastas::{self, Contadores, Opcoes, Varredor, Vigia};
 use sbf_inventario::caixa_de_entrada;
 
-use sbf_hub::{Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, RelogioDoSistema};
+use sbf_hub::{Credenciais, EstadoDaPonte, PlanoDoHub, Ponte, RecebedorDeEnvios, RelogioDoSistema};
 
 use crate::config::{Config, hora_local};
 use crate::estado::{EstadoDoWorker, UltimaColeta, agora};
@@ -425,13 +427,17 @@ pub const INTERVALO_DOS_PONTOS: u64 = 6 * 3600;
 pub const BATIMENTO_DO_ESTADO: u64 = 10;
 
 /// O que o `sbf` entrega ao worker para a ponte com o Hub subir: a credencial M2M (do
-/// Chaveiro) e o plano do controle mensal (o adaptador sobre o `sbf-planejamento`). Cada peça
-/// pode faltar: a ponte só sobe com as duas, e o estado diz qual falta.
+/// Chaveiro), o plano do controle mensal (o adaptador sobre o `sbf-planejamento`) e, para o
+/// comprovante compartilhado pelo celular, o recebedor que grava no cofre. A credencial e o plano
+/// podem faltar: a ponte só sobe com os dois, e o estado diz qual falta. Sem recebedor a ponte
+/// sobe, mas nenhum envio do celular é consumido.
 pub struct PreparoDoHub {
     /// A credencial M2M do plugin, se está no Chaveiro.
     pub credenciais: Option<Credenciais>,
     /// O plano, se o adaptador existe.
     pub plano: Option<Box<dyn PlanoDoHub>>,
+    /// Quem guarda o comprovante que o celular compartilha (spec 18, F3).
+    pub recebedor: Option<Box<dyn RecebedorDeEnvios>>,
 }
 
 impl std::fmt::Debug for PreparoDoHub {
@@ -1210,9 +1216,13 @@ impl Worker {
             self.ponte.desligar();
             return None;
         }
-        let (credenciais, plano) = match self.hub.take() {
-            Some(PreparoDoHub { credenciais, plano }) => (credenciais, plano),
-            None => (None, None),
+        let (credenciais, plano, recebedor) = match self.hub.take() {
+            Some(PreparoDoHub {
+                credenciais,
+                plano,
+                recebedor,
+            }) => (credenciais, plano, recebedor),
+            None => (None, None, None),
         };
         let Some(plano) = plano else {
             let _ = self.registro.registrar(&Evento::Hub {
@@ -1238,7 +1248,14 @@ impl Worker {
         std::thread::Builder::new()
             .name("sbf-hub".to_owned())
             .spawn(move || {
-                ponte.rodar(config, credenciais, plano, &RelogioDoSistema, &parar);
+                ponte.rodar_com_envios(
+                    config,
+                    credenciais,
+                    plano,
+                    recebedor,
+                    &RelogioDoSistema,
+                    &parar,
+                );
             })
             .ok()
     }
@@ -1247,6 +1264,12 @@ impl Worker {
     fn sincronizar_a_ponte(&mut self) {
         for evento in self.ponte.colher_eventos() {
             let _ = self.registro.registrar(&Evento::Hub { evento });
+        }
+        for e in self.ponte.colher_envios() {
+            let _ = self.registro.registrar(&Evento::EnvioDoHub {
+                tamanho: e.tamanho,
+                mime: e.mime,
+            });
         }
         if !self.config.hub.ativo {
             return;

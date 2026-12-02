@@ -42,7 +42,17 @@ mod testes {
         assert_eq!(m["name"], "Seu Bolso Feliz");
         assert_eq!(m["homeScreen"], "falta-pagar");
         assert_eq!(m["icon"], ID_DO_ICONE);
-        assert_eq!(m["requestedCapabilities"], json!([]));
+        // F3: o SBF recebe o comprovante compartilhado (D13). Só imagem e PDF; link segue no DAG.
+        assert_eq!(m["requestedCapabilities"], json!(["share.receive"]));
+        assert_eq!(
+            m["shareTargets"],
+            json!([{
+                "id": "comprovante",
+                "label": "Comprovante no SBF",
+                "accepts": ["image", "pdf"],
+                "suggestFor": ["receipt"]
+            }])
+        );
         assert_eq!(m["minHubVersion"], "0.13.0");
         assert_eq!(m["minSdkVersion"], "0.7.1");
         assert_eq!(m["schemaVersion"], 1);

@@ -172,6 +172,14 @@ pub enum Evento<'a> {
         /// O rótulo (`tela_publicada`, `acao_aplicada`, `sem_conexao`...).
         evento: &'static str,
     },
+    /// Um comprovante do celular foi guardado no cofre (spec 18, F3). Só o tamanho e o tipo:
+    /// nunca o nome, o texto do OCR, a nota nem o conteúdo (F3-CA-09).
+    EnvioDoHub {
+        /// Bytes do arquivo.
+        tamanho: usize,
+        /// O tipo (`image/jpeg`, `image/png`, `image/webp` ou `application/pdf`).
+        mime: &'static str,
+    },
     /// Um passo falhou.
     Falhou {
         /// O passo (`vigia`, `reconciliacao`, `nuvem`, `mensageiros`, `telegram`, `triagem`,
@@ -263,6 +271,9 @@ impl fmt::Display for Evento<'_> {
             Self::Padroes { feitos, total } => write!(f, "padroes: {feitos} de {total}"),
             Self::Vinculou { n } => write!(f, "vinculou automaticamente n={n}"),
             Self::Hub { evento } => write!(f, "hub evento={evento}"),
+            Self::EnvioDoHub { tamanho, mime } => {
+                write!(f, "hub envio recebido tamanho={tamanho} mime={mime}")
+            }
             Self::Falhou { passo, falha } => write!(f, "falhou passo={passo} causa={falha}"),
             Self::FalhouConta {
                 passo,
@@ -412,5 +423,22 @@ mod testes {
             "{t}"
         );
         assert!(!t.contains('/'), "nenhum caminho: {t}");
+    }
+
+    #[test]
+    fn o_envio_do_celular_registra_so_o_tamanho_e_o_tipo() {
+        let d = tempfile::tempdir().unwrap();
+        let caminho = d.path().join("worker.log");
+        let mut r = Registro::abrir(&caminho).unwrap();
+        r.registrar(&Evento::EnvioDoHub {
+            tamanho: 1234,
+            mime: "image/png",
+        })
+        .unwrap();
+        let t = std::fs::read_to_string(&caminho).unwrap();
+        assert!(
+            t.contains("hub envio recebido tamanho=1234 mime=image/png"),
+            "{t}"
+        );
     }
 }

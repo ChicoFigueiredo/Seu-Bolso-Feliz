@@ -34,6 +34,7 @@ mod entrada;
 mod estacao;
 mod gmail;
 mod hub;
+mod hub_envio;
 mod inventario;
 mod mcp;
 mod ocr;

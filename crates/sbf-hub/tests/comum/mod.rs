@@ -37,6 +37,31 @@ pub struct Estado {
     pub falhas_503: usize,
     pub rejeitar_credencial: bool,
     pub pedidos_sem_token: usize,
+    /// Os envios (shares) que ainda não receberam `ack`, na ordem de chegada.
+    pub envios: Vec<Envio>,
+    /// O `ack` de cada envio: o corpo recebido.
+    pub acks: HashMap<String, Value>,
+    /// Quantas vezes cada envio foi entregue por `shares/next`.
+    pub entregas: HashMap<String, usize>,
+    /// Quantos downloads foram feitos de cada envio.
+    pub downloads: HashMap<String, usize>,
+    /// Depois de quantos ms um envio entregue e sem `ack` volta (o Gateway real: 5 min).
+    pub lease_ms: u64,
+    /// Os próximos downloads vêm com um byte trocado.
+    pub corromper_downloads: usize,
+    /// O `shares/next` e o resto de `shares.consume` respondem 403 (credencial sem o escopo).
+    pub sem_escopo_de_envios: bool,
+    /// Os próximos downloads respondem 503.
+    pub falhas_503_no_download: usize,
+    /// Os próximos `ack` respondem 503.
+    pub falhas_503_no_ack: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct Envio {
+    pub registro: Value,
+    pub bytes: Vec<u8>,
+    pub entregue_em: Option<Instant>,
 }
 
 #[derive(Debug, Clone)]
@@ -294,9 +319,135 @@ async fn resolver(
     }
 }
 
+fn escopo_de_envios(e: &mut Estado, h: &HeaderMap) -> Option<Response> {
+    if !autenticado(e, h) {
+        return Some(erro(401, "UNAUTHENTICATED", "token"));
+    }
+    if e.sem_escopo_de_envios {
+        return Some(erro(403, "CAPABILITY_DENIED", "shares.consume"));
+    }
+    None
+}
+
+async fn proximo_envio(
+    State(s): State<Compartilhado>,
+    Path(_plugin): Path<String>,
+    Query(q): Query<Espera>,
+    h: HeaderMap,
+) -> Response {
+    let limite = Instant::now() + Duration::from_millis(q.espera.unwrap_or(0).min(30_000));
+    loop {
+        {
+            let mut e = s.lock().unwrap();
+            if let Some(r) = escopo_de_envios(&mut e, &h) {
+                return r;
+            }
+            let lease = Duration::from_millis(e.lease_ms);
+            let devido = e
+                .envios
+                .iter()
+                .position(|x| x.entregue_em.is_none_or(|quando| quando.elapsed() >= lease));
+            if let Some(i) = devido {
+                e.envios[i].entregue_em = Some(Instant::now());
+                let registro = e.envios[i].registro.clone();
+                let id = registro["shareId"].as_str().unwrap().to_owned();
+                *e.entregas.entry(id).or_default() += 1;
+                return resposta(200, &json!({"share": registro, "requestId": "r"}));
+            }
+        }
+        if Instant::now() >= limite {
+            return StatusCode::NO_CONTENT.into_response();
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+async fn arquivo_do_envio(
+    State(s): State<Compartilhado>,
+    Path((_plugin, id)): Path<(String, String)>,
+    h: HeaderMap,
+) -> Response {
+    let mut e = s.lock().unwrap();
+    if let Some(r) = escopo_de_envios(&mut e, &h) {
+        return r;
+    }
+    if e.falhas_503_no_download > 0 {
+        e.falhas_503_no_download -= 1;
+        return erro(503, "DELIVERY_DEGRADED", "fora");
+    }
+    let corromper = e.corromper_downloads > 0;
+    let Some(envio) = e
+        .envios
+        .iter()
+        .find(|x| x.registro["shareId"] == id.as_str() && x.entregue_em.is_some())
+        .cloned()
+    else {
+        return erro(404, "NOT_FOUND", "arquivo");
+    };
+    *e.downloads.entry(id).or_default() += 1;
+    let mut bytes = envio.bytes;
+    if corromper {
+        e.corromper_downloads -= 1;
+        if let Some(b) = bytes.first_mut() {
+            *b ^= 0xff;
+        }
+    }
+    let mime = envio.registro["file"]["mime"].as_str().unwrap().to_owned();
+    (StatusCode::OK, [("content-type", mime)], bytes).into_response()
+}
+
+async fn ack_do_envio(
+    State(s): State<Compartilhado>,
+    Path((_plugin, id)): Path<(String, String)>,
+    h: HeaderMap,
+    corpo: Bytes,
+) -> Response {
+    let mut e = s.lock().unwrap();
+    if let Some(r) = escopo_de_envios(&mut e, &h) {
+        return r;
+    }
+    if e.falhas_503_no_ack > 0 {
+        e.falhas_503_no_ack -= 1;
+        return erro(503, "DELIVERY_DEGRADED", "fora");
+    }
+    let ack: Value = serde_json::from_slice(&corpo).unwrap_or(Value::Null);
+    let resultado = ack["outcome"].as_str();
+    // O contrato: `outcome` confirmed|rejected; `message` (1 a 200) é obrigatório ao rejeitar.
+    let mensagem_ok = ack["message"]
+        .as_str()
+        .is_some_and(|m| (1..=200).contains(&m.chars().count()));
+    match resultado {
+        Some("confirmed") => {}
+        Some("rejected") if mensagem_ok => {}
+        _ => return erro(400, "VALIDATION_ERROR", "ack"),
+    }
+    if let Some(antes) = e.acks.get(&id) {
+        return if antes["outcome"] == ack["outcome"] {
+            resposta(200, &json!({"share": {"shareId": id}, "requestId": "r"}))
+        } else {
+            erro(409, "IDEMPOTENCY_CONFLICT", "outro desfecho")
+        };
+    }
+    let entregue = e
+        .envios
+        .iter()
+        .any(|x| x.registro["shareId"] == id.as_str() && x.entregue_em.is_some());
+    if !entregue {
+        return erro(404, "NOT_FOUND", "envio");
+    }
+    // O ack apaga o arquivo (e o envio sai da fila).
+    e.envios.retain(|x| x.registro["shareId"] != id.as_str());
+    e.acks.insert(id.clone(), ack);
+    resposta(200, &json!({"share": {"shareId": id}, "requestId": "r"}))
+}
+
 impl GatewayFalso {
     pub fn iniciar() -> Self {
-        let estado: Compartilhado = Arc::new(Mutex::new(Estado::default()));
+        let estado: Compartilhado = Arc::new(Mutex::new(Estado {
+            // O prazo de reentrega do Gateway real é 5 min; nos testes, quase na hora.
+            lease_ms: 30,
+            ..Estado::default()
+        }));
         let ouvinte = TcpListener::bind("127.0.0.1:0").unwrap();
         ouvinte.set_nonblocking(true).unwrap();
         let porta = ouvinte.local_addr().unwrap().port();
@@ -309,6 +460,9 @@ impl GatewayFalso {
             .route("/v1/plugins/{p}/actions/{a}/result", post(resultado))
             .route("/v1/plugins/{p}/alerts", post(alerta))
             .route("/v1/plugins/{p}/alerts/{a}/resolve", post(resolver))
+            .route("/v1/plugins/{p}/shares/next", get(proximo_envio))
+            .route("/v1/plugins/{p}/shares/{s}/file", get(arquivo_do_envio))
+            .route("/v1/plugins/{p}/shares/{s}/ack", post(ack_do_envio))
             .with_state(Arc::clone(&estado));
         let fio = std::thread::spawn(move || {
             let rt = tokio::runtime::Builder::new_multi_thread()
@@ -350,6 +504,60 @@ impl GatewayFalso {
             "durable": true,
             "clientRequestId": format!("c-{id}"),
         }));
+    }
+
+    /// Põe um envio de arquivo na fila do plugin (`extras`: `ocrText`, `capturedAt`, `note`,
+    /// `sharedAt`, `tags`). O `sha256` e o tamanho vêm dos bytes.
+    pub fn enfileirar_envio(&self, id: &str, nome: &str, mime: &str, bytes: &[u8], extras: &Value) {
+        use sha2::{Digest as _, Sha256};
+        let sha: String = Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        let mut registro = json!({
+            "shareId": id,
+            "pluginId": "br.chico.seu-bolso-feliz",
+            "targetId": "comprovante",
+            "kind": "file",
+            "file": {"name": nome, "mime": mime, "size": bytes.len(), "sha256": sha},
+            "tags": [],
+            "state": "pending",
+            "createdAt": "2026-12-01T15:00:00.000Z",
+            "deliveryCount": 0,
+        });
+        for (k, v) in extras.as_object().into_iter().flatten() {
+            registro[k] = v.clone();
+        }
+        self.estado().envios.push(Envio {
+            registro,
+            bytes: bytes.to_vec(),
+            entregue_em: None,
+        });
+    }
+
+    /// Põe um envio de link (`kind: "url"`) na fila.
+    pub fn enfileirar_envio_de_link(&self, id: &str, url: &str) {
+        self.estado().envios.push(Envio {
+            registro: json!({
+                "shareId": id, "pluginId": "br.chico.seu-bolso-feliz", "targetId": "comprovante",
+                "kind": "url", "url": url, "tags": [], "state": "pending",
+                "createdAt": "2026-12-01T15:00:00.000Z", "deliveryCount": 0,
+            }),
+            bytes: Vec::new(),
+            entregue_em: None,
+        });
+    }
+
+    pub fn ack(&self, id: &str) -> Option<Value> {
+        self.estado().acks.get(id).cloned()
+    }
+
+    pub fn downloads_de(&self, id: &str) -> usize {
+        self.estado().downloads.get(id).copied().unwrap_or(0)
+    }
+
+    pub fn entregas(&self, id: &str) -> usize {
+        self.estado().entregas.get(id).copied().unwrap_or(0)
     }
 
     /// O Gateway "reiniciou": todos os tokens deixam de valer.

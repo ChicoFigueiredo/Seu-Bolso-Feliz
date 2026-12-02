@@ -382,6 +382,13 @@ pub fn preparo(cofre: &Path) -> PreparoDoHub {
             .ok()
             .and_then(|c| credenciais_do_chaveiro(&c)),
         plano: plano_do_hub(cofre),
+        // O comprovante que o celular compartilha (spec 18, F3): grava no cofre e na Caixa de
+        // entrada. Sem a pasta do cofre, a ponte nem sobe (o plano também falta).
+        recebedor: cofre.is_dir().then(|| {
+            Box::new(crate::hub_envio::RecebedorDoCofre::novo(
+                cofre.to_path_buf(),
+            )) as Box<dyn sbf_hub::RecebedorDeEnvios>
+        }),
     }
 }
 

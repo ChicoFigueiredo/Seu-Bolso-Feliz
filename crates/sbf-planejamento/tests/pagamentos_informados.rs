@@ -174,7 +174,7 @@ fn banco_na_versao_9(caminho: &Path) -> String {
         true,
     );
     c.execute_batch(
-        "DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver;
+        "DROP TABLE pagamento_informado; DROP TABLE hub_acao; DROP TABLE para_resolver; DROP TABLE ordem_do_hub;
          PRAGMA user_version = 9;",
     )
     .expect("voltar à versão 9");
@@ -198,7 +198,7 @@ fn migracao_converte_cada_pago_informado_em_pagamento_sem_mudar_total() {
     let id = banco_na_versao_9(&caminho);
 
     let s = servico_em(&caminho);
-    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 10);
+    assert_eq!(s.banco.versao_do_esquema().expect("ok"), 11);
 
     let nov = ocorrencia(&s, &id, comp(2026, 11));
     assert_eq!(nov.pago_informado, Some(Centavos(30_000)));
@@ -305,7 +305,7 @@ fn migracao_faz_backup_integro_antes_de_migrar_e_so_uma_vez() {
         .expect("ok");
     assert_eq!(integro, "ok");
 
-    // Já na versão 10: abrir de novo não copia nada.
+    // Já na versão atual: abrir de novo não copia nada.
     drop(servico_em(&caminho));
     assert_eq!(pastas_de_backup(&caminho).len(), 1);
 }

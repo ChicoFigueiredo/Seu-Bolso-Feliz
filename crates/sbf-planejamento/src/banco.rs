@@ -23,7 +23,7 @@ use crate::{
 };
 
 /// A versão do esquema que este código cria e entende.
-pub const VERSAO_DO_ESQUEMA: u32 = 10;
+pub const VERSAO_DO_ESQUEMA: u32 = 11;
 
 const ESPERA_OCUPADO: Duration = Duration::from_secs(30);
 
@@ -371,6 +371,24 @@ const MIGRACOES: &[&str] = &[
     CREATE TRIGGER hub_acao_sem_delete BEFORE DELETE ON hub_acao
     BEGIN SELECT RAISE(ABORT, 'o histórico só cresce'); END;
     CREATE TRIGGER para_resolver_sem_delete BEFORE DELETE ON para_resolver
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    ",
+    // 11: a fila de ordens do Hub (spec 18, F3): a nota de um envio, ou uma busca, que a Rita
+    // atende depois. O id do envio é `envio:<shareId>`, então reenfileirar não duplica.
+    "
+    CREATE TABLE ordem_do_hub (
+        id               TEXT PRIMARY KEY,
+        origem           TEXT NOT NULL CHECK (origem IN ('busca', 'envio')),
+        texto            TEXT NOT NULL,
+        dia_do_envio     TEXT NOT NULL,
+        ocorrencia       TEXT,
+        documento_sha256 TEXT,
+        criada_em        TEXT NOT NULL,
+        estado           TEXT NOT NULL DEFAULT 'nova',
+        resposta         TEXT
+    );
+    CREATE INDEX ordem_do_hub_por_estado ON ordem_do_hub (estado, criada_em);
+    CREATE TRIGGER ordem_do_hub_sem_delete BEFORE DELETE ON ordem_do_hub
     BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
     ",
 ];
