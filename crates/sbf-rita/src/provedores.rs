@@ -195,7 +195,7 @@ impl ConfiguracaoDeRita {
                 // `http://localhost` não basta (`http://localhost.exemplo.com` é outro host).
                 sbf_ia::validar_endereco(p.endereco.as_deref().unwrap_or("")).map_err(|_| {
                     format!(
-                        "{}: o endereço precisa ser https (http só em localhost)",
+                        "{}: o endereço precisa ser https (http só em localhost ou na Tailscale)",
                         p.nome
                     )
                 })?;

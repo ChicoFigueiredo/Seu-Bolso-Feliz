@@ -45,6 +45,27 @@ fn eh_loopback(host: &str) -> bool {
     matches!(host, "localhost" | "127.0.0.1" | "[::1]")
 }
 
+/// Máquina da tailnet (Tailscale): nome MagicDNS `<máquina>.<tailnet>.ts.net` ou IP da faixa
+/// 100.64.0.0/10. O tráfego vai cifrado pelo WireGuard da Tailscale, então `http://` é aceitável
+/// como em loopback (é como a Rita chega ao IA Hub no cerebro).
+fn eh_tailnet(host: &str) -> bool {
+    let host = host.to_ascii_lowercase();
+    if let Some(nome) = host.strip_suffix(".ts.net") {
+        let partes: Vec<&str> = nome.split('.').collect();
+        return partes.len() == 2
+            && partes.iter().all(|p| {
+                !p.is_empty() && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            });
+    }
+    match host.parse::<std::net::Ipv4Addr>() {
+        Ok(ip) => {
+            let [a, b, _, _] = ip.octets();
+            a == 100 && (64..128).contains(&b)
+        }
+        Err(_) => false,
+    }
+}
+
 /// Lê o endereço dado pelo usuário. Só `https://` ou `http://` em loopback.
 pub(crate) fn ler_endereco(dado: &str) -> ResultadoDeIa<EnderecoLido> {
     let dado = dado.trim().trim_end_matches('/');
@@ -65,9 +86,9 @@ pub(crate) fn ler_endereco(dado: &str) -> ResultadoDeIa<EnderecoLido> {
             .rsplit_once(':')
             .filter(|(_, porta)| porta.bytes().all(|b| b.is_ascii_digit()))
             .map_or(autoridade, |(h, _)| h);
-        if !eh_loopback(host) || resto.contains(['?', '#', ' ']) {
+        if !(eh_loopback(host) || eh_tailnet(host)) || resto.contains(['?', '#', ' ']) {
             return Err(ErroDeIa::Indisponivel(
-                "o endereço precisa ser https (http só em localhost)".to_owned(),
+                "o endereço precisa ser https (http só em localhost ou na Tailscale)".to_owned(),
             ));
         }
         let caminho = &resto[autoridade.len()..];
@@ -86,7 +107,7 @@ pub(crate) fn ler_endereco(dado: &str) -> ResultadoDeIa<EnderecoLido> {
 
 /// Confere um endereço dado pelo usuário com a mesma leitura estrita que o provedor usa para
 /// abrir a conexão: `https://`, ou `http://` só em loopback (host exatamente `localhost`,
-/// `127.0.0.1` ou `[::1]`). Quem valida a configuração chama esta função, para não aceitar
+/// `127.0.0.1` ou `[::1]`) ou na tailnet (`<máquina>.<tailnet>.ts.net`, 100.64.0.0/10). Quem valida a configuração chama esta função, para não aceitar
 /// um endereço que o provedor depois recusaria (ou, pior, que um prefixo enganoso deixaria
 /// passar, como `http://localhost.exemplo.com`).
 ///
@@ -209,8 +230,20 @@ mod testes {
             "http://localhost:11434/v1",
             "http://127.0.0.1:8080/v1",
             "http://[::1]:11434/v1",
+            "http://cerebro.tailaf0880.ts.net:4000/v1",
+            "http://100.82.105.82:4000/v1",
         ] {
             assert!(validar_endereco(bom).is_ok(), "{bom}");
+        }
+        for ruim in [
+            "http://ts.net/v1",
+            "http://x.ts.net/v1",
+            "http://a.b.c.ts.net/v1",
+            "http://cerebro.tailaf0880.ts.net.evil.com/v1",
+            "http://100.128.0.1/v1",
+            "http://100.63.255.1/v1",
+        ] {
+            assert!(validar_endereco(ruim).is_err(), "{ruim}");
         }
         for ruim in [
             "http://localhost.evil.com",
