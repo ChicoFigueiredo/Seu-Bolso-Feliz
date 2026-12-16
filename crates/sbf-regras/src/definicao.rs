@@ -361,7 +361,8 @@ pub struct Extracao {
 }
 
 /// O que propor com os campos extraídos. Os campos usados são `valor_centavos`, `data`
-/// (ou `vencimento`, na fatura), `conta` e `cartao`.
+/// (ou `vencimento`, na fatura), `data_pagamento` (opcional, na conciliação), `conta` e
+/// `cartao`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ModeloDeProposta {
@@ -421,6 +422,7 @@ impl ModeloDeProposta {
                     .map_err(|m| format!("proposta conciliar_ocorrencia não gerada: {m}"))?,
                 janela_dias: *janela_dias,
                 compromisso: compromisso.clone(),
+                data_pagamento: data("data_pagamento").ok(),
             }),
             Self::VincularOcorrencia {
                 compromisso,

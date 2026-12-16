@@ -191,6 +191,7 @@ fn prestacao_caixa_propoe_conciliar_e_mostra_o_resumo() {
             data: "2026-11-09".to_owned(),
             janela_dias: 5,
             compromisso: Some("Prestação Casa".to_owned()),
+            data_pagamento: None,
         }]
     );
 }

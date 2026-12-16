@@ -297,6 +297,11 @@ pub enum Proposta {
         janela_dias: u32,
         /// Um nome para achar o compromisso ("Energia"), se a regra sabe.
         compromisso: Option<String>,
+        /// Quando o pagamento caiu (AAAA-MM-DD), se o documento diz. `data` acha a
+        /// ocorrência (a competência); esta acha o débito de um pagamento feito depois da
+        /// janela do vencimento. Ausente, nada muda (nem a serialização).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        data_pagamento: Option<String>,
     },
     /// Anexar o documento à ocorrência do mês de um compromisso, sem exigir valor nem débito no
     /// extrato (a cobrança em dólar no cartão nunca bate o valor). Só liga o arquivo.
