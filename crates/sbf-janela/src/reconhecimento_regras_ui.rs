@@ -771,15 +771,20 @@ fn descrever_proposta(pr: &Proposta) -> String {
             valor_centavos,
             data,
             compromisso,
+            data_pagamento,
             ..
         } => format!(
-            "conciliar a ocorrência{} com o débito de {} perto de {}",
+            "conciliar a ocorrência{} com o débito de {} perto de {}{}",
             compromisso
                 .as_deref()
                 .map(|c| format!(" de {c}"))
                 .unwrap_or_default(),
             dinheiro(*valor_centavos),
-            dia(data)
+            dia(data),
+            data_pagamento
+                .as_deref()
+                .map(|p| format!(" (pago em {})", dia(p)))
+                .unwrap_or_default()
         ),
         Proposta::VincularOcorrencia {
             data, compromisso, ..

@@ -603,12 +603,14 @@ pub(crate) fn sugerir_das_propostas(
                 data,
                 janela_dias,
                 compromisso,
+                data_pagamento,
             } => conciliar_ocorrencia(
                 &ctx,
                 *valor_centavos,
                 data,
                 *janela_dias,
                 compromisso.as_deref(),
+                data_pagamento.as_deref(),
             ),
             Proposta::VincularOcorrencia {
                 data,
@@ -909,6 +911,7 @@ fn conciliar_ocorrencia(
     data: &str,
     janela: u32,
     compromisso: Option<&str>,
+    data_pagamento: Option<&str>,
 ) -> Achado<Resolvida> {
     let (Some(plan), Some(d)) = (ctx.plan, Data::de_iso(data)) else {
         return Ok(Resolvida::Nada(
@@ -941,6 +944,18 @@ fn conciliar_ocorrencia(
             .map(|c| (c.movimento.clone(), c.mesma_conta || c.bate_assinatura))
             .collect(),
     );
+    // O caminho de sempre vem primeiro. Sem nenhum débito de valor exato na janela do
+    // vencimento, e com a data do pagamento no documento, o pagamento atrasado se acha pela
+    // data em que caiu.
+    let (escolhido, em_atraso) = match escolhido {
+        None if candidatos.is_empty() => {
+            match debito_do_pagamento_atrasado(ctx, plan, ocorrencia, valor, data_pagamento)? {
+                Some((movimento, conta_ok)) => (Some((movimento, conta_ok)), true),
+                None => (None, false),
+            }
+        }
+        outro => (outro, false),
+    };
     let Some((movimento, conta_ok)) = escolhido else {
         return Ok(Resolvida::Nada(
             "não achei no extrato um único débito de valor exato para esta ocorrência".to_owned(),
@@ -951,11 +966,12 @@ fn conciliar_ocorrencia(
     Ok(Resolvida::Sugestao(Box::new(
         Sugestao::ConciliarOcorrencia {
             rotulo: format!(
-                "Conciliar {} · {:02}/{} com o débito de {} no extrato",
+                "Conciliar {} · {:02}/{} com o débito de {} no extrato{}",
                 ocorrencia.nome,
                 ocorrencia.id.competencia.mes,
                 ocorrencia.id.competencia.ano,
-                dia_mes(movimento.data)
+                dia_mes(movimento.data),
+                if em_atraso { " (pago em atraso)" } else { "" }
             ),
             conciliacao: Conciliacao {
                 ocorrencia: ocorrencia.id.clone(),
@@ -970,6 +986,56 @@ fn conciliar_ocorrencia(
             provas,
         },
     )))
+}
+
+/// Dias em volta da `data_pagamento` em que se procura o débito de um pagamento atrasado.
+const FOLGA_DO_PAGAMENTO_ATRASADO: i64 = 3;
+
+/// O débito de um pagamento feito depois da janela do vencimento: o do valor exato perto da
+/// `data_pagamento` do documento, que nenhuma outra ocorrência já segura (conciliação
+/// confirmada e não desfeita). Só débito (crédito nunca paga); empate não se adivinha, a conta
+/// da ocorrência desempata. O `bool` diz se a conta confere.
+fn debito_do_pagamento_atrasado(
+    ctx: &Contexto<'_>,
+    plan: &PlanejamentoSqlite,
+    ocorrencia: &Ocorrencia,
+    valor: i64,
+    data_pagamento: Option<&str>,
+) -> Achado<Option<(MovimentoDoExtrato, bool)>> {
+    let Some(pago) = data_pagamento.and_then(Data::de_iso) else {
+        return Ok(None);
+    };
+    let conta_da_ocorrencia = match ocorrencia.conta.as_deref().map(str::trim) {
+        Some(codigo) if !codigo.is_empty() => plan
+            .contas()?
+            .into_iter()
+            .find(|c| c.codigo.trim() == codigo)
+            .and_then(|c| c.conta_do_extrato),
+        _ => None,
+    };
+    let mut candidatos: Vec<(MovimentoDoExtrato, bool)> = Vec::new();
+    for m in ctx
+        .fonte
+        .movimentos(
+            pago.somar_dias(-FOLGA_DO_PAGAMENTO_ATRASADO),
+            pago.somar_dias(FOLGA_DO_PAGAMENTO_ATRASADO),
+        )
+        .into_iter()
+        .filter(|m| m.valor.0 < 0 && m.valor.0.abs() == valor.abs())
+    {
+        let seguro_por_outra = plan
+            .conciliacoes_do_movimento(&m.movimento)?
+            .iter()
+            .any(|c| c.confirmada && c.ocorrencia != ocorrencia.id);
+        if seguro_por_outra {
+            continue;
+        }
+        let conta_ok = conta_da_ocorrencia
+            .as_deref()
+            .is_some_and(|c| mesma_conta(c, &m.conta_do_extrato));
+        candidatos.push((m, conta_ok));
+    }
+    Ok(escolher_unico(candidatos))
 }
 
 fn tipo_do_documento(t: TipoDoDocumento) -> TipoDeDocumento {
