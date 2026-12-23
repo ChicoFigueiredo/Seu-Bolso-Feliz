@@ -320,10 +320,22 @@ pub fn ligar_fontes(s: PlanejamentoSqlite, cofre: &Path) -> PlanejamentoSqlite {
     let s = s
         .com_movimentos(crate::mcp::movimentos_do_cofre(cofre))
         .com_documentos(Box::new(DocumentosDoCofre::novo(cofre)));
-    match crate::worker::pasta_de_dados(cofre) {
-        Ok(pasta) => s.com_coletas(Box::new(Coletas { pasta })),
-        Err(_) => s,
+    match pasta_das_coletas(cofre) {
+        Some(pasta) => s.com_coletas(Box::new(Coletas { pasta })),
+        None => s,
     }
+}
+
+/// Onde o worker grava o estado das coletas.
+#[cfg(not(test))]
+fn pasta_das_coletas(cofre: &Path) -> Option<PathBuf> {
+    crate::worker::pasta_de_dados(cofre).ok()
+}
+
+/// Teste nunca lê a pasta de dados de quem o roda.
+#[cfg(test)]
+fn pasta_das_coletas(cofre: &Path) -> Option<PathBuf> {
+    Some(cofre.join("dados-de-teste"))
 }
 
 #[cfg(test)]
