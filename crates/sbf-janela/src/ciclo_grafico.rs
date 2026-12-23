@@ -13,6 +13,10 @@ const PLOT: f32 = 172.0;
 const PASSO_DO_PONTO: f32 = 15.0;
 /// A largura em que o saldo de agora aparece antes da queda do que já venceu.
 const DEGRAU_DE_HOJE: f32 = 9.0;
+/// A menor fatia do traçado que fica para os saldos positivos.
+const MINIMO_ACIMA_DO_ZERO: f32 = 0.45;
+/// O alto do traçado, reservado ao rótulo de hoje.
+const FAIXA_DO_ROTULO: f32 = 22.0;
 /// A margem de cada lado, para o primeiro e o último ponto caberem.
 const BORDA: f32 = 14.0;
 
@@ -165,6 +169,11 @@ pub(crate) fn circulo_tracejado(
     pintor.extend(egui::Shape::dashed_line(&pontos, traco, 2.5, 2.5));
 }
 
+/// A parte da altura que fica acima do zero: proporcional, mas nunca uma tira ilegível.
+fn acima_do_zero(maior: f32, menor: f32) -> f32 {
+    (maior / (maior - menor.min(0.0))).clamp(MINIMO_ACIMA_DO_ZERO, 0.94)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn traco(
     ui: &Ui,
@@ -183,11 +192,18 @@ fn traco(
     let todos = || saldos.iter().chain([&agora]).map(|s| s.0);
     let maior = todos().max().unwrap_or(0).max(1) as f32;
     let menor = todos().min().unwrap_or(0) as f32;
-    // Folga para o rótulo de hoje em cima e para o zero não colar no fundo.
-    let mx = maior * 1.04;
-    let mn = menor.min(-maior * 0.06);
-    let y = |v: f32| rect.top() + 14.0 + (mx - v) / (mx - mn) * (PLOT - 14.0);
-    let zero = y(0.0).round();
+    let (topo_da_escala, fundo_da_escala) = (rect.top() + FAIXA_DO_ROTULO, rect.top() + PLOT);
+    let alto = fundo_da_escala - topo_da_escala;
+    let zero = (topo_da_escala + acima_do_zero(maior, menor) * alto).round();
+    // Acima e abaixo do zero cada lado tem a sua escala: um buraco muito fundo não achata o
+    // dinheiro que há.
+    let y = |v: f32| {
+        if v >= 0.0 {
+            zero - v / maior * (zero - topo_da_escala)
+        } else {
+            zero + v / menor * (fundo_da_escala - zero)
+        }
+    };
     let px = |d: usize| x(d as f32).round();
 
     // O preenchimento, um retângulo por patamar (dias iguais juntos, sem emenda).
@@ -273,12 +289,24 @@ fn traco(
     // O fundo do buraco.
     if let Some(b) = ciclo::buraco(saldos, g.inicio, g.hoje) {
         let d = usize::try_from(g.inicio.dias_ate(b.dia)).unwrap_or(0);
-        let onde = y(b.fundo.0 as f32) - 8.0;
+        let onde = (y(b.fundo.0 as f32) - 8.0).max(zero + 10.0);
         let (ancora, xr) = if px(d) > rect.left() + 110.0 {
             (Align2::RIGHT_CENTER, px(d) - 8.0)
         } else {
             (Align2::LEFT_CENTER, px(d) + 8.0)
         };
         texto(pos2(xr, onde), ancora, &ciclo::reais(b.fundo), p.ouro);
+    }
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn um_buraco_fundo_nao_achata_o_dinheiro_que_ha() {
+        assert_eq!(acima_do_zero(1_000.0, -100_000.0), MINIMO_ACIMA_DO_ZERO);
+        assert_eq!(acima_do_zero(1.0, -1.0), 0.5);
+        assert_eq!(acima_do_zero(100_000.0, 0.0), 0.94);
     }
 }
