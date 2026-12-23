@@ -299,7 +299,16 @@ fn recorrente_do_alvo(c: &Connection, alteracao: &Alteracao) -> Resultado<Option
         | Alteracao::DefinirApelidoDaConta { .. }
         | Alteracao::CriarModelo { .. }
         | Alteracao::NovaVersaoDoCalculo { .. } => None,
+        Alteracao::RecusarNoVigia {
+            recorrente,
+            ocorrencia,
+            ..
+        } => ocorrencia
+            .as_ref()
+            .map(|o| o.recorrente.clone())
+            .or_else(|| recorrente.clone()),
         Alteracao::DefinirAssinatura { recorrente, .. }
+        | Alteracao::DefinirVigias { recorrente, .. }
         | Alteracao::AplicarModelo { recorrente, .. }
         | Alteracao::DefinirParametro { recorrente, .. } => Some(recorrente.clone()),
     })

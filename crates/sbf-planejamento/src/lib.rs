@@ -1124,6 +1124,21 @@ pub enum Alteracao {
     DesvincularDocumento {
         id: String,
     },
+    /// Grava a lista de vigias do compromisso a partir de `desde` (spec 19); `None` tira a
+    /// lista desse `desde`.
+    DefinirVigias {
+        recorrente: String,
+        desde: Competencia,
+        vigias: Option<Vec<Vigia>>,
+    },
+    /// O usuário recusou o que um vigia perguntou: os `achados` não voltam para a ocorrência
+    /// e, sem achados, a pergunta não é refeita.
+    RecusarNoVigia {
+        pergunta: String,
+        recorrente: Option<String>,
+        ocorrencia: Option<IdOcorrencia>,
+        achados: Vec<String>,
+    },
     /// Desfaz uma conciliação (confirmada ou sugerida): exclusão lógica, com histórico. A
     /// ocorrência volta a poder ser sugerida.
     Desconciliar {

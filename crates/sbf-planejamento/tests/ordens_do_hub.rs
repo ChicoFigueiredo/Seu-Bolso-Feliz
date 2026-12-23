@@ -18,10 +18,10 @@ fn dia(a: i32, m: u8, d: u8) -> Data {
 }
 
 #[test]
-fn a_versao_do_esquema_e_a_13() {
-    assert_eq!(VERSAO_DO_ESQUEMA, 13);
+fn a_versao_do_esquema_e_a_14() {
+    assert_eq!(VERSAO_DO_ESQUEMA, 14);
     let s = servico();
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 13);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 14);
 }
 
 #[test]
@@ -208,7 +208,7 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
         drop(Banco::abrir(&caminho).expect("abrir"));
         let c = Connection::open(&caminho).expect("c");
         c.execute_batch(
-            "DROP TRIGGER ordem_do_hub_sem_delete; DROP TABLE ordem_do_hub;\n         DROP TRIGGER proposta_do_hub_sem_delete; DROP TABLE proposta_do_hub;\n         PRAGMA user_version = 10;",
+            "DROP TRIGGER ordem_do_hub_sem_delete; DROP TABLE ordem_do_hub;\n         DROP TRIGGER proposta_do_hub_sem_delete; DROP TABLE proposta_do_hub;\n         DROP TABLE vigias; DROP TABLE vigia_recusas; DROP TABLE vigia_efeitos; DROP TABLE vigia_respostas; DROP INDEX conciliacoes_por_movimento;\n         PRAGMA user_version = 10;",
         )
         .expect("voltar à 10");
         c.execute(
@@ -219,7 +219,7 @@ fn migra_o_banco_da_versao_10_sem_perder_nada_e_faz_o_backup() {
     }
     let mut s =
         PlanejamentoSqlite::novo(Banco::abrir(&caminho).expect("migrar"), Box::new(SemSaldos));
-    assert_eq!(s.banco.versao_do_esquema().expect("v"), 13);
+    assert_eq!(s.banco.versao_do_esquema().expect("v"), 14);
     let acoes: i64 = s
         .banco
         .conexao()

@@ -1728,6 +1728,14 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
         ),
         Alteracao::VincularDocumento { nome: doc, .. } => format!("Vincular o documento {doc}."),
         Alteracao::DesvincularDocumento { .. } => "Desvincular um documento.".to_owned(),
+        Alteracao::DefinirVigias {
+            recorrente, desde, ..
+        } => format!(
+            "Definir os vigias de \u{201c}{}\u{201d} a partir de {}.",
+            nome(recorrente),
+            competencia_texto(*desde)
+        ),
+        Alteracao::RecusarNoVigia { .. } => "Recusar o que um vigia perguntou.".to_owned(),
         Alteracao::MapearConta {
             codigo,
             conta_do_extrato: Some(c),

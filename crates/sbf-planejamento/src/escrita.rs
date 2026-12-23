@@ -14,7 +14,7 @@ use crate::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Cancelamento, Competencia, Composicao,
     Conciliacao, Data, ErroDoPlanejamento, Escopo, Excecao, Exclusao, Frequencia, IdOcorrencia,
     MudancaDeVersao, NovoRecorrente, OrigemImportada, Prazo, Recibo, Recorrente, Resultado,
-    TipoDeDocumento, Versao,
+    TipoDeDocumento, Versao, Vigia,
 };
 
 /// O que uma variante fez, para o histórico e o recibo.
@@ -48,6 +48,10 @@ pub(crate) enum Inversa {
     Cancelamento {
         recorrente: String,
         anterior: Option<Cancelamento>,
+    },
+    /// Volta a valer o que o usuário tinha recusado aos vigias.
+    RecusaDoVigia {
+        pergunta: String,
     },
     /// Volta a valer um pagamento informado que foi desfeito (o inverso de desfazer).
     ReativarPagamento {
@@ -164,6 +168,25 @@ pub(crate) fn aplicar_na(
             data,
         } => vincular_documento(c, alvo, sha256, *tipo_documento, nome, *data, autor, agora)?,
         Alteracao::DesvincularDocumento { id } => desvincular_documento(c, id)?,
+        Alteracao::DefinirVigias {
+            recorrente,
+            desde,
+            vigias,
+        } => definir_vigias(c, recorrente, *desde, vigias.as_deref(), autor, agora)?,
+        Alteracao::RecusarNoVigia {
+            pergunta,
+            recorrente,
+            ocorrencia,
+            achados,
+        } => recusar_no_vigia(
+            c,
+            pergunta,
+            recorrente.as_deref(),
+            ocorrencia.as_ref(),
+            achados,
+            autor,
+            agora,
+        )?,
         Alteracao::MapearConta {
             codigo,
             conta_do_extrato,
@@ -221,7 +244,7 @@ pub(crate) fn aplicar_na(
         Alteracao::Desconciliar {
             ocorrencia,
             movimento,
-        } => desconciliar(c, ocorrencia, movimento)?,
+        } => desconciliar(c, ocorrencia, movimento, autor)?,
         Alteracao::CriarModelo {
             nome,
             parametros,
@@ -419,6 +442,21 @@ pub(crate) fn desfazer_na(
                 recorrente: Some(recorrente.clone()),
                 resumo: "Desfez um cancelamento.".into(),
                 versao_nova,
+                grava_historico: true,
+                inversa: None,
+            };
+            fechar(c, feito, &json(&inversa)?, autor, agora)?
+        }
+        Inversa::RecusaDoVigia { pergunta } => {
+            c.execute(
+                "UPDATE vigia_recusas SET desfeita = 1 WHERE pergunta = ?1",
+                params![pergunta],
+            )?;
+            let feito = Feito {
+                alvo: pergunta.clone(),
+                recorrente: None,
+                resumo: "Desfez uma recusa aos vigias.".into(),
+                versao_nova: 0,
                 grava_historico: true,
                 inversa: None,
             };
@@ -1292,6 +1330,9 @@ fn conciliar(c: &Connection, x: &Conciliacao, autor: &Autor) -> Resultado<Feito>
             json(autor)?
         ],
     )?;
+    if x.confirmada {
+        efeitos_da_ligacao(c, &x.ocorrencia, &x.movimento, false)?;
+    }
     Ok(Feito {
         alvo: x.ocorrencia.to_string(),
         recorrente: Some(rec.id),
@@ -1311,7 +1352,13 @@ fn conciliar(c: &Connection, x: &Conciliacao, autor: &Autor) -> Resultado<Feito>
 
 /// Desfaz a conciliação (confirmada ou sugerida) do par: exclusão lógica. A linha fica, marcada
 /// `desfeita`, para o histórico e para uma regra não refazer sozinha o que o usuário desfez.
-fn desconciliar(c: &Connection, ocorrencia: &IdOcorrencia, movimento: &str) -> Resultado<Feito> {
+/// O que uma regra descarta (a sugestão que um vigia substitui) não conta como recusa.
+fn desconciliar(
+    c: &Connection,
+    ocorrencia: &IdOcorrencia,
+    movimento: &str,
+    autor: &Autor,
+) -> Resultado<Feito> {
     let rec = recorrente_da_ocorrencia(c, ocorrencia)?;
     let antes: Option<(i64, String, bool)> = c
         .query_row(
@@ -1322,15 +1369,20 @@ fn desconciliar(c: &Connection, ocorrencia: &IdOcorrencia, movimento: &str) -> R
         )
         .optional()?;
     let tocadas = c.execute(
-        "UPDATE conciliacoes SET desfeita = 1, sem_automatico = 1
+        "UPDATE conciliacoes SET desfeita = 1, sem_automatico = MAX(sem_automatico, ?3)
          WHERE ocorrencia = ?1 AND movimento = ?2 AND desfeita = 0",
-        params![ocorrencia.to_string(), movimento],
+        params![
+            ocorrencia.to_string(),
+            movimento,
+            !matches!(autor, Autor::Regra { .. })
+        ],
     )?;
     if tocadas == 0 {
         return Err(ErroDoPlanejamento::NaoEncontrado(format!(
             "conciliação de {ocorrencia}"
         )));
     }
+    efeitos_da_ligacao(c, ocorrencia, movimento, true)?;
     Ok(Feito {
         alvo: ocorrencia.to_string(),
         recorrente: Some(rec.id),
@@ -1608,6 +1660,9 @@ fn vincular_documento(
             json(autor)?
         ],
     )?;
+    if let AlvoDoDocumento::Ocorrencia { id } = alvo {
+        efeitos_da_ligacao(c, id, sha256, false)?;
+    }
     Ok(Feito {
         inversa: inversa_de(Alteracao::DesvincularDocumento { id: id.clone() }),
         alvo: id,
@@ -1618,13 +1673,34 @@ fn vincular_documento(
     })
 }
 
-/// Marca o documento como desvinculado; desvincular de novo não faz nada.
+/// Marca o documento como desvinculado; desvincular de novo não faz nada. Desfazer o vincula
+/// de novo.
 fn desvincular_documento(c: &Connection, id: &str) -> Resultado<Feito> {
-    let (recorrente, desvinculado): (String, bool) = c
+    type Linha = (
+        String,
+        bool,
+        Option<String>,
+        String,
+        String,
+        String,
+        Option<String>,
+    );
+    let (recorrente, desvinculado, ocorrencia, sha256, tipo, nome, data): Linha = c
         .query_row(
-            "SELECT recorrente_id, desvinculado FROM documentos_vinculados WHERE id = ?1",
+            "SELECT recorrente_id, desvinculado, ocorrencia, sha256, tipo, nome, data
+             FROM documentos_vinculados WHERE id = ?1",
             params![id],
-            |l| Ok((l.get(0)?, l.get(1)?)),
+            |l| {
+                Ok((
+                    l.get(0)?,
+                    l.get(1)?,
+                    l.get(2)?,
+                    l.get(3)?,
+                    l.get(4)?,
+                    l.get(5)?,
+                    l.get(6)?,
+                ))
+            },
         )
         .optional()?
         .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(format!("documento {id}")))?;
@@ -1643,13 +1719,170 @@ fn desvincular_documento(c: &Connection, id: &str) -> Resultado<Feito> {
         "UPDATE documentos_vinculados SET desvinculado = 1 WHERE id = ?1",
         params![id],
     )?;
+    let ocorrencia = ocorrencia.as_deref().and_then(IdOcorrencia::de_texto);
+    if let Some(o) = &ocorrencia {
+        efeitos_da_ligacao(c, o, &sha256, true)?;
+    }
+    let alvo = match ocorrencia {
+        Some(id) => AlvoDoDocumento::Ocorrencia { id },
+        None => AlvoDoDocumento::Recorrente {
+            id: recorrente.clone(),
+        },
+    };
     Ok(Feito {
         alvo: id.to_owned(),
         recorrente: Some(recorrente),
         resumo: "Desvinculou um documento.".into(),
         versao_nova: rec.versao_do_registro,
         grava_historico: true,
-        inversa: None,
+        inversa: inversa_de(Alteracao::VincularDocumento {
+            alvo,
+            sha256,
+            tipo_documento: de_json(&tipo)?,
+            nome,
+            data: data.as_deref().map(banco::ler_data).transpose()?,
+        }),
+    })
+}
+
+// ---------------------------------------------------------------------------------------
+// Vigias
+// ---------------------------------------------------------------------------------------
+
+/// O valor do mês e o pago informado que uma ligação de vigia trouxe saem com ela
+/// (`desfazer`) e voltam se ela voltar.
+fn efeitos_da_ligacao(
+    c: &Connection,
+    ocorrencia: &IdOcorrencia,
+    achado: &str,
+    desfazer: bool,
+) -> Resultado<()> {
+    let ocorrencia = ocorrencia.to_string();
+    c.execute(
+        "UPDATE excecoes SET desfeita = ?3 WHERE id IN
+             (SELECT excecao FROM vigia_efeitos WHERE ocorrencia = ?1 AND achado = ?2)",
+        params![ocorrencia, achado, desfazer],
+    )?;
+    c.execute(
+        "UPDATE pagamento_informado SET desfeito = ?3 WHERE id IN
+             (SELECT pagamento FROM vigia_efeitos WHERE ocorrencia = ?1 AND achado = ?2)",
+        params![ocorrencia, achado, desfazer],
+    )?;
+    Ok(())
+}
+
+/// Grava (ou tira, com `None`) a lista de vigias do compromisso a partir de `desde`. Vigia
+/// sem id ganha um. O resumo do histórico não leva quem se procura, só quantos são.
+fn definir_vigias(
+    c: &Connection,
+    recorrente: &str,
+    desde: Competencia,
+    vigias: Option<&[Vigia]>,
+    autor: &Autor,
+    agora: &str,
+) -> Resultado<Feito> {
+    let rec = carregar(c, recorrente)?;
+    if rec.excluido.is_some() {
+        return invalida("o recorrente está excluído; restaure antes");
+    }
+    let mut lista = vigias.map(<[Vigia]>::to_vec);
+    let mut ids = std::collections::HashSet::new();
+    for v in lista.iter_mut().flatten() {
+        if let Some(motivo) = v.motivo_de_invalidez() {
+            return invalida(motivo);
+        }
+        if v.id.trim().is_empty() {
+            v.id = novo_id(c, "vig")?;
+        }
+        if !ids.insert(v.id.clone()) {
+            return invalida("há dois vigias com o mesmo id");
+        }
+    }
+    let antes: Option<String> = c
+        .query_row(
+            "SELECT vigias FROM vigias WHERE recorrente_id = ?1 AND desde = ?2",
+            params![recorrente, desde.to_string()],
+            |l| l.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    c.execute(
+        "INSERT INTO vigias (recorrente_id, desde, vigias, quando, autor)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT (recorrente_id, desde) DO UPDATE
+         SET vigias = excluded.vigias, quando = excluded.quando, autor = excluded.autor",
+        params![
+            recorrente,
+            desde.to_string(),
+            lista.as_ref().map(json).transpose()?,
+            agora,
+            json(autor)?
+        ],
+    )?;
+    Ok(Feito {
+        alvo: rec.id.clone(),
+        recorrente: Some(rec.id.clone()),
+        resumo: format!(
+            "Definiu os vigias desde {desde} ({}).",
+            lista.as_ref().map_or(0, Vec::len)
+        ),
+        versao_nova: rec.versao_do_registro,
+        grava_historico: true,
+        inversa: inversa_de(Alteracao::DefinirVigias {
+            recorrente: rec.id,
+            desde,
+            vigias: antes.as_deref().map(de_json).transpose()?,
+        }),
+    })
+}
+
+/// O usuário recusou: o par (ocorrência, achado) não volta e, sem achados, a pergunta não é
+/// refeita (regra 10).
+fn recusar_no_vigia(
+    c: &Connection,
+    pergunta: &str,
+    recorrente: Option<&str>,
+    ocorrencia: Option<&IdOcorrencia>,
+    achados: &[String],
+    autor: &Autor,
+    agora: &str,
+) -> Resultado<Feito> {
+    nao_vazio(pergunta, "a pergunta")?;
+    let recorrente = ocorrencia
+        .map(|o| o.recorrente.clone())
+        .or_else(|| recorrente.map(str::to_owned));
+    let ocorrencia = ocorrencia.map(ToString::to_string);
+    let vazio = [String::new()];
+    let achados = if achados.is_empty() {
+        &vazio[..]
+    } else {
+        achados
+    };
+    for achado in achados {
+        c.execute(
+            "INSERT INTO vigia_recusas
+                 (pergunta, achado, recorrente_id, ocorrencia, quando, autor)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT (pergunta, achado) DO UPDATE SET desfeita = 0",
+            params![
+                pergunta,
+                achado,
+                recorrente,
+                ocorrencia,
+                agora,
+                json(autor)?
+            ],
+        )?;
+    }
+    Ok(Feito {
+        alvo: ocorrencia.unwrap_or_else(|| pergunta.to_owned()),
+        recorrente,
+        resumo: "Recusou o que um vigia perguntou.".into(),
+        versao_nova: 0,
+        grava_historico: true,
+        inversa: Some(Inversa::RecusaDoVigia {
+            pergunta: pergunta.to_owned(),
+        }),
     })
 }
 

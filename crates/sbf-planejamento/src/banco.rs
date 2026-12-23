@@ -17,13 +17,14 @@ use serde::de::DeserializeOwned;
 
 use crate::{
     AlvoDoDocumento, Assinatura, Autor, Cancelamento, Centavos, Competencia, Composicao,
-    Conciliacao, Data, DocumentoVinculado, ErroDoPlanejamento, Excecao, ExcecaoGravada, Exclusao,
-    Grupo, IdOcorrencia, ItemParaResolver, OrigemDoPagamento, PagamentoInformado, Pausa,
-    Recorrente, Resultado, Versao,
+    Conciliacao, Data, DocumentoVinculado, ErroDoPlanejamento, EstadoDoVigia, Excecao,
+    ExcecaoGravada, Exclusao, Grupo, IdOcorrencia, ItemParaResolver, OrigemDoPagamento,
+    PagamentoInformado, Pausa, Procura, Quem, Recorrente, Resultado, Versao, Vigia,
+    VigiasDoCompromisso,
 };
 
 /// A versão do esquema que este código cria e entende.
-pub const VERSAO_DO_ESQUEMA: u32 = 13;
+pub const VERSAO_DO_ESQUEMA: u32 = 14;
 
 const ESPERA_OCUPADO: Duration = Duration::from_secs(30);
 
@@ -414,6 +415,58 @@ const MIGRACOES: &[&str] = &[
     "
     ALTER TABLE ordem_do_hub ADD COLUMN ciclo TEXT;
     ",
+    // 14: os vigias (spec 19, F2). `vigias` é a lista de um compromisso a partir de `desde`
+    // (JSON; nula = lista tirada). `vigia_recusas` guarda o que o usuário recusou (`achado`
+    // vazio = a própria pergunta). `vigia_efeitos` prende à ligação o valor do mês e o pago
+    // informado que ela trouxe, para saírem junto quando ela é desfeita. `vigia_respostas`
+    // faz a resposta valer uma vez só. As assinaturas viram vigias do banco no passo em Rust
+    // `copiar_assinaturas`. Sem DELETE.
+    "
+    CREATE TABLE vigias (
+        recorrente_id TEXT NOT NULL REFERENCES recorrentes(id),
+        desde         TEXT NOT NULL,
+        vigias        TEXT,
+        quando        TEXT NOT NULL,
+        autor         TEXT NOT NULL,
+        PRIMARY KEY (recorrente_id, desde)
+    );
+
+    CREATE TABLE vigia_recusas (
+        pergunta      TEXT NOT NULL,
+        achado        TEXT NOT NULL,
+        recorrente_id TEXT,
+        ocorrencia    TEXT,
+        quando        TEXT NOT NULL,
+        autor         TEXT NOT NULL,
+        desfeita      INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (pergunta, achado)
+    );
+
+    CREATE TABLE vigia_efeitos (
+        ocorrencia TEXT NOT NULL,
+        achado     TEXT NOT NULL,
+        excecao    TEXT,
+        pagamento  TEXT,
+        PRIMARY KEY (ocorrencia, achado)
+    );
+
+    CREATE TABLE vigia_respostas (
+        pergunta     TEXT PRIMARY KEY,
+        historico_id TEXT NOT NULL,
+        recibo       TEXT NOT NULL
+    );
+
+    CREATE INDEX conciliacoes_por_movimento ON conciliacoes (movimento);
+
+    CREATE TRIGGER vigias_sem_delete BEFORE DELETE ON vigias
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    CREATE TRIGGER vigia_recusas_sem_delete BEFORE DELETE ON vigia_recusas
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    CREATE TRIGGER vigia_efeitos_sem_delete BEFORE DELETE ON vigia_efeitos
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    CREATE TRIGGER vigia_respostas_sem_delete BEFORE DELETE ON vigia_respostas
+    BEGIN SELECT RAISE(ABORT, 'a exclusão é lógica'); END;
+    ",
 ];
 
 impl From<rusqlite::Error> for ErroDoPlanejamento {
@@ -500,6 +553,9 @@ impl Banco {
             tx.execute_batch(sql)?;
             if indice + 1 == 10 {
                 converter_pago_informado(&tx)?;
+            }
+            if indice + 1 == 14 {
+                copiar_assinaturas(&tx)?;
             }
             tx.pragma_update(
                 None,
@@ -647,6 +703,89 @@ fn converter_pago_informado(c: &Connection) -> Resultado<()> {
         )?;
     }
     Ok(())
+}
+
+/// Passo em Rust da migração 14: cada assinatura vira um vigia do banco **ativo**, desde a
+/// primeira versão do compromisso, na conta pareada do código de hoje (se houver). A
+/// assinatura continua lá, para o caminho antigo.
+fn copiar_assinaturas(c: &Connection) -> Resultado<()> {
+    let pares = ler_pares_de_conta(c)?;
+    let agora = rfc3339(agora_unix());
+    for (recorrente, assinatura) in ler_assinaturas(c)? {
+        let Some(rec) = ler_recorrentes(c, Some(&recorrente), true)?
+            .into_iter()
+            .next()
+        else {
+            continue;
+        };
+        let (Some(primeira), Some(ultima)) = (rec.versoes.first(), rec.versoes.last()) else {
+            continue;
+        };
+        let vigia = Vigia {
+            id: format!("vig_assinatura_{recorrente}"),
+            estado: EstadoDoVigia::Ativo,
+            procura: Procura::Banco {
+                conta: ultima
+                    .conta
+                    .as_deref()
+                    .and_then(|a| pares.get(a.trim()))
+                    .cloned(),
+                quem: Quem {
+                    texto: Some(assinatura.texto),
+                    ..Quem::default()
+                },
+            },
+            faixa: None,
+        };
+        if vigia.motivo_de_invalidez().is_some() {
+            continue;
+        }
+        c.execute(
+            "INSERT INTO vigias (recorrente_id, desde, vigias, quando, autor)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                recorrente,
+                primeira.desde.to_string(),
+                json(&vec![vigia])?,
+                agora,
+                json(&Autor::Regra {
+                    regra: "vigia:migracao".to_owned()
+                })?
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// As listas de vigias vivas, por compromisso e `desde`.
+pub(crate) fn ler_vigias(
+    c: &Connection,
+    so_o: Option<&str>,
+) -> Resultado<Vec<VigiasDoCompromisso>> {
+    let mut stmt = c.prepare(
+        "SELECT recorrente_id, desde, vigias FROM vigias
+         WHERE vigias IS NOT NULL AND (?1 IS NULL OR recorrente_id = ?1)
+         ORDER BY recorrente_id, desde",
+    )?;
+    let linhas = stmt
+        .query_map(params![so_o], |l| {
+            Ok((
+                l.get::<_, String>(0)?,
+                l.get::<_, String>(1)?,
+                l.get::<_, String>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    linhas
+        .into_iter()
+        .map(|(recorrente, desde, vigias)| {
+            Ok(VigiasDoCompromisso {
+                recorrente,
+                desde: ler_competencia(&desde)?,
+                vigias: de_json(&vigias)?,
+            })
+        })
+        .collect()
 }
 
 /// O vencimento (com o adiamento) da ocorrência, se o motor ainda a projeta.
