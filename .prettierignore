@@ -18,3 +18,4 @@ docs/design/desktop/tokens.json
 scripts/desktop/about.hbs
 # Skills de agentes vendorizadas (conferidas pelo skills-lock.json): não reformatar.
 .agents
+docs/specs/prototipos
