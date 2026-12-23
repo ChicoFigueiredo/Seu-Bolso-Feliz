@@ -140,10 +140,10 @@ fn enxuto(casca: &mut Casca<AppSbf>, ui: &mut Ui) {
     esconder_botao_de_sair(&ctx);
     let tela = ui.max_rect();
     let altura_do_titulo = (casca.tema().medidas.altura_controle * 0.75).max(22.0) + 6.0;
-    let no_ciclo = casca.estado.historico.atual().como_texto() == ROTA_DO_CICLO;
-    // No Ciclo a faixa verde da página encosta na barra: a trilha também fica por baixo.
+    // Nos quatro lugares não há trilha, como no protótipo; nas páginas de item ela fica.
+    let sem_trilha = e_um_lugar(casca.estado.historico.atual().como_texto());
     let coberto = match casca.app.topo_da_pagina {
-        Some(topo) if no_ciclo => topo,
+        Some(topo) if sem_trilha => topo,
         _ => altura_do_titulo,
     };
     let topo = tela.top() + ALTURA_DA_BARRA - coberto;
@@ -160,6 +160,14 @@ fn enxuto(casca: &mut Casca<AppSbf>, ui: &mut Ui) {
     casca.estado.keytips.fechar();
     let barra = Rect::from_min_size(tela.min, vec2(tela.width(), ALTURA_DA_BARRA));
     barra_do_alto(casca, ui, barra);
+}
+
+/// A rota é a tela de um dos quatro lugares (e não uma página aberta a partir deles).
+pub(crate) fn e_um_lugar(rota: &str) -> bool {
+    match Destino::da_rota(rota) {
+        Some(Destino::Area(a)) => aba_do_dinheiro(a).is_some(),
+        _ => matches!(rota, ROTA_DO_CICLO | ROTA_DA_OFICINA | ROTA_SEM_DONO),
+    }
 }
 
 /// A coluna centrada de até 1280 px, igual à da tela Ciclo.

@@ -22,11 +22,11 @@ use sbf_inventario::{Comandos, Consulta, Tipo};
 
 use crate::acoes::{self, ACOES, Aba, IdAcao};
 use crate::areas;
+use crate::moldura::EstadoDaBarra;
 use crate::componentes;
 use crate::dock::PainelDoDock;
 use crate::formato;
 use crate::janela::{Janela, Mensagem};
-use crate::moldura::EstadoDaBarra;
 use crate::navegacao::{self, Destino};
 use crate::pagina::Vista;
 use crate::tema;
@@ -377,8 +377,13 @@ impl AppSbf {
             .id_salt("oficina")
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                let coluna = ui.available_width().min(900.0);
-                ui.set_max_width(coluna);
+                let livre = ui.available_rect_before_wrap();
+                let mut coluna = crate::lugares::coluna(livre);
+                coluna.max.x = coluna.max.x.min(coluna.min.x + 900.0);
+                let externo = ui;
+                let mut filho = externo.new_child(egui::UiBuilder::new().max_rect(coluna));
+                let ui = &mut filho;
+                ui.add_space(14.0);
                 let AppSbf {
                     janela, consulta, ..
                 } = self;
@@ -403,6 +408,9 @@ impl AppSbf {
                         .id_salt(("oficina", secao.id.clone()))
                         .show(ui, |ui| self.desenhar_bastidores(ui, &secao.id));
                 }
+                ui.add_space(24.0);
+                // A coluna é um filho: o rolo precisa saber até onde ela foi.
+                externo.expand_to_include_rect(ui.min_rect());
             });
         if local == Local::Centro {
             let j = self.janela.get_mut();
@@ -1154,10 +1162,6 @@ impl AppCasca for AppSbf {
             );
             return;
         };
-        if destino == Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) {
-            self.pagina_da_oficina(ui, &destino, local);
-            return;
-        }
         if local == Local::Centro {
             let topo = ui.cursor().top() - self.topo_da_casca;
             if self.topo_da_pagina != Some(topo) {
@@ -1167,6 +1171,10 @@ impl AppCasca for AppSbf {
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
             self.despachar_mensagens(&ctx, &destino);
+        }
+        if destino == Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) {
+            self.pagina_da_oficina(ui, &destino, local);
+            return;
         }
         if local == Local::Centro && self.janela.get_mut().enxuta {
             self.lateral(ui, &destino);
@@ -1192,6 +1200,15 @@ impl AppCasca for AppSbf {
             );
             borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(cheia));
             borda_a_borda.set_clip_rect(cheia);
+            &mut borda_a_borda
+        } else if local == Local::Centro
+            && janela.enxuta
+            && matches!(destino, Destino::Area(a) if crate::lugares::aba_do_dinheiro(a).is_some())
+        {
+            // O Dinheiro fica na mesma coluna centrada do Ciclo.
+            let coluna = crate::lugares::coluna(ui.available_rect_before_wrap());
+            borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(coluna));
+            borda_a_borda.add_space(14.0);
             &mut borda_a_borda
         } else {
             ui

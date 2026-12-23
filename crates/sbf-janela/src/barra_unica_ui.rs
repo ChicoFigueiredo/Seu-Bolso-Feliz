@@ -125,6 +125,7 @@ impl AppSbf {
                 egui::Frame::new()
                     .fill(p.superficie_1)
                     .corner_radius(CornerRadius::same(18))
+                    .stroke(egui::Stroke::new(1.0, p.borda_forte))
                     .inner_margin(Margin::same(8)),
             )
             .show(ctx, |ui| {
