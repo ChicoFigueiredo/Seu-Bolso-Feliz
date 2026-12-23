@@ -8,7 +8,7 @@
 use bancada_casca::Tom;
 use std::collections::HashMap;
 
-use egui::{Align, Context, Id, Layout, PointerButton, RichText, Ui};
+use egui::{Align, Context, Id, Layout, RichText, Ui};
 use sbf_inventario::comando::{Acao, IdDecisao, PedidoDeDecisao};
 use sbf_inventario::consulta::{Area, Celula, Contagens, Filtro, PedidoDeTabela};
 use sbf_inventario::{Comandos, Consulta, Ref, Tipo};
@@ -152,6 +152,10 @@ pub struct Janela {
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
+    /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
+    pub enxuta: bool,
+    /// A Oficina: as fontes do worker e os vigias.
+    pub oficina: crate::oficina::Oficina,
     /// As Ferramentas do inventário real (PDF protegido, estante, cópia, chaveiro).
     /// `None` no modo demonstração.
     pub ferramentas: Option<crate::ferramentas::Ferramentas>,
@@ -201,6 +205,7 @@ pub struct Janela {
     ronda: Option<Box<dyn crate::ronda::RondaDosVigias>>,
     /// O último resumo lido e quando: a porta lê um arquivo, não a cada quadro.
     ronda_lida: Option<(std::time::Instant, Option<crate::ronda::ResumoDaRonda>)>,
+    rodada_vista: Option<u64>,
     /// O arrastar de arquivos para a janela e o reconhecimento deles.
     pub reconhecimento: crate::reconhecimento::Reconhecimento,
     /// O que o Controle mensal guarda entre quadros.
@@ -317,6 +322,8 @@ impl Janela {
             hoje: hoje_em_sao_paulo(),
             hoje_do_ciclo: None,
             na_casca: false,
+            enxuta: false,
+            oficina: crate::oficina::Oficina::default(),
             ferramentas: None,
             previas: crate::previa::Previas::nova(),
             chaveiro_trancado: false,
@@ -341,6 +348,7 @@ impl Janela {
             decidir: None,
             ronda: None,
             ronda_lida: None,
+            rodada_vista: None,
             reconhecimento: crate::reconhecimento::Reconhecimento::default(),
             controle: crate::controle_ui::EstadoDoControle::novo(
                 sbf_planejamento::Data::hoje_em_sao_paulo(),
@@ -387,6 +395,7 @@ impl Janela {
                 aba: self.conexoes.aba_guardada().to_owned(),
             },
             padroes: self.regras.preferencias(),
+            arranjo: crate::preferencias_da_janela::ARRANJO_ATUAL,
         }
     }
 
@@ -567,7 +576,13 @@ impl Janela {
             r.quando = nova.as_ref().map(|n| n.quando);
             r.achados = nova.as_ref().map(|n| n.achados.clone()).unwrap_or_default();
         }
+        let rodada = porta.rodada();
         self.ronda_lida = Some((std::time::Instant::now(), nova));
+        // Uma rodada nova do worker: as luzes e as perguntas valem pela anterior.
+        if self.rodada_vista.is_some_and(|vista| Some(vista) != rodada) {
+            self.controle.recarregar();
+        }
+        self.rodada_vista = rodada.or(self.rodada_vista);
     }
 
     /// Relê o rótulo das contas quando o planejamento mudou (a geração do Controle subiu: uma
@@ -604,6 +619,14 @@ impl Janela {
         self.planejamento.is_some() && *self.navegacao.atual() == Destino::AreaFutura("controle")
     }
 
+    /// O centro dispensa o painel de detalhe: o Ciclo (tem a Prova) e o Sem dono sem linha
+    /// escolhida.
+    pub(crate) fn pagina_sem_painel(&self) -> bool {
+        self.controle_no_centro()
+            || (*self.navegacao.atual() == Destino::AreaFutura(crate::sem_dono_ui::ROTA)
+                && self.foco_da_caixa_de_entrada().is_none())
+    }
+
     /// Se uma Ação do controle vale agora; senão o motivo.
     pub fn controle_disponibilidade(
         &self,
@@ -617,6 +640,34 @@ impl Janela {
             return Err("Abra o Controle mensal.".into());
         }
         crate::controle::disponibilidade(acao, &self.controle.contexto())
+    }
+
+    /// As linhas do ciclo de agora (o mesmo que a tela Ciclo abre), com as atrasadas.
+    pub(crate) fn linhas_de_agora(&self) -> Vec<crate::ciclo::LinhaDoCiclo> {
+        let hoje = self.hoje_do_controle();
+        let Some(pl) = &self.planejamento else {
+            return Vec::new();
+        };
+        let periodo = crate::controle::Navegador::abertura(hoje).periodo();
+        match pl
+            .0
+            .controle(&periodo, sbf_planejamento::Filtro::Todos, None, hoje)
+        {
+            Ok(c) => crate::ciclo_ui::montar_vm(pl.0.as_ref(), &c, &periodo, hoje).linhas,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Vai ao Ciclo com a ocorrência selecionada e a Prova dela.
+    pub(crate) fn abrir_no_ciclo(&mut self, ctx: &Context, id: sbf_planejamento::IdOcorrencia) {
+        let hoje = self.hoje_do_controle();
+        self.controle.navegador = crate::controle::Navegador::abertura(hoje);
+        self.controle.filtro = sbf_planejamento::Filtro::Todos;
+        self.controle.busca.clear();
+        self.controle.selecionada = Some(id);
+        self.controle.ciclo.prova_aberta = true;
+        self.controle.ciclo.rolar_para_selecao = true;
+        bancada_casca::abrir(ctx, crate::lugares::ROTA_DO_CICLO);
     }
 
     /// Liga a caixa de entrada e a edição (a real, ou a fictícia da demonstração).
@@ -947,85 +998,6 @@ impl Janela {
     }
 
     // ------------------------------------------------------------------ vistas
-
-    /// O painel de navegação (à esquerda).
-    pub fn navegacao_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let contagens = self.contagens(consulta);
-        let atual = self.navegacao.atual().clone();
-        areas::painel_de_navegacao(ui, &atual, contagens.as_ref(), &mut self.pedidos);
-    }
-
-    /// A trilha com Voltar e Avançar ("Inventário › Fornecedores › Energia Exemplo").
-    pub fn trilha_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let p = tema::paleta(ui.ctx());
-        let atual = self.navegacao.atual().clone();
-        let mut leitor = Leitor::novo(consulta, &mut self.cache);
-        let pedidos = &mut self.pedidos;
-        ui.horizontal(|ui| {
-            if componentes::botao_icone(
-                ui,
-                "arrow_back",
-                "Voltar (Alt+←)",
-                self.navegacao.pode_voltar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Voltar);
-            }
-            if componentes::botao_icone(
-                ui,
-                "arrow_forward",
-                "Avançar (Alt+→)",
-                self.navegacao.pode_avancar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Avancar);
-            }
-            let separador = |ui: &mut Ui| {
-                ui.label(icones::icone_cor("chevron_right", 14.0, p.tinta_suave));
-            };
-            let destino_da_area = match &atual {
-                Destino::Item(r) => areas::destino_do_tipo(r.tipo),
-                Destino::Total { .. } => None,
-                outro => Some(outro.clone()),
-            };
-            if let Some(d) = &destino_da_area {
-                ui.label(RichText::new(areas::grupo_de(d)).color(p.tinta_suave));
-                separador(ui);
-                if matches!(atual, Destino::Item(_)) {
-                    componentes::link_para(ui, &areas::rotulo_do_destino(d), d.clone(), pedidos);
-                } else {
-                    ui.label(
-                        RichText::new(areas::rotulo_do_destino(d))
-                            .strong()
-                            .color(p.tinta),
-                    );
-                }
-            }
-            match &atual {
-                Destino::Item(r) => {
-                    separador(ui);
-                    let rotulo = leitor.rotulo(r);
-                    ui.label(RichText::new(rotulo).strong().color(p.tinta));
-                }
-                Destino::Total { titulo, .. } => {
-                    ui.label(RichText::new("Total").color(p.tinta_suave));
-                    separador(ui);
-                    ui.label(RichText::new(titulo).strong().color(p.tinta));
-                }
-                _ => {}
-            }
-        });
-    }
-
-    /// O centro: a área, a página do item ou a lista de um total.
-    pub fn centro_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        self.trilha_ui(ui, consulta);
-        self.mensagem_ui(ui);
-        let atual = self.navegacao.atual().clone();
-        self.desenhar_destino(ui, consulta, &atual, None);
-    }
 
     /// A mensagem da última Ação, no topo da página.
     pub fn mensagem_ui(&mut self, ui: &mut Ui) {
@@ -1383,6 +1355,7 @@ impl Janela {
                     crate::contas_ui::area(ui, pl.0.as_ref(), &mut self.controle, pedidos);
                 }
             }
+            Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) => self.oficina_ui(ui),
             Destino::AreaFutura("roteiros") => self.roteiros.area(ui),
             Destino::AreaFutura("conexoes") => self.conexoes.area(ui),
             Destino::AreaFutura(crate::regras_ui::ROTA) => {
@@ -1955,30 +1928,6 @@ impl Janela {
         }
     }
 
-    /// Lê os atalhos da lista única e os botões laterais do mouse.
-    pub fn atalhos(&mut self, ctx: &Context) {
-        if self.dialogo.is_some() || self.decidir.is_some() {
-            return;
-        }
-        if let Some(id) = acoes::atalho_apertado(ctx)
-            && acoes::disponibilidade(id, &self.contexto_das_acoes()).habilitada()
-        {
-            self.executar(id);
-        }
-        let (tras, frente) = ctx.input(|i| {
-            (
-                i.pointer.button_clicked(PointerButton::Extra1),
-                i.pointer.button_clicked(PointerButton::Extra2),
-            )
-        });
-        if tras {
-            self.pedidos.push(Pedido::Voltar);
-        }
-        if frente {
-            self.pedidos.push(Pedido::Avancar);
-        }
-    }
-
     /// Se a pesquisa deve ganhar o foco neste quadro (Ctrl+F).
     pub fn pesquisa(&mut self) -> &mut String {
         &mut self.pesquisa
@@ -2529,6 +2478,9 @@ impl Janela {
                         controle.ciclo.ronda.agora = true;
                         controle.ciclo.ronda.achados = nomes;
                         controle.mensagem = Some(match coleta {
+                            Some(Err(e)) if n > 0 => {
+                                (format!("{n} pagamento(s) achado(s) aqui. {e}"), true)
+                            }
                             Some(Err(e)) => (e, true),
                             _ if n == 1 => ("1 pagamento achado e conciliado.".to_owned(), false),
                             _ if n > 1 => (format!("{n} pagamentos achados e conciliados."), false),

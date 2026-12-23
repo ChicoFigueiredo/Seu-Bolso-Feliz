@@ -191,7 +191,14 @@ pub struct PreferenciasDaJanela {
     /// A área Padrões: os filtros e a vista.
     #[serde(default)]
     pub padroes: PreferenciasDosPadroes,
+    /// A versão do arranjo da janela que o usuário já viu ([`ARRANJO_ATUAL`]).
+    #[serde(default)]
+    pub arranjo: u8,
 }
+
+/// O arranjo de quatro lugares. Quem tem preferências de antes entra nele uma vez; depois
+/// disso vale o que o usuário escolher (F10).
+pub const ARRANJO_ATUAL: u8 = 1;
 
 /// Onde moram as preferências da janela: na pasta de dados do app, nunca dentro do cofre.
 /// `None` sem pasta de dados ou com ela dentro do cofre.
@@ -241,6 +248,9 @@ impl PreferenciasDaJanela {
         let mut p = self.casca.clone()?;
         if let Some(z) = self.zoom_valido() {
             p.escala = z;
+        }
+        if self.arranjo < ARRANJO_ATUAL {
+            p.modo_foco = true;
         }
         Some(p)
     }
@@ -383,6 +393,21 @@ mod testes {
         assert_eq!(g.descarregar(), Ok(false));
     }
 
+    #[test]
+    fn arranjo_antigo_entra_no_de_quatro_lugares_uma_vez_so() {
+        let antigo = PreferenciasDaJanela {
+            casca: Some(bancada_casca::Preferencias::default()),
+            ..Default::default()
+        };
+        assert!(antigo.casca_para_aplicar().expect("casca").modo_foco);
+        // Já no arranjo novo, o menu clássico escolhido pelo usuário fica.
+        let novo = PreferenciasDaJanela {
+            arranjo: ARRANJO_ATUAL,
+            ..antigo
+        };
+        assert!(!novo.casca_para_aplicar().expect("casca").modo_foco);
+    }
+
     fn caminho() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().expect("pasta");
         let a = t.path().join("dados").join(NOME_DO_ARQUIVO);
@@ -392,6 +417,7 @@ mod testes {
     fn alteradas() -> PreferenciasDaJanela {
         PreferenciasDaJanela {
             zoom_antigo: None,
+            arranjo: ARRANJO_ATUAL,
             controle: PreferenciasDoControle {
                 resumo_aberto: false,
                 atrasadas_abertas: false,

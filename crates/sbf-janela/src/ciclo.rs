@@ -167,7 +167,8 @@ fn com_sinal(f: Fluxo, v: Centavos) -> i64 {
 ///
 /// `saldo_inicial` é o que a última coleta viu, portanto já reflete o que está provado: o
 /// provado só reconstrói os dias passados e não desconta de novo. O informado e não provado
-/// ainda sai. O vencido e não pago entra em hoje.
+/// ainda sai. O vencido e não pago entra em hoje. A entrada que venceu sem prova não conta:
+/// se caiu no banco, o saldo já a tem; se não caiu, não é certa.
 pub fn saldo_por_dia(
     saldo_inicial: Centavos,
     linhas: &[LinhaDoCiclo],
@@ -183,6 +184,9 @@ pub fn saldo_por_dia(
         if l.provada() {
             let pago = (l.valor - l.a_pagar).ou_zero();
             refletidos.push((l.dia.min(hoje), com_sinal(l.fluxo, pago)));
+        }
+        if entrada_sem_prova(l, hoje) {
+            continue;
         }
         let informado = if l.informado && !l.provada() {
             (l.valor - l.a_pagar).ou_zero()
@@ -217,6 +221,36 @@ pub fn saldo_por_dia(
             Centavos(s)
         })
         .collect()
+}
+
+/// Entrada que já devia ter caído e ninguém provou.
+fn entrada_sem_prova(l: &LinhaDoCiclo, hoje: Data) -> bool {
+    l.fluxo == Fluxo::Entrada && !l.provada() && l.vencimento < hoje
+}
+
+/// As entradas vencidas sem prova, da mais antiga para a mais nova.
+pub fn entradas_sem_prova(linhas: &[LinhaDoCiclo], hoje: Data) -> Vec<&LinhaDoCiclo> {
+    let mut v: Vec<&LinhaDoCiclo> = linhas
+        .iter()
+        .filter(|l| {
+            l.pesa()
+                && entrada_sem_prova(l, hoje)
+                && (l.a_pagar.0 > 0 || l.informado || l.sem_valor)
+        })
+        .collect();
+    v.sort_by_key(|l| l.vencimento);
+    v
+}
+
+/// A frase sobre essas entradas; `None` sem nenhuma.
+pub fn falta_provar_entrada(entradas: &[&LinhaDoCiclo]) -> Option<String> {
+    let resto = match entradas {
+        [] => return None,
+        [a] => a.nome.clone(),
+        [a, b] => format!("{} e de {}", a.nome, b.nome),
+        [a, outras @ ..] => format!("{} e de mais {} entradas", a.nome, outras.len()),
+    };
+    Some(format!("Falta provar a entrada de {resto}."))
 }
 
 /// O que falta pagar neste ciclo (as saídas dele, sem o que veio de antes).
@@ -291,19 +325,56 @@ pub fn reais(c: Centavos) -> String {
     if c.0 < 0 { format!("−{t}") } else { t }
 }
 
-/// A frase grande da faixa. `saldos` é a saída de [`saldo_por_dia`]; `None` sem saldo.
+/// As saídas vencidas sem prova, da mais antiga para a mais nova.
+pub fn vencidas_sem_prova(linhas: &[LinhaDoCiclo], hoje: Data) -> Vec<&LinhaDoCiclo> {
+    let mut v: Vec<&LinhaDoCiclo> = linhas
+        .iter()
+        .filter(|l| {
+            l.pesa()
+                && l.fluxo == Fluxo::Saida
+                && !l.provada()
+                && l.vencimento < hoje
+                && l.a_pagar.0 > 0
+        })
+        .collect();
+    v.sort_by_key(|l| l.vencimento);
+    v
+}
+
+/// A frase sob a manchete quando o saldo não cobre o que venceu; `None` se cobre.
+pub fn saldo_nao_cobre(saldo: Centavos, vencidas: &[&LinhaDoCiclo]) -> Option<String> {
+    let soma: Centavos = vencidas.iter().map(|l| l.a_pagar).sum();
+    if soma.0 <= 0 || soma <= saldo {
+        return None;
+    }
+    let contas = match vencidas.len() {
+        1 => "1 conta vencida sem prova soma".to_owned(),
+        n => format!("{n} contas vencidas sem prova somam"),
+    };
+    Some(format!(
+        "{contas} {}. Se já pagou, falta a prova.",
+        reais(soma)
+    ))
+}
+
+/// A frase grande da faixa. `saldo` é o das contas hoje e `saldos` a saída de
+/// [`saldo_por_dia`]; `None` sem saldo.
 pub fn manchete(
+    saldo: Option<Centavos>,
     saldos: Option<&[Centavos]>,
     linhas: &[LinhaDoCiclo],
     inicio: Data,
     hoje: Data,
 ) -> String {
-    let Some(saldos) = saldos else {
+    let (Some(saldo), Some(saldos)) = (saldo, saldos) else {
         return "Falta o saldo da conta para prever o ciclo.".to_owned();
     };
     let Some(b) = buraco(saldos, inicio, hoje) else {
         return "O dinheiro chega até o fim do ciclo.".to_owned();
     };
+    if b.dia == hoje && saldo_nao_cobre(saldo, &vencidas_sem_prova(linhas, hoje)).is_some() {
+        return "O saldo não cobre o que já venceu.".to_owned();
+    }
     let base = format!(
         "O dinheiro acaba em {} de {}",
         b.dia.dia,
@@ -516,6 +587,29 @@ mod testes {
     }
 
     #[test]
+    fn entrada_vencida_sem_prova_nao_conta_e_a_frase_a_nomeia() {
+        let salario = l("Salário", "2026-12-21", 500_000, Fluxo::Entrada);
+        let mut dito = l("Vaga", "2026-12-22", 35_000, Fluxo::Entrada);
+        dito.informado = true;
+        dito.a_pagar = Centavos::ZERO;
+        let de_hoje = l("Reembolso", HOJE, 1_000, Fluxo::Entrada);
+        let v = [dito, salario, de_hoje];
+        let s = saldos(100_000, &v);
+        assert_eq!(no_dia(&s, HOJE), 101_000, "só a de hoje ainda pode cair");
+        assert_eq!(no_dia(&s, FIM), 101_000);
+        let abertas = entradas_sem_prova(&v, d(HOJE));
+        assert_eq!(
+            falta_provar_entrada(&abertas).as_deref(),
+            Some("Falta provar a entrada de Salário e de Vaga.")
+        );
+        let provado = [provada(l("Salário", "2026-12-21", 500_000, Fluxo::Entrada))];
+        assert_eq!(
+            falta_provar_entrada(&entradas_sem_prova(&provado, d(HOJE))),
+            None
+        );
+    }
+
+    #[test]
     fn informado_nao_provado_sai_do_saldo() {
         let mut x = l("gas", "2026-12-28", 6_000, Fluxo::Saida);
         x.informado = true;
@@ -535,23 +629,50 @@ mod testes {
         assert!(v.iter().all(|s| s.0 == 1_000));
     }
 
+    fn frase(inicial: i64, v: &[LinhaDoCiclo]) -> String {
+        let s = saldos(inicial, v);
+        manchete(Some(Centavos(inicial)), Some(&s), v, d(INI), d(HOJE))
+    }
+
+    #[test]
+    fn manchete_quando_o_saldo_nao_cobre_o_vencido() {
+        let agua = l("agua", "2026-12-21", 150_000, Fluxo::Saida);
+        let gas = l("gas", "2026-12-22", 50_000, Fluxo::Saida);
+        let casa = l("casa", "2027-01-10", 200_000, Fluxo::Saida);
+        for v in [vec![gas.clone(), agua.clone()], vec![casa, gas, agua]] {
+            assert_eq!(frase(100_000, &v), "O saldo não cobre o que já venceu.");
+            let vencidas = vencidas_sem_prova(&v, d(HOJE));
+            assert_eq!(vencidas[0].nome, "agua", "a mais antiga primeiro");
+            assert_eq!(
+                saldo_nao_cobre(Centavos(100_000), &vencidas).as_deref(),
+                Some("2 contas vencidas sem prova somam R$ 2.000,00. Se já pagou, falta a prova.")
+            );
+            assert_eq!(saldo_nao_cobre(Centavos(200_000), &vencidas), None);
+        }
+    }
+
+    #[test]
+    fn vencido_que_o_saldo_cobre_deixa_a_manchete_do_futuro() {
+        let agua = l("agua", "2026-12-21", 10_000, Fluxo::Saida);
+        let casa = l("casa", "2027-01-10", 200_000, Fluxo::Saida);
+        assert_eq!(
+            frase(100_000, &[agua, casa]),
+            "O dinheiro acaba em 10 de janeiro."
+        );
+    }
+
     #[test]
     fn manchete_tem_os_tres_casos() {
         let casa = l("casa", "2027-01-10", 200_000, Fluxo::Saida);
         let salario = l("Salário", "2027-01-15", 500_000, Fluxo::Entrada);
         let v = [casa, salario];
-        let s = saldos(100_000, &v);
         assert_eq!(
-            manchete(Some(&s), &v, d(INI), d(HOJE)),
+            frase(100_000, &v),
             "O dinheiro acaba em 10 de janeiro, 5 dias antes do salário."
         );
-        let s = saldos(900_000, &v);
+        assert_eq!(frase(900_000, &v), "O dinheiro chega até o fim do ciclo.");
         assert_eq!(
-            manchete(Some(&s), &v, d(INI), d(HOJE)),
-            "O dinheiro chega até o fim do ciclo."
-        );
-        assert_eq!(
-            manchete(None, &v, d(INI), d(HOJE)),
+            manchete(None, None, &v, d(INI), d(HOJE)),
             "Falta o saldo da conta para prever o ciclo."
         );
     }
@@ -561,17 +682,12 @@ mod testes {
         let casa = l("casa", "2027-01-14", 200_000, Fluxo::Saida);
         let salario = l("Salário", "2027-01-15", 500_000, Fluxo::Entrada);
         let v = [casa.clone(), salario];
-        let s = saldos(100_000, &v);
         assert_eq!(
-            manchete(Some(&s), &v, d(INI), d(HOJE)),
+            frase(100_000, &v),
             "O dinheiro acaba em 14 de janeiro, 1 dia antes do salário."
         );
         let v = [casa];
-        let s = saldos(100_000, &v);
-        assert_eq!(
-            manchete(Some(&s), &v, d(INI), d(HOJE)),
-            "O dinheiro acaba em 14 de janeiro."
-        );
+        assert_eq!(frase(100_000, &v), "O dinheiro acaba em 14 de janeiro.");
     }
 
     #[test]

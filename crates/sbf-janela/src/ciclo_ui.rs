@@ -29,6 +29,8 @@ const LARGURA_DA_PROVA: f32 = 380.0;
 const ENTRE_COLUNAS: f32 = 26.0;
 const ALTURA_DA_LINHA: f32 = 46.0;
 const LARGURA_MAXIMA: f32 = 1280.0;
+/// A parte da altura da janela que a faixa verde pode ocupar.
+const FRACAO_DA_FAIXA: f32 = 0.45;
 
 /// O que a tela guarda entre quadros, além do [`EstadoDoControle`].
 #[derive(Debug, Default)]
@@ -60,8 +62,12 @@ pub(crate) struct VmDoCiclo {
     pub hoje: Data,
     pub linhas: Vec<LinhaDoCiclo>,
     pub saldos: Option<Vec<sbf_planejamento::Centavos>>,
+    /// O que as contas têm agora, antes do que ainda vai sair.
+    pub saldo: Option<sbf_planejamento::Centavos>,
     pub saldo_de: Option<Data>,
     pub manchete: String,
+    /// As frases de baixo da manchete, cada uma com a linha a que leva.
+    pub avisos: Vec<(String, IdOcorrencia)>,
 }
 
 /// Lê o que as linhas precisam e monta o modelo. Uma vez por cache.
@@ -101,18 +107,33 @@ pub(crate) fn montar_vm(
     .then(|| c.resumo.disponivel_agora.iter().map(|s| s.valor).sum());
     let saldos = saldo.map(|s| ciclo::saldo_por_dia(s, &linhas, hoje, inicio, fim));
     let manchete = if atual {
-        ciclo::manchete(saldos.as_deref(), &linhas, inicio, hoje)
+        ciclo::manchete(saldo, saldos.as_deref(), &linhas, inicio, hoje)
     } else if fim < hoje {
         "Este ciclo já terminou.".to_owned()
     } else {
         "Este ciclo ainda não começou.".to_owned()
     };
+    let mut avisos = Vec::new();
+    if atual {
+        if let Some(saldo) = saldo {
+            let vencidas = ciclo::vencidas_sem_prova(&linhas, hoje);
+            if let Some(t) = ciclo::saldo_nao_cobre(saldo, &vencidas) {
+                avisos.push((t, vencidas[0].id.clone()));
+            }
+        }
+        let entradas = ciclo::entradas_sem_prova(&linhas, hoje);
+        if let Some(t) = ciclo::falta_provar_entrada(&entradas) {
+            avisos.push((t, entradas[0].id.clone()));
+        }
+    }
     VmDoCiclo {
+        avisos,
         inicio,
         fim,
         hoje,
         saldo_de: ciclo::saldo_velho(&c.resumo.disponivel_agora, hoje),
         saldos,
+        saldo,
         manchete,
         linhas,
     }
@@ -289,6 +310,7 @@ fn escolher(estado: &mut EstadoDoControle, l: &LinhaDoCiclo) {
     if l.provada() {
         estado.recolhidos.insert(chave_das_provadas(&l.grupo));
     }
+    estado.atrasadas_abertas |= l.de_antes;
     estado.selecionada = Some(l.id.clone());
     estado.ciclo.prova_aberta = true;
 }
@@ -341,8 +363,12 @@ fn seta(ui: &mut Ui, icone: &str, dica: &str, habilitada: bool, cor: Color32) ->
 fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
     let p = tema::paleta(ui.ctx());
     let mut clicado = None;
+    let mut do_aviso = None;
     Frame::new().fill(p.hero_fundo).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let topo = ui.cursor().top();
+        // A faixa não passa desta altura, para a planilha aparecer.
+        let teto = ui.ctx().content_rect().height() * FRACAO_DA_FAIXA;
         ui.add_space(14.0);
         coluna(ui, |ui| {
             ui.horizontal(|ui| {
@@ -390,6 +416,7 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
             });
             ui.add_space(4.0);
             manchete_e_total(ui, vm, &p);
+            do_aviso = avisos(ui, vm, &p);
             ui.add_space(8.0);
             clicado = ciclo_grafico::desenhar(
                 ui,
@@ -399,14 +426,16 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
                     hoje: vm.hoje,
                     linhas: &vm.linhas,
                     saldos: vm.saldos.as_deref(),
+                    saldo: vm.saldo,
                     saldo_de: vm.saldo_de,
                     selecionada: estado.selecionada.as_ref(),
+                    altura_maxima: teto - (ui.cursor().top() - topo) - 10.0,
                 },
             );
         });
         ui.add_space(10.0);
     });
-    if let Some(id) = clicado
+    if let Some(id) = do_aviso.or(clicado)
         && let Some(l) = vm.linhas.iter().find(|l| l.id == id)
     {
         escolher(estado, l);
@@ -418,9 +447,27 @@ pub(crate) fn com_alfa(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
 }
 
+/// As frases de baixo da manchete, em texto normal; o clique leva à linha.
+fn avisos(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) -> Option<IdOcorrencia> {
+    let mut clicado = None;
+    for (texto, id) in &vm.avisos {
+        ui.add_space(4.0);
+        let r = ui.add(
+            egui::Label::new(RichText::new(texto).size(16.0).color(p.hero_texto))
+                .wrap()
+                .sense(Sense::click()),
+        );
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            clicado = Some(id.clone());
+        }
+    }
+    clicado
+}
+
 fn manchete_e_total(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) {
     let largura = ui.available_width();
-    let tamanho = (ui.ctx().content_rect().width() * 0.042).clamp(32.0, 50.0);
+    let janela = ui.ctx().content_rect().size();
+    let tamanho = (janela.x * 0.042).min(janela.y * 0.046).clamp(30.0, 50.0);
     let lado_a_lado = largura >= 620.0;
     let da_manchete = if lado_a_lado {
         (largura - 270.0).min(tamanho * 12.4)

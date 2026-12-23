@@ -57,6 +57,30 @@ fn origem(d: &DocumentoAchado) -> String {
     }
 }
 
+/// O título da linha: o favorecido; sem ele, o nome do arquivo sem o que é só da máquina (o
+/// resumo posto na frente pela coleta, um nome que é só um resumo, a numeração da foto).
+pub(crate) fn titulo(d: &DocumentoAchado) -> String {
+    if let Some(f) = &d.favorecido {
+        return f.clone();
+    }
+    let resumo =
+        |t: &str, minimo: usize| t.len() >= minimo && t.bytes().all(|b| b.is_ascii_hexdigit());
+    let nome = match d.nome.split_once('-') {
+        Some((antes, resto)) if antes.len() == 12 && resumo(antes, 12) => resto,
+        _ => d.nome.as_str(),
+    };
+    let sem_extensao = nome.rsplit_once('.').map_or(nome, |(n, _)| n);
+    if resumo(sem_extensao, 24) {
+        let tipo = origem(d);
+        let tipo = tipo.split(" · ").next().unwrap_or("Documento");
+        return format!("{tipo} sem nome");
+    }
+    match sem_extensao.split_once("-foto-") {
+        Some((a, b)) if a == b => format!("Foto {a}"),
+        _ => nome.to_owned(),
+    }
+}
+
 /// O que a janela sabe sobre a Caixa de entrada do reconhecimento.
 #[derive(Debug, Clone, Default)]
 pub struct DaCaixa {
@@ -138,7 +162,7 @@ fn linha(
 ) {
     let p = tema::paleta(ui.ctx());
     let escolhida = caixa.selecionada.as_deref() == Some(d.sha256.as_str());
-    let nome = d.favorecido.clone().unwrap_or_else(|| d.nome.clone());
+    let nome = titulo(d);
     Frame::new()
         .fill(if escolhida {
             p.destaque_sutil
@@ -150,13 +174,41 @@ fn linha(
         .inner_margin(Margin::symmetric(14, 10))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
+            // Os botões tomam o lugar deles primeiro; o nome, comprido ou não, fica com o resto.
+            let tamanho = egui::vec2(ui.available_width(), 46.0);
+            ui.allocate_ui_with_layout(tamanho, Layout::right_to_left(Align::Center), |ui| {
+                if botao_primario(ui, "Decidir", &p).clicked() {
+                    pedidos.push(PedidoDoSemDono::Decidir(pergunta.id.clone()));
+                }
+                if caixa.ligada
+                    && ui
+                        .add_enabled_ui(!caixa.reconhecendo, |ui| {
+                            botao_secundario(ui, "Reconhecer de novo", &p)
+                        })
+                        .inner
+                        .on_hover_text("Lê o documento outra vez com os padrões de agora, sem IA.")
+                        .clicked()
+                {
+                    pedidos.push(PedidoDoSemDono::Caixa(
+                        PedidoDaCaixaDeEntrada::ReconhecerDeNovo(d.sha256.clone()),
+                    ));
+                }
+                if let Some(v) = d.valor {
+                    ui.label(
+                        RichText::new(reais(v))
+                            .font(FontId::new(18.0, tema::familia_serifa()))
+                            .color(p.tinta),
+                    );
+                }
                 let texto = ui
-                    .vertical(|ui| {
-                        ui.label(
-                            RichText::new(&nome)
-                                .font(FontId::new(16.0, tema::familia_forte()))
-                                .color(p.tinta),
+                    .with_layout(Layout::top_down(Align::Min), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new(&nome)
+                                    .font(FontId::new(16.0, tema::familia_forte()))
+                                    .color(p.tinta),
+                            )
+                            .truncate(),
                         );
                         ui.label(RichText::new(origem(d)).size(13.0).color(p.tinta_suave));
                     })
@@ -172,33 +224,41 @@ fn linha(
                         d.sha256.clone(),
                     )));
                 }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if botao_primario(ui, "Decidir", &p).clicked() {
-                        pedidos.push(PedidoDoSemDono::Decidir(pergunta.id.clone()));
-                    }
-                    if caixa.ligada
-                        && ui
-                            .add_enabled_ui(!caixa.reconhecendo, |ui| {
-                                botao_secundario(ui, "Reconhecer de novo", &p)
-                            })
-                            .inner
-                            .on_hover_text(
-                                "Lê o documento outra vez com os padrões de agora, sem IA.",
-                            )
-                            .clicked()
-                    {
-                        pedidos.push(PedidoDoSemDono::Caixa(
-                            PedidoDaCaixaDeEntrada::ReconhecerDeNovo(d.sha256.clone()),
-                        ));
-                    }
-                    if let Some(v) = d.valor {
-                        ui.label(
-                            RichText::new(reais(v))
-                                .font(FontId::new(18.0, tema::familia_serifa()))
-                                .color(p.tinta),
-                        );
-                    }
-                });
             });
         });
+}
+
+#[cfg(test)]
+mod testes {
+    use super::*;
+
+    #[test]
+    fn o_titulo_tira_do_nome_o_que_e_so_da_maquina() {
+        let com_nome = |nome: &str| {
+            titulo(&DocumentoAchado {
+                sha256: "0".repeat(64),
+                nome: nome.into(),
+                tipo: "boleto".into(),
+                favorecido: None,
+                doc: None,
+                valor: None,
+                data: None,
+                chegou: None,
+                vencimento: None,
+                competencia: None,
+                comprova_pagamento: false,
+                canal_filtrado: true,
+            })
+        };
+        assert_eq!(
+            com_nome("0a1b2c3d4e5f-fatura-exemplo.pdf"),
+            "fatura-exemplo.pdf"
+        );
+        assert_eq!(
+            com_nome(&format!("{}.pdf", "ab12".repeat(16))),
+            "Boleto sem nome"
+        );
+        assert_eq!(com_nome("123-foto-123.jpg"), "Foto 123");
+        assert_eq!(com_nome("conta-de-luz.pdf"), "conta-de-luz.pdf");
+    }
 }

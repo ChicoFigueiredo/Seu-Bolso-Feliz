@@ -410,7 +410,12 @@ fn banco(
         }
         Luz::SemVigia => (
             "Sem vigia no banco".to_owned(),
-            "Este não passa pelo extrato.".to_owned(),
+            if l.fluxo == Fluxo::ForaDoCaixa {
+                "Este não passa pelo extrato."
+            } else {
+                "Nenhum vigia procura este no extrato."
+            }
+            .to_owned(),
         ),
     }
 }
@@ -479,7 +484,12 @@ fn documento(
         ),
         _ => (
             "Não espera documento".to_owned(),
-            "Só o banco prova este.".to_owned(),
+            if l.banco == Luz::SemVigia {
+                "Nenhum vigia procura documento deste."
+            } else {
+                "Só o banco prova este."
+            }
+            .to_owned(),
             None,
         ),
     }

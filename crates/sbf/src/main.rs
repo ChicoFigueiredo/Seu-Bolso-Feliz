@@ -42,6 +42,8 @@ mod ocr;
 mod padroes;
 mod planejamento;
 mod pluggy;
+#[cfg(test)]
+mod ponta_a_ponta;
 mod rag;
 mod reconhecer;
 mod regras;
@@ -90,7 +92,8 @@ impl App {
         if let Ok(t) = std::env::var("SBF_TEMA") {
             config.tema_inicial = t;
         }
-        let casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        let mut casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        sbf_janela::lugares::arrumar(&mut casca);
         Ok(Self {
             casca,
             estacao: None,
@@ -136,7 +139,7 @@ impl eframe::App for App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(3));
         }
-        self.casca.desenhar(ui);
+        sbf_janela::lugares::quadro(&mut self.casca, ui);
         if let Some(p) = self.casca.app.tomar_preferencias_da_casca() {
             self.casca.aplicar_preferencias(&p);
         }
@@ -360,6 +363,15 @@ fn app_de_demonstracao() -> Result<App, String> {
         _ => {}
     }
     janela.ligar_estacao(Box::new(livro.clone()));
+    let rita_ficticia = Box::new(sbf_janela::rita_barra::RitaFicticia);
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    janela
+        .oficina
+        .ligar(Box::new(sbf_janela::oficina::FontesFicticias::novas(agora)));
     // A caixa de entrada fictícia (fatia 3): rascunhos ligados aos documentos do acervo e as
     // movimentações do livro como base de edição.
     let documentos: Vec<sbf_inventario::Ref> = sbf_inventario::Consulta::tabela(
@@ -416,6 +428,7 @@ fn app_de_demonstracao() -> Result<App, String> {
     let mut app = App::novo(janela, Box::new(consulta), Box::new(comandos), barra)
         .map_err(|e| format!("os temas não carregaram: {e}"))?;
     app.cena = cena;
+    app.casca.app.barra_unica.rita.ligar(rita_ficticia);
     Ok(app)
 }
 

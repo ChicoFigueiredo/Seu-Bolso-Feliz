@@ -107,18 +107,15 @@ impl AppDoInventario {
                 // O controle mensal (spec 11): o planejamento do cofre, quando já existe.
                 let arquivo_do_plano = self.pasta.join("planejamento.sqlite");
                 if arquivo_do_plano.exists() {
-                    match sbf_planejamento::Banco::abrir(&arquivo_do_plano) {
-                        Ok(banco) => janela.ligar_planejamento(Box::new(
-                            crate::script::com_calculo(crate::vigias::ligar_fontes(
-                                sbf_planejamento::PlanejamentoSqlite::novo(
-                                    banco,
-                                    crate::mcp::saldos_do_cofre(&self.pasta),
-                                ),
-                                &self.pasta,
-                            )),
-                        )),
+                    // As mesmas fontes do worker: extrato, documentos e coletas.
+                    match crate::vigias::abrir(&arquivo_do_plano, &self.pasta) {
+                        Ok(plano) => janela.ligar_planejamento(Box::new(plano)),
                         Err(e) => eprintln!("sbf: o planejamento não abriu ({e})"),
                     }
+                }
+                // A frase da última rodada e o "Coletar agora" (spec 19 §4).
+                if let Ok(pasta) = crate::worker::pasta_de_dados(&self.pasta) {
+                    janela.ligar_ronda(Box::new(sbf_janela::ronda::RondaDoWorker { pasta }));
                 }
                 // As regras de reconhecimento (spec 13): `<cofre>/regras.sqlite`, com as de
                 // fábrica semeadas e os scripts no processo filho `sbf script --servir`.
@@ -200,6 +197,11 @@ impl AppDoInventario {
                 {
                     // Conexões › Telegram, Pluggy e pastas do worker (só estado, mais o
                     // "Coletar agora" do Telegram).
+                    janela
+                        .oficina
+                        .ligar(Box::new(sbf_janela::oficina::FontesDoWorker {
+                            pasta: dados.clone(),
+                        }));
                     janela.conexoes.ligar(
                         self.pasta.clone(),
                         dados.clone(),
@@ -305,6 +307,9 @@ impl AppDoInventario {
                     Ok(mut app) => {
                         app.estacao = ligacao;
                         app.mostrar_worker = true;
+                        app.casca.app.barra_unica.rita.ligar(Box::new(
+                            crate::rita_ordem::RitaDaJanela::nova(self.pasta.clone()),
+                        ));
                         self.janela = Some(app);
                     }
                     Err(e) => {

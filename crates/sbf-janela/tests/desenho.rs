@@ -6,7 +6,7 @@ use bancada_casca::{Casca, Local, Pedido as PedidoCasca};
 use sbf_inventario::consulta::{Area, Celula, Filtro, Fonte, PedidoDeTabela};
 use sbf_inventario::{Consulta, Ref, Tipo};
 use sbf_janela::demonstracao::{self, ConsultaDemonstracao};
-use sbf_janela::{AppSbf, Destino, EstadoDaBarra, IdAcao, Janela, MolduraProvisoria, Pedido};
+use sbf_janela::{AppSbf, Destino, EstadoDaBarra, IdAcao, Janela, Pedido};
 
 fn entrada() -> egui::RawInput {
     egui::RawInput {
@@ -278,20 +278,6 @@ fn lote_pela_janela_cria_adiciona_e_aprova() {
     b.casca.app.janela().centro.selecao.so(outro.clone());
     b.quadro();
     assert_eq!(b.casca.app.janela().lote_atual, Some(outro));
-}
-
-/// A moldura provisória continua de pé (reserva, sem a casca).
-#[test]
-fn moldura_provisoria_ainda_desenha() {
-    let (consulta, mut comandos) = demonstracao::nova();
-    let ctx = egui::Context::default();
-    let moldura = MolduraProvisoria::nova(Janela::nova(), EstadoDaBarra::default());
-    moldura.preparar(&ctx);
-    let mut moldura = moldura;
-    for _ in 0..3 {
-        let mut saida = ctx.run_ui(entrada(), |ui| moldura.ui(ui, &consulta, &mut comandos));
-        saida.textures_delta.clear();
-    }
 }
 
 #[test]

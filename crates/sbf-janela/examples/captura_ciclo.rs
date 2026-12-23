@@ -119,7 +119,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.casca.desenhar(ui);
+        sbf_janela::lugares::quadro(&mut self.casca, ui);
         self.quadros += 1;
         if self.quadros == 2 && self.cena == "sem-dono" {
             bancada_casca::abrir(ui.ctx(), "sem-dono");
@@ -182,7 +182,10 @@ fn main() -> std::process::ExitCode {
     let mut config = sbf_janela::config_da_casca();
     config.tema_inicial = tema.clone();
     let casca = match Casca::nova(app, config) {
-        Ok(c) => c,
+        Ok(mut c) => {
+            sbf_janela::lugares::arrumar(&mut c);
+            c
+        }
         Err(e) => {
             eprintln!("os temas não carregaram: {e}");
             return std::process::ExitCode::FAILURE;
