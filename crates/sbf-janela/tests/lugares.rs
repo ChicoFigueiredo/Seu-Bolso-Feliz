@@ -1,0 +1,261 @@
+//! Os quatro lugares e a barra única (spec 19, §6), com eventos de teclado e de ponteiro
+//! injetados em `egui::Context::run_ui`.
+
+use bancada_casca::Casca;
+use bancada_casca::notificacoes::Alvo;
+use sbf_janela::demonstracao;
+use sbf_janela::lugares::{self, Lugar};
+use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
+use sbf_janela::{AppSbf, EstadoDaBarra, Janela};
+use sbf_planejamento::{Centavos, Data, Filtro, Periodo};
+
+struct Banco {
+    ctx: egui::Context,
+    casca: Casca<AppSbf>,
+    hoje: Data,
+    tempo: f64,
+    /// Os widgets com nome do último quadro, pela árvore de acessibilidade.
+    nomes: Vec<(String, egui::Pos2)>,
+}
+
+impl Banco {
+    fn novo() -> Self {
+        let (consulta, comandos) = demonstracao::nova();
+        let ctx = egui::Context::default();
+        sbf_janela::tema::instalar_fontes(&ctx);
+        ctx.enable_accesskit();
+        let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
+        let mut janela = Janela::nova();
+        janela.hoje_do_ciclo = Some(hoje);
+        janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+        let mut app = AppSbf::novo(
+            janela,
+            Box::new(consulta),
+            Box::new(comandos),
+            EstadoDaBarra::default(),
+        );
+        app.barra_unica
+            .rita
+            .ligar(Box::new(sbf_janela::rita_barra::RitaFicticia));
+        let mut casca = Casca::nova(app, sbf_janela::config_da_casca()).expect("temas");
+        lugares::arrumar(&mut casca);
+        let mut b = Self {
+            ctx,
+            casca,
+            hoje,
+            tempo: 0.0,
+            nomes: Vec::new(),
+        };
+        b.quadros(4);
+        b
+    }
+
+    fn quadro(&mut self, eventos: Vec<egui::Event>) {
+        self.tempo += 0.1;
+        let entrada = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1440.0, 900.0),
+            )),
+            time: Some(self.tempo),
+            events: eventos,
+            ..Default::default()
+        };
+        let Banco { ctx, casca, .. } = self;
+        let mut saida = ctx.run_ui(entrada, |ui| lugares::quadro(casca, ui));
+        saida.textures_delta.clear();
+        if let Some(arvore) = saida.platform_output.accesskit_update.take() {
+            self.nomes = arvore
+                .nodes
+                .iter()
+                .filter_map(|(_, n)| {
+                    let r = n.bounds()?;
+                    let centro =
+                        egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
+                    Some((n.label()?.to_owned(), centro))
+                })
+                .collect();
+        }
+    }
+
+    fn quadros(&mut self, n: usize) {
+        for _ in 0..n {
+            self.quadro(Vec::new());
+        }
+    }
+
+    fn tecla(&mut self, tecla: egui::Key, m: egui::Modifiers) {
+        self.quadro(vec![egui::Event::Key {
+            key: tecla,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: m,
+        }]);
+        self.quadros(2);
+    }
+
+    fn ctrl_k(&mut self) {
+        self.tecla(egui::Key::K, egui::Modifiers::COMMAND);
+    }
+
+    fn digitar(&mut self, texto: &str) {
+        self.quadro(vec![egui::Event::Text(texto.to_owned())]);
+        self.quadros(1);
+    }
+
+    fn clicar(&mut self, em: egui::Pos2) {
+        let botao = |pressed| egui::Event::PointerButton {
+            pos: em,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        self.quadro(vec![egui::Event::PointerMoved(em)]);
+        self.quadro(vec![botao(true)]);
+        self.quadro(vec![botao(false)]);
+        self.quadros(2);
+    }
+
+    fn rota(&self) -> String {
+        self.casca.estado.historico.atual().como_texto().to_owned()
+    }
+
+    fn pago_informado(&self, recorrente: &str) -> Option<Centavos> {
+        let janela = self.casca.app.janela();
+        let periodo: Periodo = sbf_janela::controle::Navegador::abertura(self.hoje).periodo();
+        let controle = janela
+            .planejamento
+            .as_ref()
+            .expect("planejamento")
+            .0
+            .controle(&periodo, Filtro::Todos, None, self.hoje)
+            .expect("controle");
+        controle
+            .linhas
+            .iter()
+            .find(|o| o.id.recorrente == recorrente)
+            .expect("ocorrência")
+            .pago_informado
+    }
+}
+
+#[test]
+fn ctrl_k_abre_e_fecha_de_qualquer_lugar() {
+    let mut b = Banco::novo();
+    for lugar in Lugar::TODOS {
+        bancada_casca::abrir(&b.ctx, lugar.rota());
+        b.quadros(3);
+        b.ctrl_k();
+        assert!(b.casca.app.barra_unica.aberta(), "{lugar:?}");
+        // Ctrl+K não abre junto a paleta da casca.
+        assert!(!b.casca.estado.paleta.aberta, "{lugar:?}");
+        b.ctrl_k();
+        assert!(!b.casca.app.barra_unica.aberta(), "{lugar:?}");
+        b.ctrl_k();
+        b.tecla(egui::Key::Escape, egui::Modifiers::NONE);
+        assert!(!b.casca.app.barra_unica.aberta(), "{lugar:?}");
+    }
+}
+
+#[test]
+fn paguei_a_agua_informa_o_pagamento_certo_e_o_desfazer_volta() {
+    let mut b = Banco::novo();
+    let outros = b.pago_informado("rec_internet");
+    assert_eq!(b.pago_informado("rec_agua"), None);
+    b.ctrl_k();
+    b.digitar("paguei a agua");
+    assert_eq!(b.pago_informado("rec_agua"), None, "nada sem Enter");
+    b.tecla(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(!b.casca.app.barra_unica.aberta());
+    assert_eq!(b.pago_informado("rec_agua"), Some(Centavos(9630)));
+    assert_eq!(b.pago_informado("rec_internet"), outros);
+    assert_eq!(b.rota(), Lugar::Ciclo.rota());
+
+    // O aviso oferece Desfazer.
+    b.quadros(4);
+    let botao = b
+        .casca
+        .estado
+        .notificacoes
+        .alvos()
+        .iter()
+        .find(|(a, _)| matches!(a, Alvo::Botao(_, 0)))
+        .map(|(_, r)| r.center())
+        .expect("botão Desfazer");
+    b.clicar(botao);
+    assert_eq!(b.pago_informado("rec_agua"), None);
+}
+
+#[test]
+fn os_quatro_destinos_da_barra_do_alto_trocam_de_lugar() {
+    let mut b = Banco::novo();
+    for lugar in [
+        Lugar::SemDono,
+        Lugar::Dinheiro,
+        Lugar::Oficina,
+        Lugar::Ciclo,
+    ] {
+        let alvo = b
+            .nomes
+            .iter()
+            .find(|(n, p)| p.y < lugares::ALTURA_DA_BARRA && n.starts_with(lugar.rotulo()))
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("{lugar:?} na barra: {:?}", b.nomes));
+        b.clicar(alvo);
+        assert_eq!(b.rota(), lugar.rota(), "{lugar:?}");
+    }
+}
+
+#[test]
+fn a_barra_leva_aos_quatro_lugares() {
+    let mut b = Banco::novo();
+    for (nome, lugar) in [
+        ("oficina", Lugar::Oficina),
+        ("sem dono", Lugar::SemDono),
+        ("dinheiro", Lugar::Dinheiro),
+        ("ciclo", Lugar::Ciclo),
+    ] {
+        b.ctrl_k();
+        b.digitar(nome);
+        b.tecla(egui::Key::Enter, egui::Modifiers::NONE);
+        assert_eq!(b.rota(), lugar.rota(), "{nome}");
+    }
+}
+
+#[test]
+fn a_seta_escolhe_o_segundo_item() {
+    let mut b = Banco::novo();
+    b.ctrl_k();
+    // "Oficina" é o primeiro; o segundo é a tela das opções, na mesma rota.
+    b.digitar("of");
+    b.tecla(egui::Key::ArrowDown, egui::Modifiers::NONE);
+    assert_eq!(b.casca.app.barra_unica.selecionado, 1);
+    b.tecla(egui::Key::ArrowUp, egui::Modifiers::NONE);
+    assert_eq!(b.casca.app.barra_unica.selecionado, 0);
+}
+
+#[test]
+fn o_que_nao_casa_vai_a_rita_e_a_resposta_fica_na_barra() {
+    let mut b = Banco::novo();
+    b.ctrl_k();
+    b.digitar("pause a assinatura de filmes");
+    b.tecla(egui::Key::Enter, egui::Modifiers::NONE);
+    assert!(b.casca.app.barra_unica.aberta());
+    let resposta = b.casca.app.barra_unica.rita.resposta().expect("resposta");
+    assert!(resposta.is_ok());
+    // Fechar e reabrir não perde a conversa.
+    b.ctrl_k();
+    b.ctrl_k();
+    assert!(b.casca.app.barra_unica.rita.resposta().is_some());
+}
+
+#[test]
+fn o_menu_classico_volta_com_f10_e_os_lugares_continuam() {
+    let mut b = Banco::novo();
+    assert!(b.casca.estado.modo_foco);
+    b.tecla(egui::Key::F10, egui::Modifiers::NONE);
+    assert!(!b.casca.estado.modo_foco);
+    b.ctrl_k();
+    assert!(b.casca.app.barra_unica.aberta());
+}
