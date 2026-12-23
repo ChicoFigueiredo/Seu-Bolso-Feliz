@@ -637,10 +637,7 @@ impl Janela {
             .0
             .controle(&periodo, sbf_planejamento::Filtro::Todos, None, hoje)
         {
-            Ok(c) => {
-                crate::ciclo_ui::montar_vm(pl.0.as_ref(), &c, periodo.inicio(), periodo.fim(), hoje)
-                    .linhas
-            }
+            Ok(c) => crate::ciclo_ui::montar_vm(pl.0.as_ref(), &c, &periodo, hoje).linhas,
             Err(_) => Vec::new(),
         }
     }

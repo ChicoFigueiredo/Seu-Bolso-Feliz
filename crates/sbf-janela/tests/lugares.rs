@@ -259,3 +259,21 @@ fn o_menu_classico_volta_com_f10_e_os_lugares_continuam() {
     b.ctrl_k();
     assert!(b.casca.app.barra_unica.aberta());
 }
+
+#[test]
+fn com_o_decidir_aberto_ctrl_k_e_f10_nao_agem() {
+    let mut b = Banco::novo();
+    b.casca.app.janela().abrir_decidir(None);
+    b.quadros(3);
+    b.ctrl_k();
+    assert!(!b.casca.app.barra_unica.aberta(), "ctrl+k");
+    b.tecla(egui::Key::F10, egui::Modifiers::NONE);
+    assert!(b.casca.estado.modo_foco, "f10");
+    b.tecla(egui::Key::ArrowLeft, egui::Modifiers::ALT);
+    assert!(b.casca.app.janela().decidir.is_some());
+    // As teclas sem modificador continuam dele: Esc sai.
+    b.tecla(egui::Key::Escape, egui::Modifiers::NONE);
+    assert!(b.casca.app.janela().decidir.is_none());
+    b.ctrl_k();
+    assert!(b.casca.app.barra_unica.aberta());
+}

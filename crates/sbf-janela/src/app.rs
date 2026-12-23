@@ -163,6 +163,42 @@ fn fica_de_fora(id: IdAcao) -> bool {
     )
 }
 
+/// Com o Decidir ou um diálogo na frente, nenhum atalho da casca ou da janela age (Ctrl+K,
+/// F10, os das Ações, os botões de voltar do mouse). As teclas sem modificador continuam: são
+/// deles. Num campo de texto ficam também as de edição.
+fn calar_os_atalhos(ctx: &egui::Context) {
+    use egui::Key;
+    let escrevendo = ctx.egui_wants_keyboard_input();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, modifiers, .. } => {
+                let de_edicao = escrevendo
+                    && matches!(
+                        key,
+                        Key::A
+                            | Key::Z
+                            | Key::Y
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::Home
+                            | Key::End
+                            | Key::Backspace
+                            | Key::Delete
+                    );
+                let de_funcao = (Key::F1..=Key::F12).contains(key);
+                let atalho = modifiers.command || modifiers.alt || de_funcao;
+                let apagar = *key == Key::Delete && !escrevendo;
+                de_edicao || !(atalho || apagar)
+            }
+            egui::Event::PointerButton { button, .. } => !matches!(
+                button,
+                egui::PointerButton::Extra1 | egui::PointerButton::Extra2
+            ),
+            _ => true,
+        });
+    });
+}
+
 impl AppSbf {
     pub fn novo(
         janela: Janela,
@@ -424,6 +460,12 @@ impl AppSbf {
     /// O que a janela faz antes de a casca ler o teclado: a barra única fica com o Ctrl+K e,
     /// aberta, com as setas, o Enter e o Esc.
     pub fn antes_da_casca(&mut self, ctx: &egui::Context) {
+        let j = self.janela.get_mut();
+        if j.decidir.is_some() || j.dialogo.is_some() {
+            self.barra_unica.fechar();
+            calar_os_atalhos(ctx);
+            return;
+        }
         self.barra_unica.teclado(ctx);
     }
 

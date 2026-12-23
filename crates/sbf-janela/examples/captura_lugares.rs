@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use bancada_casca::Casca;
 use bancada_casca::eframe;
 use bancada_casca::egui;
-use sbf_janela::ciclo::Ronda;
 use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
 use sbf_janela::{AppSbf, EstadoDaBarra, Janela};
 use sbf_planejamento::Data;
@@ -104,14 +103,7 @@ fn main() -> std::process::ExitCode {
         .oficina
         .ligar(Box::new(sbf_janela::oficina::FontesFicticias::novas(agora)));
     janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
-    janela.controle.ciclo.ronda = Ronda {
-        achados: vec!["Música".into(), "Filmes".into()],
-        perguntas: 5,
-    };
-    // As capturas mostram o desenho inteiro; na demonstração os botões ficam escondidos.
-    janela.controle.ciclo.coletar_disponivel = true;
-    janela.controle.ciclo.decidir_disponivel = true;
-    janela.controle.ciclo.vigia_disponivel = true;
+    janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
     let barra = EstadoDaBarra {
         inventario: "Modo demonstração · dados fictícios".to_owned(),
         selo: Some("Demonstração · dados fictícios".to_owned()),
