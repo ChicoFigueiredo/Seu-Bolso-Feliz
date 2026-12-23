@@ -5686,6 +5686,7 @@ dependencies = [
  "sbf-pdf",
  "sbf-planejamento",
  "sbf-planilha",
+ "sbf-pluggy",
  "sbf-pontos",
  "sbf-processo",
  "sbf-reconhecimento",

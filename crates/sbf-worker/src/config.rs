@@ -100,6 +100,8 @@ pub struct Config {
     pub gmail_minutos: u64,
     /// Minutos entre as coletas do Telegram (conversas seguidas, `telegram.json`); `0` desliga.
     pub telegram_minutos: u64,
+    /// Minutos entre as coletas da Pluggy (conexões em `pluggy.json`); `0` desliga.
+    pub pluggy_minutos: u64,
     /// A triagem contínua.
     pub triagem: ConfigDaTriagem,
     /// Diferença do fuso local para o UTC, em horas (Brasil: -3).
@@ -116,6 +118,7 @@ impl Default for Config {
             nuvem_minutos: 60,
             gmail_minutos: 30,
             telegram_minutos: 15,
+            pluggy_minutos: 180,
             triagem: ConfigDaTriagem::default(),
             fuso_horas: -3,
             hub: ConfigDoHub::default(),

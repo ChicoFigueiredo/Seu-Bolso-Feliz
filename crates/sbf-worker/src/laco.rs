@@ -11,7 +11,7 @@
 //! 5. **Gmail**: a cada `gmail_minutos` (padrão 30; `0` desliga), se o coletor foi ligado (o
 //!    `sbf` só liga quando as credenciais OAuth estão no ambiente): anexos para
 //!    `<cofre>/entrada/gmail/` e reconhecimento com as regras;
-//!    **Telegram**: as conversas seguidas (`telegram.json`), a cada `telegram_minutos` (15);
+//!    **Telegram**: as conversas seguidas (`telegram.json`), a cada `telegram_minutos` (15); a **Pluggy** (`pluggy.json`), a cada `pluggy_minutos` (180);
 //! 6. **Roteiros**: se há `roteiros.sqlite`, de 5 em 5 minutos executa os roteiros agendados
 //!    que já passaram do intervalo (spec 10, C1);
 //! 7. **Triagem**: um pequeno lote do agente, no horário configurado.
@@ -205,6 +205,35 @@ pub struct ResumoDoTelegram {
     pub conversas: usize,
     /// Arquivos novos no inventário.
     pub novos: usize,
+}
+
+/// O que uma coleta da Pluggy trouxe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumoDaPluggy {
+    /// Transações lidas.
+    pub transacoes: u64,
+    /// Registros novos.
+    pub novas: u64,
+    /// Faturas de cartão.
+    pub faturas: u64,
+    /// Alguma conexão falhou: o que veio foi gravado.
+    pub parcial: bool,
+    /// Cada conta (nome de exibição) e até quando o banco a atualizou.
+    pub contas: Vec<(String, Option<i64>)>,
+}
+
+/// A coleta da Pluggy (só leitura).
+pub trait ColetorDePluggy {
+    /// Coleta todas as conexões. `None`: não há conexão configurada.
+    ///
+    /// # Errors
+    /// A classe da falha.
+    fn coletar(&mut self, cancelar: &AtomicBool) -> Result<Option<ResumoDaPluggy>, Falha>;
+
+    /// Muda quando a credencial muda (e não a revela).
+    fn marca_da_credencial(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// Uma coleta do Telegram (a real é `sbf_telegram::coleta`, montada no `sbf`).
@@ -523,6 +552,8 @@ pub struct Worker {
     /// As contas de e-mail com autorização vencida já registradas no log.
     gmail_vencidas: std::collections::HashSet<String>,
     proxima_telegram: u64,
+    pluggy: Option<Box<dyn ColetorDePluggy>>,
+    proxima_pluggy: u64,
     proxima_roteiros: u64,
     proxima_triagem: u64,
     proximo_indice: u64,
@@ -619,6 +650,8 @@ impl Worker {
             recuos: HashMap::new(),
             gmail_vencidas: std::collections::HashSet::new(),
             proxima_telegram: agora_,
+            pluggy: None,
+            proxima_pluggy: agora_,
             proxima_roteiros: agora_,
             proxima_triagem: agora_,
             proximo_indice: agora_,
@@ -663,6 +696,13 @@ impl Worker {
     #[must_use]
     pub fn com_telegram(mut self, coletor: Box<dyn ColetorDeTelegram>) -> Self {
         self.telegram = Some(coletor);
+        self
+    }
+
+    /// Liga a coleta da Pluggy, de `pluggy_minutos` em `pluggy_minutos`.
+    #[must_use]
+    pub fn com_pluggy(mut self, coletor: Box<dyn ColetorDePluggy>) -> Self {
+        self.pluggy = Some(coletor);
         self
     }
 
@@ -876,7 +916,17 @@ impl Worker {
         self.proxima_mensageiros = agora_;
         self.proxima_gmail = agora_;
         self.proxima_telegram = agora_;
+        self.proxima_pluggy = agora_;
         self.proxima_reconciliacao = agora_;
+    }
+
+    /// Coleta todas as fontes uma vez, agora, e grava o estado. É o "Coletar agora" de quando
+    /// não há worker rodando (com um rodando, use [`crate::estado::pedir_coleta`]). Não roda
+    /// triagem, índice nem leitura de imagens.
+    pub fn coletar_tudo(&mut self, agora_: u64, cancelar: &AtomicBool) {
+        self.adiantar_fontes(agora_);
+        self.passo_das_fontes(agora_, cancelar);
+        self.gravar_estado();
     }
 
     /// A fonte pode ser chamada agora? Suspensa por autorização, só quando a `marca` muda (e
@@ -991,15 +1041,9 @@ impl Worker {
         }
     }
 
-    /// Um passo do laço. `espera` é quanto o vigia pode esperar por avisos (faz de "sono").
-    pub fn passo(&mut self, agora_: u64, espera: Duration, cancelar: &AtomicBool) {
-        self.passo_do_vigia(espera, agora_);
-        if cancelar.load(Ordering::Relaxed) {
-            return;
-        }
-        if crate::estado::consumir_pedido(&self.dados.pasta) {
-            self.adiantar_fontes(agora_);
-        }
+    /// As fontes que já venceram o intervalo: pastas, nuvem, mensageiros, e-mail, Telegram e
+    /// Pluggy.
+    fn passo_das_fontes(&mut self, agora_: u64, cancelar: &AtomicBool) {
         if agora_ >= self.proxima_reconciliacao {
             self.proxima_reconciliacao = agora_ + self.config.reconciliar_minutos.max(1) * 60;
             if !self.config.pastas.is_empty() {
@@ -1040,6 +1084,25 @@ impl Worker {
         {
             self.passo_do_telegram(cancelar, agora_);
         }
+        if self.config.pluggy_minutos > 0
+            && self.pluggy.is_some()
+            && agora_ >= self.proxima_pluggy
+            && !cancelar.load(Ordering::Relaxed)
+        {
+            self.passo_da_pluggy(cancelar, agora_);
+        }
+    }
+
+    /// Um passo do laço. `espera` é quanto o vigia pode esperar por avisos (faz de "sono").
+    pub fn passo(&mut self, agora_: u64, espera: Duration, cancelar: &AtomicBool) {
+        self.passo_do_vigia(espera, agora_);
+        if cancelar.load(Ordering::Relaxed) {
+            return;
+        }
+        if crate::estado::consumir_pedido(&self.dados.pasta) {
+            self.adiantar_fontes(agora_);
+        }
+        self.passo_das_fontes(agora_, cancelar);
         if self.dados.pasta.join("roteiros.sqlite").exists()
             && agora_ >= self.proxima_roteiros
             && !cancelar.load(Ordering::Relaxed)
@@ -1322,6 +1385,50 @@ impl Worker {
             }
         }
         self.telegram = Some(t);
+    }
+
+    fn passo_da_pluggy(&mut self, cancelar: &AtomicBool, agora_: u64) {
+        let Some(mut p) = self.pluggy.take() else {
+            return;
+        };
+        let marca = p.marca_da_credencial();
+        if !self.liberada("pluggy", &marca) {
+            self.proxima_pluggy = agora_ + ESPERA_DA_SUSPENSAO_S;
+            self.pluggy = Some(p);
+            return;
+        }
+        let intervalo = self.config.pluggy_minutos * 60;
+        match p.coletar(cancelar) {
+            Ok(None) => self.proxima_pluggy = agora_ + intervalo,
+            Ok(Some(r)) => {
+                let _ = self.registro.registrar(&Evento::Pluggy {
+                    transacoes: r.transacoes,
+                    novas: r.novas,
+                    faturas: r.faturas,
+                });
+                for (conta, ate) in &r.contas {
+                    self.anotar_fonte(&format!("pluggy:{conta}"), None, agora_, *ate);
+                }
+                // A fonte vale pelo dado mais velho entre as contas.
+                let ate = r.contas.iter().filter_map(|(_, a)| *a).min();
+                if r.parcial {
+                    self.proxima_pluggy =
+                        self.recuar("pluggy", Falha::Externo, marca, agora_, intervalo);
+                    self.anotar_fonte("pluggy", Some(Falha::Externo), agora_, None);
+                    self.falhou("pluggy", Falha::Externo);
+                } else {
+                    self.proxima_pluggy = self.deu_certo("pluggy", agora_, intervalo);
+                    self.anotar_fonte("pluggy", None, agora_, ate);
+                }
+                self.coletou("pluggy", r.novas, agora_);
+            }
+            Err(f) => {
+                self.proxima_pluggy = self.recuar("pluggy", f, marca, agora_, intervalo);
+                self.anotar_fonte("pluggy", Some(f), agora_, None);
+                self.falhou("pluggy", f);
+            }
+        }
+        self.pluggy = Some(p);
     }
 
     fn passo_dos_roteiros(&mut self, cancelar: &AtomicBool, agora_: u64) {

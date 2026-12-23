@@ -12,10 +12,11 @@ use rusqlite::Connection;
 use sbf_worker::config::{Config, ConfigDaTriagem, PastaVigiada};
 use sbf_worker::estado::{EstadoDoWorker, agora};
 use sbf_worker::laco::{
-    Analista, ArquivoNovo, ColetorDeGmail, ColetorDeMensageiros, ColetorDeNuvem, ColetorDeTelegram,
-    Dados, Indexador, LeitorDeImagens, PassadaDePadroes, ReconhecedorDePastas, ResumoDaNuvem,
-    ResumoDaPassada, ResumoDaTriagem, ResumoDeMensageiros, ResumoDoGmail, ResumoDoIndice,
-    ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, Triador, Vinculos, Worker,
+    Analista, ArquivoNovo, ColetorDeGmail, ColetorDeMensageiros, ColetorDeNuvem, ColetorDePluggy,
+    ColetorDeTelegram, Dados, Indexador, LeitorDeImagens, PassadaDePadroes, ReconhecedorDePastas,
+    ResumoDaNuvem, ResumoDaPassada, ResumoDaPluggy, ResumoDaTriagem, ResumoDeMensageiros,
+    ResumoDoGmail, ResumoDoIndice, ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, Triador,
+    Vinculos, Worker,
 };
 use sbf_worker::registro::Falha;
 
@@ -1330,4 +1331,69 @@ fn estado_das_fontes_vai_ao_arquivo_sobrevive_a_subida_e_coletar_agora_adianta()
     w.encerrar();
     let de_novo = nova(&n);
     assert_eq!(de_novo.fontes()["nuvem"].ultima_boa, Some(t0 as i64 + 61));
+}
+
+type RespostasDaPluggy = Rc<RefCell<Vec<Result<Option<ResumoDaPluggy>, Falha>>>>;
+
+struct PluggyFalsa {
+    respostas: RespostasDaPluggy,
+    chamadas: Rc<Cell<usize>>,
+}
+
+impl ColetorDePluggy for PluggyFalsa {
+    fn coletar(&mut self, _: &AtomicBool) -> Result<Option<ResumoDaPluggy>, Falha> {
+        self.chamadas.set(self.chamadas.get() + 1);
+        self.respostas.borrow_mut().remove(0)
+    }
+}
+
+#[test]
+fn pluggy_anota_cada_conta_com_o_dado_mais_velho_e_respeita_o_intervalo() {
+    let d = tempfile::tempdir().expect("pasta");
+    let dados = Dados::novos(&d.path().join("cofre"), &d.path().join("dados"));
+    let resumo = |parcial| {
+        Ok(Some(ResumoDaPluggy {
+            transacoes: 7,
+            novas: 2,
+            faturas: 1,
+            parcial,
+            contas: vec![("Banco A".into(), Some(50)), ("Banco B".into(), Some(20))],
+        }))
+    };
+    let respostas = Rc::new(RefCell::new(vec![
+        resumo(false),
+        resumo(true),
+        Err(Falha::Autorizacao),
+    ]));
+    let chamadas = Rc::new(Cell::new(0));
+    let mut w = Worker::novo(dados.clone(), Config::default(), None, None)
+        .expect("worker")
+        .com_pluggy(Box::new(PluggyFalsa {
+            respostas,
+            chamadas: Rc::clone(&chamadas),
+        }));
+    let t0 = 2_000_000_000;
+    let parar = AtomicBool::new(false);
+    w.passo(t0, Duration::ZERO, &parar);
+    assert_eq!(w.fontes()["pluggy"].dado_ate, Some(20));
+    assert_eq!(w.fontes()["pluggy:Banco A"].dado_ate, Some(50));
+    assert_eq!(w.estado.ultima_coleta.as_ref().map(|u| u.novos), Some(2));
+    // Antes de 180 minutos, nada.
+    w.passo(t0 + 179 * 60, Duration::ZERO, &parar);
+    assert_eq!(chamadas.get(), 1);
+    w.passo(t0 + 180 * 60, Duration::ZERO, &parar);
+    assert_eq!(w.fontes()["pluggy"].falhas_seguidas, 1, "parcial é falha");
+    assert_eq!(w.fontes()["pluggy"].dado_ate, Some(20), "o dado bom fica");
+    // "Coletar agora" não espera o intervalo.
+    w.coletar_tudo(t0 + 180 * 60 + 1, &parar);
+    assert_eq!(chamadas.get(), 3);
+    // Autorização recusada: nem "Coletar agora" insiste com a mesma credencial.
+    w.coletar_tudo(t0 + 180 * 60 + 2, &parar);
+    assert_eq!(chamadas.get(), 3);
+    let log = std::fs::read_to_string(dados.log()).expect("log");
+    assert!(
+        log.contains("pluggy transacoes=7 novas=2 faturas=1"),
+        "{log}"
+    );
+    assert!(!log.contains("Banco A"), "o log não leva nome de conta");
 }
