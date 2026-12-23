@@ -78,6 +78,7 @@ fn comprovante(valor: i64) -> DocumentoAchado {
         competencia: None,
         comprova_pagamento: true,
         canal_filtrado: true,
+        chegou: Some(dia(11, 9)),
     }
 }
 
