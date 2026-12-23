@@ -135,6 +135,15 @@ pub fn desenhar(ui: &mut Ui, g: &Grafico<'_>) -> Option<IdOcorrencia> {
     clicado
 }
 
+/// O valor como a planilha o diz.
+fn valor_de(l: &LinhaDoCiclo) -> String {
+    if l.sem_valor {
+        "sem valor".to_owned()
+    } else {
+        ciclo::reais(l.valor)
+    }
+}
+
 /// O ponto de uma ocorrência; `true` no clique.
 fn ponto(
     ui: &Ui,
@@ -153,7 +162,7 @@ fn ponto(
         egui::WidgetInfo::labeled(
             egui::WidgetType::Button,
             true,
-            format!("{}, {}", l.nome, ciclo::reais(l.valor)),
+            format!("{}, {}", l.nome, valor_de(l)),
         )
     });
     let clicado = resposta.clicked();
@@ -162,7 +171,7 @@ fn ponto(
         .on_hover_text(format!(
             "{}, {}, {}",
             l.nome,
-            ciclo::reais(l.valor),
+            valor_de(l),
             ciclo::dia_mes(l.dia)
         ));
     let raio = if escolhido { 7.0 } else { 5.0 };
@@ -230,12 +239,12 @@ fn mais_do_dia(
     let mut escolhida = None;
     egui::Popup::menu(&resposta).show(|ui| {
         ui.set_min_width(260.0);
-        ui.label(format!("Vencem em {}", ciclo::dia_mes(dia)));
+        ui.label(format!("Dia {}", ciclo::dia_mes(dia)));
         egui::ScrollArea::vertical()
             .max_height(300.0)
             .show(ui, |ui| {
                 for l in do_dia {
-                    let texto = format!("{}  ·  {}", l.nome, ciclo::reais(l.valor));
+                    let texto = format!("{}  ·  {}", l.nome, valor_de(l));
                     if ui.button(texto).clicked() {
                         escolhida = Some(l.id.clone());
                     }
