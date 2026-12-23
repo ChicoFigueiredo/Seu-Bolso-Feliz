@@ -1,6 +1,6 @@
 //! Capturas dos quatro lugares e da barra única, com os dados fictícios da demonstração.
 //!
-//! `SBF_CENA=inicio|dinheiro|movimentacoes|oficina|barra-vazia|barra-paguei|barra-rita|sem-dono|decidir-faixa SBF_TEMA=salvia-claro SBF_TAM=1440x900
+//! `SBF_CENA=inicio|dinheiro|movimentacoes|oficina|barra-vazia|barra-paguei|barra-rita|sem-dono|decidir-faixa|cheio SBF_TEMA=salvia-claro SBF_TAM=1440x900
 //!  SBF_CAPTURA=/caminho/x.png xvfb-run -a -s "-screen 0 2000x1200x24" \
 //!  cargo run -p sbf-janela --example captura_lugares`
 
@@ -106,7 +106,11 @@ fn main() -> std::process::ExitCode {
     janela
         .oficina
         .ligar(Box::new(sbf_janela::oficina::FontesFicticias::novas(agora)));
-    janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+    janela.ligar_planejamento(Box::new(if cena.starts_with("cheio") {
+        PlanejamentoFicticio::ciclo_cheio(hoje)
+    } else {
+        PlanejamentoFicticio::do_ciclo(hoje)
+    }));
     janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
     let barra = EstadoDaBarra {
         inventario: "Modo demonstração · dados fictícios".to_owned(),

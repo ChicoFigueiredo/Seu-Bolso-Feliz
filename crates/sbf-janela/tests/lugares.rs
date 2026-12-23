@@ -22,6 +22,12 @@ struct Banco {
 
 impl Banco {
     fn novo() -> Self {
+        Self::com(PlanejamentoFicticio::do_ciclo(
+            Data::de_iso(HOJE_DO_CICLO).expect("data"),
+        ))
+    }
+
+    fn com(plano: PlanejamentoFicticio) -> Self {
         let (consulta, comandos) = demonstracao::nova();
         let ctx = egui::Context::default();
         sbf_janela::tema::instalar_fontes(&ctx);
@@ -29,7 +35,6 @@ impl Banco {
         let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
         let mut janela = Janela::nova();
         janela.hoje_do_ciclo = Some(hoje);
-        let plano = PlanejamentoFicticio::do_ciclo(hoje);
         let leituras = plano.contador_de_leituras();
         janela.ligar_planejamento(Box::new(plano));
         janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
@@ -78,7 +83,7 @@ impl Banco {
                     let r = n.bounds()?;
                     let centro =
                         egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32);
-                    Some((n.label()?.to_owned(), centro))
+                    Some((n.label().or_else(|| n.value())?.to_owned(), centro))
                 })
                 .collect();
         }
@@ -307,4 +312,48 @@ fn quadros_parados_nao_releem_o_extrato() {
     b.quadros(60);
     assert_eq!(ler(&b), antes, "decidir");
     assert!(antes > 0);
+}
+
+impl Banco {
+    fn achar(&self, trecho: &str) -> egui::Pos2 {
+        self.nomes
+            .iter()
+            .find(|(n, _)| n.contains(trecho))
+            .map(|(_, p)| *p)
+            .unwrap_or_else(|| panic!("sem {trecho:?} em {:?}", self.nomes))
+    }
+
+    fn selecionada(&self) -> String {
+        let janela = self.casca.app.janela();
+        janela
+            .controle
+            .selecionada
+            .as_ref()
+            .map(|i| i.recorrente.clone())
+            .unwrap_or_default()
+    }
+}
+
+#[test]
+fn ciclo_cheio_nao_empurra_a_planilha_e_o_mais_n_leva_a_linha() {
+    let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
+    let mut b = Banco::com(PlanejamentoFicticio::ciclo_cheio(hoje));
+    b.quadros(4);
+    // A faixa da ronda vem logo abaixo da faixa verde: 45% da janela mais a barra do alto.
+    let ronda = b.achar("Coletar agora");
+    assert!(ronda.y < 900.0 * 0.45 + 60.0 + 45.0, "{ronda:?}");
+
+    let vencidas = b.achar("contas vencidas sem prova");
+    b.clicar(vencidas);
+    assert_eq!(b.selecionada(), "rec_mercado");
+
+    let mais = b.achar("mais 21 em 28/12");
+    b.clicar(mais);
+    let ultima = b.achar("Contador  ·");
+    b.clicar(ultima);
+    assert!(
+        b.selecionada().starts_with("rec_cheio_"),
+        "{}",
+        b.selecionada()
+    );
 }

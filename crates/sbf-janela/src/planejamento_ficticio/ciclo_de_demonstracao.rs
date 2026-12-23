@@ -58,6 +58,38 @@ const fn item(
 
 const ACADEMIA: &str = "rec_academia";
 
+/// As contas a mais do ciclo cheio, todas no dia 28 (com as quatro da demonstração, 25).
+const NO_MESMO_DIA: [&str; 21] = [
+    "Contador",
+    "Escola de música",
+    "Plano de saúde",
+    "Dentista",
+    "Jardineiro",
+    "Piscineiro",
+    "Veterinário",
+    "Clube",
+    "Curso de idiomas",
+    "Transporte escolar",
+    "Seguro da casa",
+    "Alarme",
+    "Lavanderia",
+    "Estacionamento",
+    "Pedágio",
+    "Armazenamento",
+    "Domínio do site",
+    "Assinatura de café",
+    "Manutenção do elevador",
+    "Taxa de coleta",
+    "Sindicato",
+];
+/// No ciclo cheio, o que passa a vencer antes de hoje: o salário fica sem prova.
+const ANTES_DE_HOJE: [(&str, u8); 4] = [
+    ("rec_mercado", 21),
+    ("rec_agua", 22),
+    ("rec_condominio", 22),
+    ("rec_salario", 21),
+];
+
 const ITENS: &[Item] = {
     const C: &str = CONTA_CORRENTE;
     const L: &str = CONTA_DO_CARTAO;
@@ -276,6 +308,16 @@ const ITENS: &[Item] = {
 impl PlanejamentoFicticio {
     /// O ciclo da demonstração em torno de `hoje` (pensado para [`HOJE_DO_CICLO`]).
     pub fn do_ciclo(hoje: Data) -> Self {
+        Self::montar_ciclo(hoje, false)
+    }
+
+    /// Para testes e capturas: um ciclo com mais de 40 contas, 25 delas num dia só, várias
+    /// vencidas (mais do que o saldo cobre) e o salário sem prova.
+    pub fn ciclo_cheio(hoje: Data) -> Self {
+        Self::montar_ciclo(hoje, true)
+    }
+
+    fn montar_ciclo(hoje: Data, cheio: bool) -> Self {
         let h = Competencia::de_data(hoje);
         let inicio = h.somar_meses(-6);
         let mut s = Self::vazio(hoje);
@@ -330,6 +372,9 @@ impl PlanejamentoFicticio {
                 versao_do_registro: 1,
             });
         }
+        if cheio {
+            s.encher_o_ciclo(h);
+        }
         s.saldos = vec![
             Saldo {
                 conta: CONTA_CORRENTE.into(),
@@ -348,6 +393,48 @@ impl PlanejamentoFicticio {
         s.semear_vigias(inicio);
         s.semear_perguntas(hoje);
         s
+    }
+
+    fn encher_o_ciclo(&mut self, h: Competencia) {
+        for (id, dia) in ANTES_DE_HOJE {
+            if let Some(r) = self.recorrentes.iter_mut().find(|r| r.id == id) {
+                r.versoes[0].frequencia = Frequencia::Mensal { dia };
+            }
+        }
+        let no_dia = NO_MESMO_DIA
+            .iter()
+            .enumerate()
+            .map(|(i, n)| (*n, 28, 4_500 + 1_900 * i as i64));
+        // Uma conta vencida muito maior que o resto: a escala do gráfico tem de aguentar.
+        for (i, (nome, dia, valor)) in no_dia
+            .chain([("Acerto de imposto", 21, 4_800_000)])
+            .enumerate()
+        {
+            let v = versao(
+                Some(Centavos(valor)),
+                Certeza::Confirmado,
+                Fonte::Contrato,
+                Frequencia::Mensal { dia },
+                h,
+                CONTA_CORRENTE,
+                "Casa",
+            );
+            self.recorrentes.push(Recorrente {
+                id: format!("rec_cheio_{i:02}"),
+                nome: nome.into(),
+                grupo: "Lar".into(),
+                subgrupo: None,
+                posicao: 1_000 + i as i64,
+                natureza: Natureza::Saida,
+                prazo: Prazo::SemFim,
+                versoes: vec![v],
+                pausas: Vec::new(),
+                cancelamento: None,
+                arquivado: false,
+                excluido: None,
+                versao_do_registro: 1,
+            });
+        }
     }
 
     /// As cinco perguntas do protótipo: um valor fora da faixa, dois lançamentos iguais, um
