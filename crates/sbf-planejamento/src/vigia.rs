@@ -22,6 +22,7 @@
 //! 12. **Comprovante sem o débito**: vincula e informa o pagamento.
 //! 13. **Comprovante de um débito já conhecido** (mesmo valor, até um dia de diferença, um só
 //!     movimento assim) não é Sem dono: é a prova dele, e vai para a ocorrência do movimento.
+//! 14. **IOF de compra internacional**: a linha do IOF e a da compra são um pagamento só.
 //!
 //! Nenhum CPF, CNPJ, valor ou nome vai a log: o `Debug` de [`Quem`] esconde o documento.
 
@@ -1195,12 +1196,191 @@ fn arbitrar(
 }
 
 // ---------------------------------------------------------------------------------------
+// IOF (regra 14)
+// ---------------------------------------------------------------------------------------
+
+/// O IOF vale de 3,0% a 4,5% da compra, com esta folga de arredondamento.
+const FOLGA_DO_IOF: i64 = 2;
+
+/// Os pares (compra, IOF dela) do extrato, por índice: mesma conta e, ou a mesma descrição no
+/// mesmo dia (cartão), ou "IOF de compra internacional" no dia ou no seguinte. Só o par sem
+/// outra leitura: um IOF para uma compra, uma compra para um IOF.
+pub(crate) fn pares_de_iof(movimentos: &[MovimentoDoExtrato]) -> BTreeMap<usize, usize> {
+    let descricoes: Vec<Vec<String>> = movimentos.iter().map(|m| palavras(&m.descricao)).collect();
+    let explicito: Vec<bool> = movimentos
+        .iter()
+        .map(|m| contem_palavras(&m.descricao, "iof de compra internacional"))
+        .collect();
+    let mut do_dia: HashMap<(&str, Data), Vec<usize>> = HashMap::new();
+    for (i, m) in movimentos.iter().enumerate() {
+        if m.valor.0 < 0 {
+            do_dia
+                .entry((m.conta_do_extrato.as_str(), m.data))
+                .or_default()
+                .push(i);
+        }
+    }
+    let mut pares: Vec<(usize, usize)> = Vec::new();
+    for (i, iof) in movimentos.iter().enumerate() {
+        let tem_iof = descricoes[i].iter().any(|p| p == "iof");
+        if iof.valor.0 >= 0 || (!explicito[i] && (tem_iof || iof.tipo != "compra")) {
+            continue;
+        }
+        let taxa = iof.valor.0.abs();
+        let dias: &[i64] = if explicito[i] { &[0, -1] } else { &[0] };
+        for &d in dias {
+            let chave = (iof.conta_do_extrato.as_str(), iof.data.somar_dias(d));
+            for &p in do_dia.get(&chave).into_iter().flatten() {
+                let compra = movimentos[p].valor.0.abs();
+                let na_razao = taxa < compra
+                    && taxa * 1000 >= (compra * 30) - FOLGA_DO_IOF * 1000
+                    && taxa * 1000 <= (compra * 45) + FOLGA_DO_IOF * 1000;
+                let mesma = movimentos[p].tipo == "compra" && descricoes[p] == descricoes[i];
+                let e_compra = !descricoes[p].iter().any(|x| x == "iof");
+                if p != i && na_razao && e_compra && (explicito[i] || mesma) {
+                    pares.push((p, i));
+                }
+            }
+        }
+    }
+    let unico = |lado: fn(&(usize, usize)) -> usize| {
+        let mut n: HashMap<usize, usize> = HashMap::new();
+        for par in &pares {
+            *n.entry(lado(par)).or_default() += 1;
+        }
+        n
+    };
+    let (das_compras, dos_iofs) = (unico(|p| p.0), unico(|p| p.1));
+    pares
+        .iter()
+        .filter(|(p, i)| das_compras[p] == 1 && dos_iofs[i] == 1)
+        .copied()
+        .collect()
+}
+
+/// O extrato com o IOF dentro da compra.
+struct Juntado {
+    movimentos: Vec<MovimentoDoExtrato>,
+    /// Compra sem conciliação nenhuma: o que ela e o IOF valem em separado.
+    somados: HashMap<String, (MovimentoDoExtrato, MovimentoDoExtrato)>,
+    /// (compra já conciliada, o IOF que ainda falta acompanhá-la).
+    atrasados: Vec<(String, MovimentoDoExtrato)>,
+}
+
+fn juntar_iof(e: &EntradaDaRodada) -> Juntado {
+    let conciliado: HashSet<&str> = e
+        .conciliacoes
+        .iter()
+        .filter(|c| c.confirmada)
+        .map(|c| c.movimento.as_str())
+        .collect();
+    let mut movimentos = e.movimentos.clone();
+    let mut somados = HashMap::new();
+    let mut atrasados = Vec::new();
+    let mut fora = HashSet::new();
+    for (p, i) in pares_de_iof(&e.movimentos) {
+        let (compra, iof) = (&e.movimentos[p], &e.movimentos[i]);
+        if conciliado.contains(iof.movimento.as_str()) {
+            continue;
+        }
+        fora.insert(i);
+        if conciliado.contains(compra.movimento.as_str()) {
+            atrasados.push((compra.movimento.clone(), iof.clone()));
+        } else {
+            movimentos[p].valor = Centavos(compra.valor.0 + iof.valor.0);
+            somados.insert(compra.movimento.clone(), (compra.clone(), iof.clone()));
+        }
+    }
+    let mut n = 0;
+    movimentos.retain(|_| {
+        n += 1;
+        !fora.contains(&(n - 1))
+    });
+    Juntado {
+        movimentos,
+        somados,
+        atrasados,
+    }
+}
+
+/// Desfaz a soma no que vai ser gravado (cada linha é uma conciliação) e põe o IOF atrasado
+/// junto da compra dele.
+fn separar_iof(e: &EntradaDaRodada, juntado: &Juntado, rodada: &mut Rodada) {
+    let mut da_compra: HashMap<&str, i64> = HashMap::new();
+    let mut acoes = Vec::new();
+    for acao in rodada.acoes.drain(..) {
+        let Acao::Conciliar {
+            ref ocorrencia,
+            ref movimento,
+            valor,
+            ref vigia,
+            ..
+        } = acao
+        else {
+            acoes.push(acao);
+            continue;
+        };
+        let Some((compra, iof)) = juntado.somados.get(movimento) else {
+            acoes.push(acao);
+            continue;
+        };
+        let ja = da_compra.entry(compra.movimento.as_str()).or_default();
+        let parte = valor.0.min(compra.valor.0.abs() - *ja).max(0);
+        *ja += parte;
+        for (m, quanto) in [(compra, parte), (iof, valor.0 - parte)] {
+            if quanto > 0 {
+                acoes.push(Acao::Conciliar {
+                    ocorrencia: ocorrencia.clone(),
+                    movimento: m.movimento.clone(),
+                    valor: Centavos(quanto),
+                    data: m.data,
+                    vigia: vigia.clone(),
+                });
+            }
+        }
+    }
+    for (compra, iof) in &juntado.atrasados {
+        // A ocorrência que levou a maior parte da compra.
+        let Some(dona) = e
+            .conciliacoes
+            .iter()
+            .filter(|c| c.confirmada && c.movimento == *compra)
+            .max_by(|a, b| a.valor.cmp(&b.valor).then(b.ocorrencia.cmp(&a.ocorrencia)))
+        else {
+            continue;
+        };
+        if e.inicio.is_some_and(|i| iof.data < i) || recusado(e, &dona.ocorrencia, &iof.movimento) {
+            continue;
+        }
+        acoes.push(Acao::Conciliar {
+            ocorrencia: dona.ocorrencia.clone(),
+            movimento: iof.movimento.clone(),
+            valor: Centavos(iof.valor.0.abs()),
+            data: iof.data,
+            vigia: "iof".to_owned(),
+        });
+    }
+    rodada.acoes = acoes;
+}
+
+// ---------------------------------------------------------------------------------------
 // A rodada
 // ---------------------------------------------------------------------------------------
 
 /// Uma rodada dos vigias. Pura: sem banco, relógio ou rede.
 pub fn avaliar(entrada: &EntradaDaRodada) -> Rodada {
-    let e = entrada;
+    let juntado = juntar_iof(entrada);
+    let e = EntradaDaRodada {
+        movimentos: juntado.movimentos.clone(),
+        ..entrada.clone()
+    };
+    let mut rodada = avaliar_juntada(&e, &entrada.movimentos);
+    separar_iof(entrada, &juntado, &mut rodada);
+    rodada
+}
+
+/// A rodada sobre o extrato já com o IOF dentro da compra; `brutos` é o extrato como veio.
+fn avaliar_juntada(e: &EntradaDaRodada, brutos: &[MovimentoDoExtrato]) -> Rodada {
     let usos = usos(e);
     let por_compromisso = vigiadas(e);
     let excluidos = tipos_excluidos();
@@ -1308,7 +1488,7 @@ pub fn avaliar(entrada: &EntradaDaRodada) -> Rodada {
     }
 
     let provas = comprovantes_de_debito(e, &mut rodada);
-    perguntas_de_rascunho(e, &mut rodada.perguntas);
+    perguntas_de_rascunho(e, brutos, &mut rodada.perguntas);
     sem_dono(e, &provas, &mut rodada.perguntas);
     rodada.perguntas.retain(|p| !e.respondidas.contains(&p.id));
     let mut vistas = HashSet::new();
@@ -1317,7 +1497,11 @@ pub fn avaliar(entrada: &EntradaDaRodada) -> Rodada {
 }
 
 /// Regra 9: uma pergunta por vigia em rascunho, só se o compromisso tem ocorrência no ciclo.
-fn perguntas_de_rascunho(e: &EntradaDaRodada, perguntas: &mut Vec<Pergunta>) {
+fn perguntas_de_rascunho(
+    e: &EntradaDaRodada,
+    brutos: &[MovimentoDoExtrato],
+    perguntas: &mut Vec<Pergunta>,
+) {
     let mut vistos: HashSet<(&str, &str)> = HashSet::new();
     let (inicio, fim) = e.ciclo;
     for o in e.ocorrencias.iter().filter(|o| {
@@ -1346,7 +1530,7 @@ fn perguntas_de_rascunho(e: &EntradaDaRodada, perguntas: &mut Vec<Pergunta>) {
                 ocorrencia: Some(o.id.clone()),
                 vigia: Some(v.id.clone()),
                 achados: Vec::new(),
-                pre_teste: Some(pre_testar(v, &historico, &e.movimentos)),
+                pre_teste: Some(pre_testar(v, &historico, brutos)),
             });
         }
     }

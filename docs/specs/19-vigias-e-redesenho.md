@@ -113,6 +113,11 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
 13. **Comprovante de um débito já conhecido não é Sem dono.** Se o valor é igual, a data difere em até
     um dia e há um só movimento assim, o documento é a prova daquele movimento. Se o movimento já
     está conciliado, vincula à ocorrência dele; se não, acompanha o movimento quando ele achar dono.
+14. **IOF de compra internacional é o mesmo pagamento.** A linha do IOF (de 3,0% a 4,5% da compra,
+    mesma conta) tem a descrição da compra no mesmo dia, ou diz "IOF de compra internacional" no dia
+    da compra ou no seguinte. Só se casa o par sem outra leitura. A faixa compara a soma; o IOF não é
+    candidato, empate nem Sem dono; acompanha a compra na conciliação (mesmo chegando depois) e sai
+    com ela quando desfeita.
 
 ### 3.3 Gravação
 

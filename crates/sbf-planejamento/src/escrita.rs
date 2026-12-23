@@ -1779,6 +1779,27 @@ fn efeitos_da_ligacao(
     if let Some(texto) = alargada {
         devolver_a_faixa(c, &de_json(&texto)?, desfazer)?;
     }
+    // O IOF acompanha a compra; o que o usuário desfez sozinho não volta.
+    let junto: Option<String> = c
+        .query_row(
+            "SELECT junto FROM vigia_efeitos WHERE ocorrencia = ?1 AND achado = ?2",
+            params![ocorrencia, achado],
+            |l| l.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(iof) = junto {
+        let tocadas = c.execute(
+            "UPDATE conciliacoes SET desfeita = ?3
+             WHERE ocorrencia = ?1 AND movimento = ?2 AND desfeita <> ?3 AND sem_automatico = 0",
+            params![ocorrencia, iof, desfazer],
+        )?;
+        if tocadas > 0 {
+            let id = IdOcorrencia::de_texto(&ocorrencia)
+                .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(ocorrencia.clone()))?;
+            efeitos_da_ligacao(c, &id, &iof, desfazer)?;
+        }
+    }
     Ok(())
 }
 

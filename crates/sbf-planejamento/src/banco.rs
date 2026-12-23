@@ -450,6 +450,8 @@ const MIGRACOES: &[&str] = &[
         -- A faixa que a resposta 'alargar' mudou (JSON de `FaixaAlargada`): desfazer a
         -- ligação devolve a de antes.
         faixa      TEXT,
+        -- O IOF conciliado junto com esta compra: sai e volta com ela.
+        junto      TEXT,
         PRIMARY KEY (ocorrencia, achado)
     );
 

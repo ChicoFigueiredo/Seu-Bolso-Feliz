@@ -738,3 +738,39 @@ fn redefinir_a_assinatura_muda_o_vigia_e_tirar_o_remove() {
     assert_eq!(definir(&mut s, Some("empresa nova")), ["empresa nova"]);
     assert!(definir(&mut s, None).is_empty());
 }
+
+#[test]
+fn desfazer_a_compra_leva_o_iof_junto_inclusive_o_que_chegou_depois() {
+    let linha = |s: &Extrato, id: &str, valor: i64, descricao: &str| {
+        s.por(id, dia(11, 9), valor);
+        let mut todos = s.0.lock().expect("trava");
+        let m = todos.last_mut().expect("movimento");
+        m.tipo = "compra".into();
+        m.descricao = descricao.into();
+    };
+    for depois in [false, true] {
+        let extrato = Extrato::default();
+        linha(&extrato, "compra", -10_000, "PROVEDOR EXEMPLO");
+        let mut s = servico(&extrato);
+        let id = criar(&mut s, "Internet Exemplo");
+        vigiar(&mut s, &id, do_banco());
+        let iof = || linha(&extrato, "iof", -350, "IOF de compra internacional");
+        if !depois {
+            iof();
+        }
+        let primeira = s.rodar_vigias(HOJE).expect("rodar");
+        if depois {
+            iof();
+            s.rodar_vigias(HOJE).expect("rodar de novo");
+        }
+        let o = ocorrencia(&s, &id);
+        assert_eq!(o.conciliado, Some(Centavos(10_350)));
+        assert_eq!(o.previsto, Some(Centavos(10_350)));
+        s.desfazer(&primeira.conciliados[0].alteracoes[0], Autor::Usuario)
+            .expect("desfazer");
+        let o = ocorrencia(&s, &id);
+        assert_eq!(o.conciliado, None, "depois={depois}");
+        assert_eq!(o.previsto, Some(Centavos(10_000)));
+        assert!(s.rodar_vigias(HOJE).expect("rodar").conciliados.is_empty());
+    }
+}

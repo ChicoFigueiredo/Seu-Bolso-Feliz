@@ -1006,3 +1006,70 @@ fn rascunho_so_cobre_o_documento_enquanto_pergunta_e_par_recusado_nao_cobre() {
     }];
     assert_eq!(chaves(so(&avaliar(&e), Motivo::SemDono)), ["conta"]);
 }
+
+/// Uma linha de cartão.
+fn cartao(id: &str, dia: u8, valor: i64, descricao: &str) -> MovimentoDoExtrato {
+    MovimentoDoExtrato {
+        tipo: "compra".into(),
+        ..debito(id, 11, dia, valor, descricao)
+    }
+}
+
+#[test]
+fn o_iof_entra_com_a_compra_e_a_faixa_compara_a_soma() {
+    // A compra sozinha (8.800) fica abaixo da faixa de 9.000; com o IOF (308), dentro.
+    for (descricao, dia) in [("ENERGIA EXEMPLO", 9), ("IOF de compra internacional", 10)] {
+        let mut e = caso_da_luz();
+        e.movimentos = vec![
+            cartao("compra", 9, 8_800, "ENERGIA EXEMPLO"),
+            cartao("iof", dia, 308, descricao),
+        ];
+        let r = avaliar(&e);
+        assert_eq!(
+            conciliar_acoes(&r),
+            [
+                ("luz:2026-11".to_owned(), "compra".to_owned(), 8_800),
+                ("luz:2026-11".to_owned(), "iof".to_owned(), 308),
+            ],
+            "{descricao}"
+        );
+        assert!(r.perguntas.is_empty());
+        aplicar(&mut e, &r);
+        assert_eq!(avaliar(&e), Rodada::default());
+    }
+}
+
+#[test]
+fn o_iof_que_chega_depois_acompanha_a_compra_conciliada() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![cartao("compra", 9, 10_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    aplicar(&mut e, &r);
+    e.movimentos
+        .push(cartao("iof", 10, 350, "IOF de compra internacional"));
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-11".to_owned(), "iof".to_owned(), 350)]
+    );
+    // O que o usuário desfez não volta.
+    e.recusas = vec![Recusa {
+        recorrente: "luz".into(),
+        ocorrencia: Some(id("luz", 11)),
+        achado: "iof".into(),
+    }];
+    assert_eq!(avaliar(&e), Rodada::default());
+}
+
+#[test]
+fn iof_que_serve_a_duas_compras_nao_se_casa() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![
+        cartao("a", 9, 10_000, "ENERGIA EXEMPLO"),
+        cartao("b", 9, 10_100, "OUTRA LOJA"),
+        cartao("iof", 9, 350, "IOF de compra internacional"),
+    ];
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-11".to_owned(), "a".to_owned(), 10_000)]
+    );
+}

@@ -13,7 +13,7 @@ use crate::banco::{self, Dados, carregar_dados, de_json, json, rfc3339};
 use crate::escrita::{FaixaAlargada, aplicar_na};
 use crate::modelo::calculados_de;
 use crate::projecao::projetar_competencias_seguindo;
-use crate::vigia::{aberta_para_o_banco, padrao_do_documento};
+use crate::vigia::{aberta_para_o_banco, padrao_do_documento, pares_de_iof};
 use crate::{
     Acao, Achado, Alteracao, AlvoDoDocumento, Autor, Centavos, Ciclo, Competencia, Conciliacao,
     Data, DiaDeCorte, DocumentoAchado, EntradaDaRodada, ErroDoPlanejamento, EstadoDoVigia, Excecao,
@@ -322,6 +322,22 @@ fn conciliar(
             )?;
         }
     }
+    // A compra e o IOF dela ficam presos: desfazer a compra leva o IOF.
+    for (p, i) in pares_de_iof(&e.movimentos) {
+        let (compra, iof) = (&e.movimentos[p].movimento, &e.movimentos[i].movimento);
+        let vai = |id: &str| movimentos.iter().any(|m| m.0 == id);
+        let ja_tem = e
+            .conciliacoes
+            .iter()
+            .any(|x| x.confirmada && x.ocorrencia == *ocorrencia && x.movimento == *compra);
+        if vai(iof) && (vai(compra) || ja_tem) {
+            c.execute(
+                "INSERT INTO vigia_efeitos (ocorrencia, achado, junto) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (ocorrencia, achado) DO UPDATE SET junto = excluded.junto",
+                params![ocorrencia.to_string(), compra, iof],
+            )?;
+        }
+    }
     let total = ja_conciliado(e, ocorrencia) + movimentos.iter().map(|m| m.1.0).sum::<i64>();
     let Some(o) = ocorrencia_de(e, ocorrencia) else {
         return Ok(recibos);
@@ -476,6 +492,9 @@ pub(super) fn rodar(s: &mut PlanejamentoSqlite, hoje: Data) -> Resultado<ResumoD
         }
     }
     for (ocorrencia, (movimentos, vigia)) in por_ocorrencia {
+        if !nomes.contains_key(&ocorrencia.recorrente) {
+            continue;
+        }
         let tx = s.banco.conexao_mut().transaction()?;
         let feito = conciliar(
             &tx,
@@ -626,6 +645,29 @@ fn faixa_alargada(
     })
 }
 
+/// O que ainda resta do movimento e do IOF dele, para conciliar.
+fn linhas_do_pagamento(e: &EntradaDaRodada, movimento: &str) -> Vec<(String, Centavos, Data)> {
+    let Some(n) = e.movimentos.iter().position(|m| m.movimento == movimento) else {
+        return Vec::new();
+    };
+    let iof = pares_de_iof(&e.movimentos).get(&n).copied();
+    [Some(n), iof]
+        .into_iter()
+        .flatten()
+        .filter_map(|i| {
+            let m = &e.movimentos[i];
+            let usado: i64 = e
+                .conciliacoes
+                .iter()
+                .filter(|c| c.confirmada && c.movimento == m.movimento)
+                .map(|c| c.valor.0.abs())
+                .sum();
+            let resta = m.valor.0.abs() - usado;
+            (resta > 0).then(|| (m.movimento.clone(), Centavos(resta), m.data))
+        })
+        .collect()
+}
+
 /// O achado escolhido numa pergunta vira a ligação da ocorrência.
 fn ligar(
     c: &Connection,
@@ -637,25 +679,12 @@ fn ligar(
 ) -> Resultado<Recibo> {
     let recibos = match achado {
         Achado::Movimento(m) => {
-            let usado: i64 = e
-                .conciliacoes
-                .iter()
-                .filter(|c| c.confirmada && c.movimento == m.movimento)
-                .map(|c| c.valor.0.abs())
-                .sum();
-            let resta = m.valor.0.abs() - usado;
-            if resta <= 0 {
+            // A pergunta mostra a compra com o IOF dentro; grava-se cada linha.
+            let linhas = linhas_do_pagamento(e, &m.movimento);
+            if linhas.is_empty() {
                 return Err(invalida("esse movimento já foi usado"));
             }
-            conciliar(
-                c,
-                e,
-                ocorrencia,
-                &[(m.movimento.clone(), Centavos(resta), m.data)],
-                autor,
-                true,
-                agora,
-            )?
+            conciliar(c, e, ocorrencia, &linhas, autor, true, agora)?
         }
         Achado::Documento(d) => {
             let informar = d
