@@ -1,6 +1,6 @@
 //! Capturas da tela Ciclo com o ciclo fictício da demonstração.
 //!
-//! `SBF_CENA=ciclo|provada|cego|provadas|menu|seguinte SBF_TEMA=salvia-claro SBF_TAM=1440x900
+//! `SBF_CENA=ciclo|provada|cego|provadas|flutuante|seguinte SBF_TEMA=salvia-claro SBF_TAM=1440x900
 //!  SBF_CAPTURA=/caminho/x.png xvfb-run -a -s "-screen 0 2000x1200x24" \
 //!  cargo run -p sbf-janela --example captura_ciclo`
 
@@ -45,6 +45,7 @@ impl App {
         match (self.quadros, self.cena.as_str()) {
             (2, "ciclo") => c.selecionada = Some(id("rec_internet", 12)),
             (2, "provada") => c.selecionada = Some(id("rec_musica", 12)),
+            (2, "flutuante") => c.ciclo.prova_aberta = true,
             (2, "cego") => c.selecionada = Some(id("rec_fatura", 1)),
             (2, "provadas") => {
                 let p = c.preferencias();
