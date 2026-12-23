@@ -53,6 +53,7 @@ mod servidor;
 mod telegram;
 mod triagem;
 mod versao;
+mod vigias;
 mod worker;
 
 use std::path::PathBuf;

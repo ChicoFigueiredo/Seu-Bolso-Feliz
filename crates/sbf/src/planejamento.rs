@@ -42,8 +42,10 @@ fn abrir_planejamento(cofre: &Path) -> Result<Box<dyn Planejamento>, String> {
     let banco = sbf_planejamento::Banco::abrir(cofre.join("planejamento.sqlite"))
         .map_err(|e| e.to_string())?;
     Ok(Box::new(crate::script::com_calculo(
-        sbf_planejamento::PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(cofre))
-            .com_movimentos(crate::mcp::movimentos_do_cofre(cofre)),
+        crate::vigias::ligar_fontes(
+            sbf_planejamento::PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(cofre)),
+            cofre,
+        ),
     )))
 }
 

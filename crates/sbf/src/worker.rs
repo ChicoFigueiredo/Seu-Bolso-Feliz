@@ -47,7 +47,7 @@ fn valor<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// A pasta de dados do app, fora do cofre (onde a janela guarda `nuvens.json`).
-fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
+pub(crate) fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
     let pasta = sbf_chaveiro::pasta_de_dados_do_app().map_err(|e| e.to_string())?;
     sbf_chaveiro::garantir_fora_do_cofre(&pasta, cofre).map_err(|e| e.to_string())?;
     Ok(pasta)
