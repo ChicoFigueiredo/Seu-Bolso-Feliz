@@ -1,7 +1,9 @@
 //! O ciclo da demonstração da tela **Ciclo** (spec 19): o dinheiro acaba antes do salário, há
 //! um compromisso cego, provados e abertos. Pessoas, empresas e valores inventados.
 
-use sbf_planejamento::{EstadoDoVigia, Faixa, Procura, Quem, Vigia, VigiasDoCompromisso};
+use sbf_planejamento::{
+    DocumentoAchado, EstadoDoVigia, Faixa, Procura, Quem, Vigia, VigiasDoCompromisso,
+};
 
 use super::*;
 
@@ -53,6 +55,8 @@ const fn item(
         entrada: false,
     }
 }
+
+const ACADEMIA: &str = "rec_academia";
 
 const ITENS: &[Item] = {
     const C: &str = CONTA_CORRENTE;
@@ -296,7 +300,12 @@ impl PlanejamentoFicticio {
                 Certeza::Confirmado,
                 Fonte::Contrato,
                 Frequencia::Mensal { dia: it.dia },
-                inicio,
+                // A academia tem um ano de histórico: é o vigia que ainda espera ativação.
+                if it.id == ACADEMIA {
+                    h.somar_meses(-11)
+                } else {
+                    inicio
+                },
                 it.conta,
                 "Casa",
             );
@@ -337,7 +346,60 @@ impl PlanejamentoFicticio {
         s.semear_ciclo_pago(hoje);
         s.semear_documentos_do_ciclo(hoje);
         s.semear_vigias(inicio);
+        s.semear_perguntas(hoje);
         s
+    }
+
+    /// As cinco perguntas do protótipo: um valor fora da faixa, dois lançamentos iguais, um
+    /// boleto e um comprovante sem dono e um vigia em rascunho.
+    fn semear_perguntas(&mut self, hoje: Data) {
+        let ontem = hoje.somar_dias(-1);
+        for (movimento, valor, quem) in [
+            ("pluggy:txn_energia", 41_275, "Luz do Planalto"),
+            ("pluggy:txn_guarda_1", 39_600, "Guarda Bem"),
+            ("pluggy:txn_guarda_2", 39_600, "Guarda Bem"),
+        ] {
+            self.extrato.push(MovimentoDoExtrato {
+                movimento: movimento.into(),
+                data: ontem,
+                valor: Centavos(-valor),
+                conta_do_extrato: CONTA_CORRENTE.into(),
+                descricao: "PIX ENVIADO".into(),
+                tipo: "debito".into(),
+                contraparte: Some(quem.into()),
+                contraparte_doc: None,
+                cnpj_do_comerciante: None,
+            });
+        }
+        let documento = |nome: &str, tipo: &str, quem: &str, valor, comprova| DocumentoAchado {
+            sha256: crate::demonstracao::hash_do_nome(nome),
+            nome: nome.into(),
+            tipo: tipo.into(),
+            favorecido: Some(quem.into()),
+            doc: None,
+            valor: Some(Centavos(valor)),
+            data: Some(hoje.somar_dias(-2)),
+            vencimento: None,
+            competencia: None,
+            comprova_pagamento: comprova,
+            canal_filtrado: true,
+        };
+        let mut iptu = documento(
+            "iptu-cota-unica.pdf",
+            "boleto",
+            "Prefeitura de Vale Verde",
+            84_250,
+            false,
+        );
+        iptu.vencimento = Some(hoje.somar_dias(22));
+        self.vigias.documentos.push(iptu);
+        self.vigias.documentos.push(documento(
+            "comprovante-pix-marina.pdf",
+            "comprovante",
+            "Marina Duarte",
+            25_000,
+            true,
+        ));
     }
 
     /// Cada compromisso com o vigia do banco e, se espera documento, o de documento.
@@ -360,6 +422,9 @@ impl PlanejamentoFicticio {
                 },
                 faixa: Some(faixa),
             }];
+            if it.id == ACADEMIA {
+                vigias[0].estado = EstadoDoVigia::Rascunho;
+            }
             if it.espera_documento {
                 vigias.push(Vigia {
                     id: format!("vig_doc_{}", it.id),
@@ -382,7 +447,8 @@ impl PlanejamentoFicticio {
         let inicio_do_ciclo = ciclo_de(hoje).inicio;
         let mut n = 0;
         for it in ITENS {
-            for comp in (-6..=0).map(|d| h.somar_meses(d)) {
+            let meses = if it.id == ACADEMIA { -11 } else { -6 };
+            for comp in (meses..=0).map(|d| h.somar_meses(d)) {
                 let Some(oc) = self.ocorrencia_de(it.id, comp, hoje) else {
                     continue;
                 };
@@ -393,14 +459,20 @@ impl PlanejamentoFicticio {
                 n += 1;
                 let movimento = format!("pluggy:txn_ciclo_{n:03}");
                 let sinal = if it.entrada { 1 } else { -1 };
+                // Em julho a academia foi paga em dinheiro: o vigia não acharia.
+                let quem = if it.id == ACADEMIA && comp.mes == 7 {
+                    "Saque"
+                } else {
+                    it.fornecedor
+                };
                 self.extrato.push(MovimentoDoExtrato {
                     movimento: movimento.clone(),
                     data: oc.vencimento,
                     valor: Centavos(sinal * it.valor),
                     conta_do_extrato: it.conta.into(),
-                    descricao: it.fornecedor.to_uppercase(),
+                    descricao: quem.to_uppercase(),
                     tipo: if it.entrada { "credito" } else { "debito" }.into(),
-                    contraparte: Some(it.fornecedor.into()),
+                    contraparte: Some(quem.into()),
                     contraparte_doc: None,
                     cnpj_do_comerciante: None,
                 });
@@ -465,6 +537,58 @@ impl PlanejamentoFicticio {
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn a_demonstracao_faz_as_cinco_perguntas_e_cada_resposta_se_desfaz() {
+        use sbf_planejamento::{Motivo, Resposta};
+        let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
+        let mut s = PlanejamentoFicticio::do_ciclo(hoje);
+        let perguntas = s.perguntas(hoje).expect("perguntas");
+        let mut motivos: Vec<Motivo> = perguntas.iter().map(|p| p.motivo).collect();
+        motivos.sort_by_key(|m| format!("{m:?}"));
+        assert_eq!(
+            motivos,
+            [
+                Motivo::Empate,
+                Motivo::ForaDaFaixa,
+                Motivo::Rascunho,
+                Motivo::SemDono,
+                Motivo::SemDono
+            ],
+            "{perguntas:#?}"
+        );
+        let rascunho = perguntas
+            .iter()
+            .find(|p| p.motivo == Motivo::Rascunho)
+            .expect("rascunho");
+        let t = rascunho.pre_teste.as_ref().expect("pré-teste");
+        assert_eq!((t.meses, t.achados), (12, 11), "{t:?}");
+
+        for p in &perguntas {
+            let resposta = match p.motivo {
+                Motivo::Empate => Resposta::Escolher {
+                    achado: p.achados[0].chave().to_owned(),
+                },
+                Motivo::ForaDaFaixa => Resposta::AlargarFaixa {
+                    achado: p.achados[0].chave().to_owned(),
+                },
+                Motivo::SemDono => Resposta::NaoEMeu,
+                _ => Resposta::Ativar,
+            };
+            let antes = s.perguntas(hoje).expect("antes").len();
+            let r = s
+                .responder(&p.id, resposta.clone(), hoje, &Autor::Usuario)
+                .expect("responder");
+            let depois = s.perguntas(hoje).expect("depois").len();
+            assert_eq!(depois, antes - 1, "{:?}", p.motivo);
+            s.desfazer(&r.alteracao_id, Autor::Usuario)
+                .expect("desfazer");
+            assert_eq!(s.perguntas(hoje).expect("volta").len(), antes);
+            s.responder(&p.id, resposta, hoje, &Autor::Usuario)
+                .expect("de novo");
+        }
+        assert!(s.perguntas(hoje).expect("fim").is_empty());
+    }
 
     #[test]
     fn o_dinheiro_acaba_antes_do_salario() {

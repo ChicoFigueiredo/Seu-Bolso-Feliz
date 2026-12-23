@@ -38,8 +38,8 @@ pub fn certeiro(p: &Pergunta) -> bool {
 
 fn ordem(m: Motivo) -> u8 {
     match m {
-        Motivo::Empate => 0,
-        Motivo::ForaDaFaixa => 1,
+        Motivo::ForaDaFaixa => 0,
+        Motivo::Empate => 1,
         Motivo::Divergencia => 2,
         Motivo::SemDono => 3,
         Motivo::Rascunho => 4,
@@ -540,7 +540,7 @@ mod testes {
         assert_eq!(
             ids(&fila.itens(&p)),
             [
-                CERTEIROS, "empate", "faixa", "sem", "falhou", "curto", "empatou"
+                CERTEIROS, "faixa", "empate", "sem", "falhou", "curto", "empatou"
             ]
         );
         let um = Fila {
@@ -564,7 +564,7 @@ mod testes {
             pergunta("c", Motivo::SemDono),
         ];
         let mut fila = Fila::com_foco(Some("c".into()));
-        assert_eq!(ids(&fila.itens(&p)), ["c", "a", "b"]);
+        assert_eq!(ids(&fila.itens(&p)), ["c", "b", "a"]);
         fila.adiar("c");
         fila.adiar("a");
         assert_eq!(ids(&fila.itens(&p)), ["b", "c", "a"]);
