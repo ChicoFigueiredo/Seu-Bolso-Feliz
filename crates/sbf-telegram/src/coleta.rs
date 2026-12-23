@@ -78,6 +78,8 @@ pub struct Relatorio {
     pub erros: u64,
     /// Parou por cancelamento.
     pub interrompido: bool,
+    /// Parou porque o prazo acabou (o que já veio fica; a próxima rodada continua).
+    pub estourou_prazo: bool,
     /// A sessão sumiu ou foi recusada: é preciso `sbf telegram entrar`.
     pub precisa_entrar: bool,
 }
@@ -135,6 +137,11 @@ pub fn coletar(
                 rel.interrompido = true;
                 break;
             }
+            Err(Erro::Prazo) => {
+                rel.estourou_prazo = true;
+                ultimo_erro = Some(Erro::Prazo.to_string());
+                break;
+            }
             Err(Erro::PrecisaEntrar) => {
                 rel.precisa_entrar = true;
                 ultimo_erro = Some(Erro::PrecisaEntrar.to_string());
@@ -151,11 +158,13 @@ pub fn coletar(
         }
     }
 
-    gravador.fechar(if rel.interrompido || rel.precisa_entrar {
-        "interrompida"
-    } else {
-        "concluida"
-    })?;
+    gravador.fechar(
+        if rel.interrompido || rel.precisa_entrar || rel.estourou_prazo {
+            "interrompida"
+        } else {
+            "concluida"
+        },
+    )?;
     if rel.conversas > 0 {
         estado.ultima_coleta = Some(agora_iso());
         estado.ultimo_erro = ultimo_erro;

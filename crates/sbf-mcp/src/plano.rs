@@ -1164,7 +1164,7 @@ impl Plano {
     }
 
     /// Abre o serviço, roda, trata o texto no nível do cliente e registra a saída.
-    fn executar(
+    pub(crate) fn executar(
         &self,
         ferramenta: &str,
         f: impl FnOnce(&mut dyn Planejamento, Data) -> Resultado,
@@ -1181,7 +1181,7 @@ impl Plano {
 
     /// Como [`Plano::executar`], para o que escreve no planejamento: antes da primeira escrita
     /// da sessão o banco é copiado, e se o backup falha a escrita é recusada.
-    fn escrever(
+    pub(crate) fn escrever(
         &self,
         ferramenta: &str,
         f: impl FnOnce(&mut dyn Planejamento, Data) -> Resultado,

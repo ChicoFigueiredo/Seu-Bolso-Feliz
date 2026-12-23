@@ -59,7 +59,8 @@ fn registros_onde(
     };
     let sql = format!(
         "SELECT external_ref, tipo, data, valor_centavos, {conta}, {descricao}, {bruto}, {fornecedor},
-                {contraparte}, {contraparte_doc}
+                {contraparte}, {contraparte_doc},
+                {cnpj}
          FROM registro
          WHERE external_ref IS NOT NULL AND {condicao}
          ORDER BY data, external_ref",
@@ -69,6 +70,7 @@ fn registros_onde(
         fornecedor = opcional("fornecedor_normalizado"),
         contraparte = opcional("contraparte"),
         contraparte_doc = opcional("contraparte_doc"),
+        cnpj = opcional("merchant_cnpj"),
     );
     let mut st = conn.prepare(&sql).map_err(erro)?;
     let linhas = st
@@ -84,6 +86,7 @@ fn registros_onde(
                 r.get::<_, Option<String>>(7)?,
                 r.get::<_, Option<String>>(8)?,
                 r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
             ))
         })
         .map_err(erro)?;
@@ -100,6 +103,7 @@ fn registros_onde(
             fornecedor,
             contraparte,
             contraparte_doc,
+            cnpj,
         ) = l.map_err(erro)?;
         let Some(data) = Data::de_iso(&data) else {
             continue;
@@ -117,6 +121,7 @@ fn registros_onde(
                 tipo,
                 contraparte: contraparte.filter(|c| !c.trim().is_empty()),
                 contraparte_doc: contraparte_doc.filter(|c| !c.trim().is_empty()),
+                cnpj_do_comerciante: cnpj.filter(|c| !c.trim().is_empty()),
             },
             fornecedor,
         });
@@ -313,7 +318,8 @@ mod testes {
         let c = inventario_ficticio();
         c.execute_batch(
             "ALTER TABLE registro ADD COLUMN contraparte TEXT;
-             ALTER TABLE registro ADD COLUMN contraparte_doc TEXT;",
+             ALTER TABLE registro ADD COLUMN contraparte_doc TEXT;
+             ALTER TABLE registro ADD COLUMN merchant_cnpj TEXT;",
         )
         .expect("alter");
         registro_completo(
@@ -340,10 +346,17 @@ mod testes {
             [],
         )
         .expect("update");
+        c.execute(
+            "UPDATE registro SET merchant_cnpj = '00000000000191'
+             WHERE external_ref = 'pluggy:txn_b'",
+            [],
+        )
+        .expect("update");
         let m = movimentos_entre(&c, d(1), d(30)).expect("ler");
         assert_eq!(m[0].contraparte.as_deref(), Some("Fulana de Tal"));
         assert_eq!(m[0].contraparte_doc.as_deref(), Some("000.000.000-00"));
         assert_eq!((&m[1].contraparte, &m[1].contraparte_doc), (&None, &None));
+        assert_eq!(m[1].cnpj_do_comerciante.as_deref(), Some("00000000000191"));
     }
 
     #[test]

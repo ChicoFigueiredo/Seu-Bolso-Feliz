@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use sbf_planejamento::Filtro;
 use serde::{Deserialize, Serialize};
 
-use crate::controle::ModoDoPeriodo;
 use crate::controle_ui::AbaDoDetalhe;
 use crate::padroes_visiveis::{AbaDosPadroes, FiltroDePadroes};
 
@@ -30,14 +29,12 @@ fn verdadeiro() -> bool {
 /// O jeito que o Controle mensal foi deixado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreferenciasDoControle {
-    /// Os cartões do resumo (ligado por padrão).
-    #[serde(default = "verdadeiro")]
+    /// Os cartões do resumo (desligados por padrão: a faixa do ciclo os substitui).
+    #[serde(default, rename = "resumo_no_ciclo")]
     pub resumo_aberto: bool,
     /// A faixa "Em atraso de antes" aberta (por padrão, sim).
     #[serde(default = "verdadeiro")]
     pub atrasadas_abertas: bool,
-    #[serde(default)]
-    pub modo: ModoDoPeriodo,
     #[serde(default)]
     pub filtro: Filtro,
     /// As chaves dos grupos e subgrupos recolhidos, em ordem (para comparar).
@@ -51,9 +48,8 @@ pub struct PreferenciasDoControle {
 impl Default for PreferenciasDoControle {
     fn default() -> Self {
         Self {
-            resumo_aberto: true,
+            resumo_aberto: false,
             atrasadas_abertas: true,
-            modo: ModoDoPeriodo::default(),
             filtro: Filtro::default(),
             recolhidos: Vec::new(),
             aba_do_detalhe: AbaDoDetalhe::default(),
@@ -195,7 +191,14 @@ pub struct PreferenciasDaJanela {
     /// A área Padrões: os filtros e a vista.
     #[serde(default)]
     pub padroes: PreferenciasDosPadroes,
+    /// A versão do arranjo da janela que o usuário já viu ([`ARRANJO_ATUAL`]).
+    #[serde(default)]
+    pub arranjo: u8,
 }
+
+/// O arranjo de quatro lugares. Quem tem preferências de antes entra nele uma vez; depois
+/// disso vale o que o usuário escolher (F10).
+pub const ARRANJO_ATUAL: u8 = 1;
 
 /// Onde moram as preferências da janela: na pasta de dados do app, nunca dentro do cofre.
 /// `None` sem pasta de dados ou com ela dentro do cofre.
@@ -245,6 +248,9 @@ impl PreferenciasDaJanela {
         let mut p = self.casca.clone()?;
         if let Some(z) = self.zoom_valido() {
             p.escala = z;
+        }
+        if self.arranjo < ARRANJO_ATUAL {
+            p.modo_foco = true;
         }
         Some(p)
     }
@@ -387,6 +393,21 @@ mod testes {
         assert_eq!(g.descarregar(), Ok(false));
     }
 
+    #[test]
+    fn arranjo_antigo_entra_no_de_quatro_lugares_uma_vez_so() {
+        let antigo = PreferenciasDaJanela {
+            casca: Some(bancada_casca::Preferencias::default()),
+            ..Default::default()
+        };
+        assert!(antigo.casca_para_aplicar().expect("casca").modo_foco);
+        // Já no arranjo novo, o menu clássico escolhido pelo usuário fica.
+        let novo = PreferenciasDaJanela {
+            arranjo: ARRANJO_ATUAL,
+            ..antigo
+        };
+        assert!(!novo.casca_para_aplicar().expect("casca").modo_foco);
+    }
+
     fn caminho() -> (tempfile::TempDir, PathBuf) {
         let t = tempfile::tempdir().expect("pasta");
         let a = t.path().join("dados").join(NOME_DO_ARQUIVO);
@@ -396,10 +417,10 @@ mod testes {
     fn alteradas() -> PreferenciasDaJanela {
         PreferenciasDaJanela {
             zoom_antigo: None,
+            arranjo: ARRANJO_ATUAL,
             controle: PreferenciasDoControle {
                 resumo_aberto: false,
                 atrasadas_abertas: false,
-                modo: ModoDoPeriodo::MesCivil,
                 filtro: Filtro::EmAtraso,
                 recolhidos: vec!["g:Lar".into(), "s:Lar:Moradia".into()],
                 aba_do_detalhe: AbaDoDetalhe::Vigencia,
@@ -468,10 +489,9 @@ mod testes {
             PreferenciasDaJanela::carregar(&a),
             PreferenciasDaJanela::default()
         );
-        // O padrão abre com cartões e faixa ligados, no ciclo, sem filtro.
+        // O padrão abre sem os cartões, com as atrasadas à vista e sem filtro.
         let d = PreferenciasDaJanela::default().controle;
-        assert!(d.resumo_aberto && d.atrasadas_abertas);
-        assert_eq!(d.modo, ModoDoPeriodo::Ciclo);
+        assert!(!d.resumo_aberto && d.atrasadas_abertas);
         assert_eq!(d.filtro, Filtro::Todos);
     }
 
@@ -482,7 +502,8 @@ mod testes {
         std::fs::write(&a, r#"{"zoom": 1.5}"#).unwrap();
         let p = PreferenciasDaJanela::carregar(&a);
         assert_eq!(p.zoom_antigo, Some(1.5));
-        assert!(p.controle.resumo_aberto);
+        // Os cartões nascem desligados, mesmo para quem os tinha no arquivo antigo.
+        assert!(!p.controle.resumo_aberto);
     }
 
     #[test]

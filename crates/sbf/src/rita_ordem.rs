@@ -14,13 +14,14 @@
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use sbf_ia::{
     Consumo, ErroDeIa, Mensagem, NaturezaDoCusto, PedidoDeConversa, ProvedorDeConversa, Registro,
     RegistroFalso, RespostaDeConversa,
 };
+use sbf_janela::rita_barra::{Envio, OrdensDaRita};
 use sbf_mcp::backup::{Backups, Qual};
 use sbf_planejamento::{Banco, Data, PlanejamentoSqlite};
 use sbf_reconhecimento::regras::ARQUIVO_DAS_REGRAS;
@@ -236,62 +237,151 @@ fn executar(l: &Linha) -> Result<(), String> {
             Box::new(RegistroFalso::novo()),
         )
     } else {
-        // ADR-015: sem o registro do que sai, nada é enviado.
-        let registro = sbf_rita::abrir_registro(&cofre).map_err(|e| e.to_string())?;
-        let chaveiro = sbf_chaveiro::Chaveiro::abrir_na_pasta_padrao()
-            .map_err(|e| format!("chaveiro: {e}"))?;
-        let config = ConfiguracaoDasOrdens::ler(&chaveiro);
-        let guarda: Arc<dyn GuardaDeProvedores> = Arc::new(chaveiro);
-        let cadeia =
-            CadeiaDeProvedores::do_chaveiro(&guarda, &config).map_err(|e| e.to_string())?;
-        (cadeia, Box::new(registro))
+        preparar(&cofre)?
     };
 
-    if !l.seco {
-        backup_antes_de_escrever(&cofre, Qual::Planejamento, "planejamento.sqlite")?;
-    }
-    let banco = Banco::abrir(&arquivo).map_err(|e| e.to_string())?;
-    let mut plano = crate::script::com_calculo(
-        PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&cofre))
-            .com_movimentos(crate::mcp::movimentos_do_cofre(&cofre)),
-    );
-    let centros = FerramentasSqlite::centros_em_uso(&plano)?;
     println!(
         "Rita · ordem {} · dia {dia}{}",
         ordem.id,
         if l.seco { " · a seco" } else { "" }
     );
+    let backups = (!l.seco).then(|| Backups::novo(&cofre));
+    let resposta = no_cofre(&cofre, &ordem, &cadeia, registro, backups.as_ref())?;
+    imprimir(&resposta);
+    Ok(())
+}
+
+/// Processa a ordem no planejamento do cofre. Com `backups`, copia cada banco antes da
+/// primeira escrita e grava também os rascunhos de padrão; sem (a seco), não abre nem cria o
+/// catálogo.
+fn no_cofre(
+    cofre: &Path,
+    ordem: &Ordem,
+    cadeia: &CadeiaDeProvedores,
+    mut registro: Box<dyn Registro>,
+    backups: Option<&Backups>,
+) -> Result<RespostaDaOrdem, String> {
+    if let Some(b) = backups {
+        backup_antes_de_escrever(b, cofre, Qual::Planejamento, "planejamento.sqlite")?;
+    }
+    let arquivo = cofre.join("planejamento.sqlite");
+    let banco = Banco::abrir(&arquivo).map_err(|e| e.to_string())?;
+    let mut plano = crate::script::com_calculo(
+        PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(cofre))
+            .com_movimentos(crate::mcp::movimentos_do_cofre(cofre)),
+    );
+    let centros = FerramentasSqlite::centros_em_uso(&plano)?;
     let mut ferramentas = FerramentasSqlite::novo(&mut plano, centros);
     // O catálogo de padrões do cofre: de onde sai o ID do Pix dos comprovantes já ligados e
     // onde o rascunho de padrão da Rita é gravado (só rascunho: quem ativa é o usuário, na
-    // janela). A seco não escreve nada, então não abre nem cria o catálogo.
+    // janela).
     let mut padroes;
     let ids_do_pix;
-    if !l.seco {
-        backup_antes_de_escrever(&cofre, Qual::Regras, ARQUIVO_DAS_REGRAS)?;
-        padroes = PadroesDoCofre::abrir(&cofre)?;
+    if let Some(b) = backups {
+        backup_antes_de_escrever(b, cofre, Qual::Regras, ARQUIVO_DAS_REGRAS)?;
+        padroes = PadroesDoCofre::abrir(cofre)?;
         ids_do_pix = Catalogo::abrir(&cofre.join(ARQUIVO_DAS_REGRAS)).map_err(|e| e.to_string())?;
         ferramentas = ferramentas
             .com_padroes(&mut padroes)
             .com_ids_do_pix(&ids_do_pix);
     }
     // `processar` pede `&mut dyn Registro`: o Box vira essa referência.
-    let mut registro = registro;
-    let resposta = processar(&ordem, &mut ferramentas, &cadeia, registro.as_mut())
-        .map_err(|e| e.to_string())?;
-    imprimir(&resposta);
-    Ok(())
+    processar(ordem, &mut ferramentas, cadeia, registro.as_mut()).map_err(|e| e.to_string())
+}
+
+// ---------------------------------------------------------------------------------------
+// A Rita da barra única (spec 19, §6)
+
+/// A frase para quando não há provedor de IA.
+const SEM_CHAVE: &str = "Sem chave de IA: guarde uma com `sbf rita ordens chave anthropic`.";
+
+/// Registro do que sai, chaveiro e cadeia de provedores de um cofre.
+fn preparar(cofre: &Path) -> Result<(CadeiaDeProvedores, Box<dyn Registro>), String> {
+    // ADR-015: sem o registro do que sai, nada é enviado.
+    let registro = sbf_rita::abrir_registro(cofre).map_err(|e| e.to_string())?;
+    let chaveiro =
+        sbf_chaveiro::Chaveiro::abrir_na_pasta_padrao().map_err(|e| format!("chaveiro: {e}"))?;
+    let config = ConfiguracaoDasOrdens::ler(&chaveiro);
+    let guarda: Arc<dyn GuardaDeProvedores> = Arc::new(chaveiro);
+    let cadeia = CadeiaDeProvedores::do_chaveiro(&guarda, &config).map_err(|e| match e {
+        ErroDeIa::Indisponivel(_) => SEM_CHAVE.to_owned(),
+        outro => outro.to_string(),
+    })?;
+    Ok((cadeia, Box::new(registro)))
+}
+
+/// A porta real: cada ordem roda em sua thread, com a própria conexão ao planejamento.
+pub struct RitaDaJanela {
+    cofre: PathBuf,
+    /// Um só para a sessão: cada banco é copiado uma vez, antes da primeira escrita.
+    backups: Backups,
+}
+
+impl RitaDaJanela {
+    pub fn nova(cofre: PathBuf) -> Self {
+        Self {
+            backups: Backups::novo(&cofre),
+            cofre,
+        }
+    }
+}
+
+/// O pedido de parar, antes e depois de a cadeia existir.
+#[derive(Default)]
+struct Parada {
+    pedida: bool,
+    interruptor: Option<Arc<AtomicBool>>,
+}
+
+impl OrdensDaRita for RitaDaJanela {
+    fn enviar(&self, ordem: Ordem) -> Envio {
+        let (envia, resposta) = std::sync::mpsc::channel();
+        let parada = Arc::new(Mutex::new(Parada::default()));
+        let (cofre, backups, da_thread) = (
+            self.cofre.clone(),
+            self.backups.clone(),
+            Arc::clone(&parada),
+        );
+        std::thread::spawn(move || {
+            let r = preparar(&cofre).and_then(|(cadeia, registro)| {
+                if let Ok(mut p) = da_thread.lock() {
+                    if p.pedida {
+                        return Err("Cancelado antes de enviar: nada saiu.".to_owned());
+                    }
+                    p.interruptor = Some(cadeia.interruptor());
+                }
+                no_cofre(&cofre, &ordem, &cadeia, registro, Some(&backups))
+            });
+            // A janela pode já ter fechado.
+            let _ = envia.send(r);
+        });
+        Envio {
+            resposta,
+            cancelar: Box::new(move || {
+                if let Ok(mut p) = parada.lock() {
+                    p.pedida = true;
+                    if let Some(i) = &p.interruptor {
+                        i.store(true, Ordering::SeqCst);
+                    }
+                }
+            }),
+        }
+    }
 }
 
 /// Copia `arquivo` do cofre antes da primeira escrita. O `Backups` só copia o que lhe foi
 /// registrado, então o caminho entra aqui (sem ele o pedido não faz nada); um banco que ainda não
 /// existe não tem o que copiar.
-fn backup_antes_de_escrever(cofre: &Path, qual: Qual, arquivo: &str) -> Result<(), String> {
+fn backup_antes_de_escrever(
+    backups: &Backups,
+    cofre: &Path,
+    qual: Qual,
+    arquivo: &str,
+) -> Result<(), String> {
     let caminho = cofre.join(arquivo);
     if !caminho.is_file() {
         return Ok(());
     }
-    let backups = Backups::novo(cofre);
     backups.registrar(qual, caminho);
     backups.antes_de_escrever(qual)
 }

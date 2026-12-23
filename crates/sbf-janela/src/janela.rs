@@ -8,7 +8,7 @@
 use bancada_casca::Tom;
 use std::collections::HashMap;
 
-use egui::{Align, Context, Id, Layout, PointerButton, RichText, Ui};
+use egui::{Align, Context, Id, Layout, RichText, Ui};
 use sbf_inventario::comando::{Acao, IdDecisao, PedidoDeDecisao};
 use sbf_inventario::consulta::{Area, Celula, Contagens, Filtro, PedidoDeTabela};
 use sbf_inventario::{Comandos, Consulta, Ref, Tipo};
@@ -146,9 +146,16 @@ pub struct Janela {
     pub ligacoes: Ligacoes,
     /// "Hoje" em `AAAA-MM-DD` (o ciclo atual sai daqui). Fixável para teste.
     pub hoje: String,
+    /// O dia que a tela Ciclo considera hoje, quando difere do resto (a demonstração do
+    /// ciclo tem a sua data). `None` vale [`Janela::hoje`].
+    pub hoje_do_ciclo: Option<sbf_planejamento::Data>,
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
+    /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
+    pub enxuta: bool,
+    /// A Oficina: as fontes do worker e os vigias.
+    pub oficina: crate::oficina::Oficina,
     /// As Ferramentas do inventário real (PDF protegido, estante, cópia, chaveiro).
     /// `None` no modo demonstração.
     pub ferramentas: Option<crate::ferramentas::Ferramentas>,
@@ -192,6 +199,13 @@ pub struct Janela {
     /// O planejamento do controle mensal (spec 11). `None`: a área mostra o selo da fatia e
     /// a janela abre onde sempre abriu.
     pub planejamento: Option<crate::controle_ui::PlanejamentoLigado>,
+    /// O Decidir aberto, por cima de tudo.
+    pub decidir: Option<crate::decidir_ui::EstadoDoDecidir>,
+    /// Quem coleta as fontes e guarda o resumo da última rodada dos vigias.
+    ronda: Option<Box<dyn crate::ronda::RondaDosVigias>>,
+    /// O último resumo lido e quando: a porta lê um arquivo, não a cada quadro.
+    ronda_lida: Option<(std::time::Instant, Option<crate::ronda::ResumoDaRonda>)>,
+    rodada_vista: Option<u64>,
     /// O arrastar de arquivos para a janela e o reconhecimento deles.
     pub reconhecimento: crate::reconhecimento::Reconhecimento,
     /// O que o Controle mensal guarda entre quadros.
@@ -306,7 +320,10 @@ impl Janela {
             tema: tema::TEMA_PADRAO.to_owned(),
             ligacoes: Ligacoes::default(),
             hoje: hoje_em_sao_paulo(),
+            hoje_do_ciclo: None,
             na_casca: false,
+            enxuta: false,
+            oficina: crate::oficina::Oficina::default(),
             ferramentas: None,
             previas: crate::previa::Previas::nova(),
             chaveiro_trancado: false,
@@ -328,6 +345,10 @@ impl Janela {
             perguntar: crate::analise::EstadoDePerguntar::default(),
             pontos: crate::analise::EstadoDePontos::default(),
             planejamento: None,
+            decidir: None,
+            ronda: None,
+            ronda_lida: None,
+            rodada_vista: None,
             reconhecimento: crate::reconhecimento::Reconhecimento::default(),
             controle: crate::controle_ui::EstadoDoControle::novo(
                 sbf_planejamento::Data::hoje_em_sao_paulo(),
@@ -374,6 +395,7 @@ impl Janela {
                 aba: self.conexoes.aba_guardada().to_owned(),
             },
             padroes: self.regras.preferencias(),
+            arranjo: crate::preferencias_da_janela::ARRANJO_ATUAL,
         }
     }
 
@@ -413,11 +435,154 @@ impl Janela {
     pub fn ligar_planejamento(&mut self, planejamento: Box<dyn sbf_planejamento::Planejamento>) {
         self.planejamento = Some(crate::controle_ui::PlanejamentoLigado(planejamento));
         self.ligacoes.planejamento = true;
-        let hoje = self.hoje_como_data();
+        let hoje = self.hoje_do_controle();
         self.controle = crate::controle_ui::EstadoDoControle::novo(hoje);
+        self.controle.ciclo.decidir_disponivel = true;
+        self.controle.ciclo.vigia_disponivel = true;
+        self.controle.ciclo.coletar_disponivel = self.ronda.is_some();
+        self.ronda_lida = None;
         self.rotulos_geracao = None;
         self.atualizar_rotulos();
         self.navegacao = Navegacao::nova(Destino::AreaFutura("controle"));
+    }
+
+    /// Os documentos à espera de um dono (o contador do menu).
+    pub fn sem_dono(&self) -> u64 {
+        crate::sem_dono_ui::quantos(&self.controle.perguntas()) as u64
+    }
+
+    /// Mantém as perguntas lidas: o menu as conta antes de alguém abrir o ciclo.
+    fn ler_perguntas(&mut self) {
+        let hoje = self.hoje_do_controle();
+        if let Some(pl) = self.planejamento.as_ref() {
+            self.controle.garantir_perguntas(pl.0.as_ref(), hoje);
+        }
+    }
+
+    fn sem_dono_ui(&mut self, ui: &mut Ui) {
+        use crate::sem_dono_ui::PedidoDoSemDono as P;
+        if self.planejamento.is_none() {
+            ui.label("Abra um inventário: os documentos sem dono aparecem aqui.");
+            return;
+        }
+        let caixa = &self.caixa_de_entrada;
+        let da_caixa = crate::sem_dono_ui::DaCaixa {
+            ligada: caixa.ligada(),
+            selecionada: caixa.selecionada.clone(),
+            reconhecendo: caixa.reconhecendo_algum(),
+            sem_padrao: caixa.contagens.sem_padrao,
+            erro: caixa.erro.clone(),
+        };
+        for p in crate::sem_dono_ui::area(ui, &self.controle.perguntas(), &da_caixa) {
+            match p {
+                P::Decidir(id) => self.abrir_decidir(Some(id)),
+                P::Caixa(q) => self.caixa_de_entrada.pendentes.push(q),
+                P::VerTudoQueChegou => self
+                    .pedidos
+                    .push(Pedido::Abrir(Destino::AreaFutura("caixa"))),
+                P::IrParaATriar => self
+                    .pedidos
+                    .push(Pedido::Abrir(Destino::Area(Area::ATriar))),
+            }
+        }
+    }
+
+    /// Abre o Decidir; `foco` é a pergunta por onde começar.
+    pub fn abrir_decidir(&mut self, foco: Option<String>) {
+        if self.planejamento.is_some() {
+            self.decidir = Some(crate::decidir_ui::EstadoDoDecidir::novo(foco));
+            self.controle.ciclo.decidir_aberto = true;
+        }
+    }
+
+    fn decidir_ui(&mut self, ctx: &Context, consulta: &dyn Consulta) {
+        let Some(mut estado) = self.decidir.take() else {
+            self.controle.ciclo.decidir_aberto = false;
+            return;
+        };
+        let hoje = self.hoje_do_controle();
+        let Some(pl) = self.planejamento.as_mut() else {
+            return;
+        };
+        let (previas, cache, pedidos) = (&mut self.previas, &mut self.cache, &mut self.pedidos);
+        let mut previa = |ui: &mut Ui, sha: &str, altura: f32| {
+            let alvo = crate::rubricas::ref_do_documento(sha);
+            let mut leitor = Leitor::novo(consulta, cache);
+            if previas.resolver(&mut leitor, &alvo).is_err() {
+                return false;
+            }
+            previas.painel_ui(ui, &mut leitor, Some(&alvo), altura, pedidos);
+            true
+        };
+        let saida = crate::decidir_ui::desenhar(
+            ctx,
+            &mut estado,
+            pl.0.as_mut(),
+            &mut self.controle,
+            hoje,
+            &mut previa,
+        );
+        use crate::decidir_ui::Saida;
+        match saida {
+            None => self.decidir = Some(estado),
+            Some(saida) => {
+                self.controle.ciclo.decidir_aberto = false;
+                match saida {
+                    Saida::Fechar => {}
+                    Saida::VoltarAoCiclo => {
+                        self.pedidos
+                            .push(Pedido::Abrir(Destino::AreaFutura("controle")));
+                    }
+                    Saida::IrAProva {
+                        ocorrencia,
+                        ajustar,
+                    } => {
+                        self.controle.ciclo.ajustar_vigia =
+                            ajustar.then(|| ocorrencia.recorrente.clone());
+                        self.controle.ciclo.prova_aberta = true;
+                        self.controle.selecionada = Some(ocorrencia);
+                        self.pedidos
+                            .push(Pedido::Abrir(Destino::AreaFutura("controle")));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Liga quem coleta as fontes: aparece o "Coletar agora" e a frase da última rodada.
+    pub fn ligar_ronda(&mut self, ronda: Box<dyn crate::ronda::RondaDosVigias>) {
+        self.ronda = Some(ronda);
+        self.ronda_lida = None;
+        self.controle.ciclo.coletar_disponivel = true;
+    }
+
+    /// Traz o resumo novo da última rodada, se mudou (o worker grava de outro processo).
+    fn atualizar_a_ronda(&mut self) {
+        let Some(porta) = self.ronda.as_ref() else {
+            return;
+        };
+        if self
+            .ronda_lida
+            .as_ref()
+            .is_some_and(|(quando, _)| quando.elapsed() < std::time::Duration::from_secs(5))
+        {
+            return;
+        }
+        let nova = porta.ultima();
+        let mudou = self.ronda_lida.as_ref().map(|(_, r)| r) != Some(&nova);
+        if mudou {
+            let r = &mut self.controle.ciclo.ronda;
+            r.agora = false;
+            r.quando = nova.as_ref().map(|n| n.quando);
+            r.achados = nova.as_ref().map(|n| n.achados.clone()).unwrap_or_default();
+        }
+        let rodada = porta.rodada();
+        self.ronda_lida = Some((std::time::Instant::now(), nova));
+        // Uma rodada nova do worker: as luzes e as perguntas valem pela anterior.
+        if self.rodada_vista.is_some_and(|vista| Some(vista) != rodada) {
+            self.controle.recarregar();
+        }
+        self.rodada_vista = rodada.or(self.rodada_vista);
     }
 
     /// Relê o rótulo das contas quando o planejamento mudou (a geração do Controle subiu: uma
@@ -444,9 +609,22 @@ impl Janela {
             .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo)
     }
 
+    /// O hoje do planejamento.
+    pub fn hoje_do_controle(&self) -> sbf_planejamento::Data {
+        self.hoje_do_ciclo.unwrap_or_else(|| self.hoje_como_data())
+    }
+
     /// O Controle mensal está no centro?
     pub fn controle_no_centro(&self) -> bool {
         self.planejamento.is_some() && *self.navegacao.atual() == Destino::AreaFutura("controle")
+    }
+
+    /// O centro dispensa o painel de detalhe: o Ciclo (tem a Prova) e o Sem dono sem linha
+    /// escolhida.
+    pub(crate) fn pagina_sem_painel(&self) -> bool {
+        self.controle_no_centro()
+            || (*self.navegacao.atual() == Destino::AreaFutura(crate::sem_dono_ui::ROTA)
+                && self.foco_da_caixa_de_entrada().is_none())
     }
 
     /// Se uma Ação do controle vale agora; senão o motivo.
@@ -462,6 +640,34 @@ impl Janela {
             return Err("Abra o Controle mensal.".into());
         }
         crate::controle::disponibilidade(acao, &self.controle.contexto())
+    }
+
+    /// As linhas do ciclo de agora (o mesmo que a tela Ciclo abre), com as atrasadas.
+    pub(crate) fn linhas_de_agora(&self) -> Vec<crate::ciclo::LinhaDoCiclo> {
+        let hoje = self.hoje_do_controle();
+        let Some(pl) = &self.planejamento else {
+            return Vec::new();
+        };
+        let periodo = crate::controle::Navegador::abertura(hoje).periodo();
+        match pl
+            .0
+            .controle(&periodo, sbf_planejamento::Filtro::Todos, None, hoje)
+        {
+            Ok(c) => crate::ciclo_ui::montar_vm(pl.0.as_ref(), &c, &periodo, hoje).linhas,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Vai ao Ciclo com a ocorrência selecionada e a Prova dela.
+    pub(crate) fn abrir_no_ciclo(&mut self, ctx: &Context, id: sbf_planejamento::IdOcorrencia) {
+        let hoje = self.hoje_do_controle();
+        self.controle.navegador = crate::controle::Navegador::abertura(hoje);
+        self.controle.filtro = sbf_planejamento::Filtro::Todos;
+        self.controle.busca.clear();
+        self.controle.selecionada = Some(id);
+        self.controle.ciclo.prova_aberta = true;
+        self.controle.ciclo.rolar_para_selecao = true;
+        bancada_casca::abrir(ctx, crate::lugares::ROTA_DO_CICLO);
     }
 
     /// Liga a caixa de entrada e a edição (a real, ou a fictícia da demonstração).
@@ -793,85 +999,6 @@ impl Janela {
 
     // ------------------------------------------------------------------ vistas
 
-    /// O painel de navegação (à esquerda).
-    pub fn navegacao_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let contagens = self.contagens(consulta);
-        let atual = self.navegacao.atual().clone();
-        areas::painel_de_navegacao(ui, &atual, contagens.as_ref(), &mut self.pedidos);
-    }
-
-    /// A trilha com Voltar e Avançar ("Inventário › Fornecedores › Energia Exemplo").
-    pub fn trilha_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let p = tema::paleta(ui.ctx());
-        let atual = self.navegacao.atual().clone();
-        let mut leitor = Leitor::novo(consulta, &mut self.cache);
-        let pedidos = &mut self.pedidos;
-        ui.horizontal(|ui| {
-            if componentes::botao_icone(
-                ui,
-                "arrow_back",
-                "Voltar (Alt+←)",
-                self.navegacao.pode_voltar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Voltar);
-            }
-            if componentes::botao_icone(
-                ui,
-                "arrow_forward",
-                "Avançar (Alt+→)",
-                self.navegacao.pode_avancar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Avancar);
-            }
-            let separador = |ui: &mut Ui| {
-                ui.label(icones::icone_cor("chevron_right", 14.0, p.tinta_suave));
-            };
-            let destino_da_area = match &atual {
-                Destino::Item(r) => areas::destino_do_tipo(r.tipo),
-                Destino::Total { .. } => None,
-                outro => Some(outro.clone()),
-            };
-            if let Some(d) = &destino_da_area {
-                ui.label(RichText::new(areas::grupo_de(d)).color(p.tinta_suave));
-                separador(ui);
-                if matches!(atual, Destino::Item(_)) {
-                    componentes::link_para(ui, &areas::rotulo_do_destino(d), d.clone(), pedidos);
-                } else {
-                    ui.label(
-                        RichText::new(areas::rotulo_do_destino(d))
-                            .strong()
-                            .color(p.tinta),
-                    );
-                }
-            }
-            match &atual {
-                Destino::Item(r) => {
-                    separador(ui);
-                    let rotulo = leitor.rotulo(r);
-                    ui.label(RichText::new(rotulo).strong().color(p.tinta));
-                }
-                Destino::Total { titulo, .. } => {
-                    ui.label(RichText::new("Total").color(p.tinta_suave));
-                    separador(ui);
-                    ui.label(RichText::new(titulo).strong().color(p.tinta));
-                }
-                _ => {}
-            }
-        });
-    }
-
-    /// O centro: a área, a página do item ou a lista de um total.
-    pub fn centro_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        self.trilha_ui(ui, consulta);
-        self.mensagem_ui(ui);
-        let atual = self.navegacao.atual().clone();
-        self.desenhar_destino(ui, consulta, &atual, None);
-    }
-
     /// A mensagem da última Ação, no topo da página.
     pub fn mensagem_ui(&mut self, ui: &mut Ui) {
         if let Some(m) = &self.mensagem {
@@ -901,6 +1028,8 @@ impl Janela {
         }
         self.sondar_triagem(ui.ctx());
         self.sincronizar_marcacao(ui.ctx());
+        self.atualizar_a_ronda();
+        self.ler_perguntas();
         match vista {
             Some(v) => self.desenhar_destino_em(ui, consulta, destino, v),
             None => {
@@ -934,6 +1063,7 @@ impl Janela {
             _ => None,
         };
         let banco = self.ferramentas.as_ref().map(|f| f.banco.clone());
+        self.atualizar_a_ronda();
         let descricao_do_filtro_atual = descricao_do_filtro(&filtro, &self.ciclo_atual());
         let hoje = self.hoje.clone();
         let estacao: Option<&dyn crate::dinheiro::EstacaoDoLivro> =
@@ -1192,6 +1322,7 @@ impl Janela {
                     Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
                 }
             }
+            Destino::AreaFutura(crate::sem_dono_ui::ROTA) => self.sem_dono_ui(ui),
             // A Caixa de entrada do reconhecimento local; os rascunhos do servidor (spec 08)
             // só aparecem quando ela não está ligada.
             Destino::AreaFutura("caixa") if self.caixa_de_entrada.ligada() => {
@@ -1211,10 +1342,12 @@ impl Janela {
                 }
             }
             Destino::AreaFutura("controle") if self.planejamento.is_some() => {
+                let hoje = self.hoje_do_ciclo.unwrap_or_else(|| {
+                    sbf_planejamento::Data::de_iso(&hoje)
+                        .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo)
+                });
                 if let Some(pl) = self.planejamento.as_ref() {
-                    let hoje = sbf_planejamento::Data::de_iso(&hoje)
-                        .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo);
-                    crate::controle_ui::area(ui, pl.0.as_ref(), &mut self.controle, hoje, pedidos);
+                    crate::ciclo_ui::area(ui, pl.0.as_ref(), &mut self.controle, hoje, pedidos);
                 }
             }
             Destino::AreaFutura(crate::contas_ui::ROTA) if self.planejamento.is_some() => {
@@ -1222,6 +1355,7 @@ impl Janela {
                     crate::contas_ui::area(ui, pl.0.as_ref(), &mut self.controle, pedidos);
                 }
             }
+            Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) => self.oficina_ui(ui),
             Destino::AreaFutura("roteiros") => self.roteiros.area(ui),
             Destino::AreaFutura("conexoes") => self.conexoes.area(ui),
             Destino::AreaFutura(crate::regras_ui::ROTA) => {
@@ -1266,9 +1400,8 @@ impl Janela {
     pub fn dock_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta, painel: PainelDoDock) {
         // No Controle mensal, o Detalhe é o da linha escolhida na grade.
         if painel == PainelDoDock::Detalhe && self.controle_no_centro() {
+            let hoje = self.hoje_do_controle();
             if let Some(pl) = self.planejamento.as_ref() {
-                let hoje = sbf_planejamento::Data::de_iso(&self.hoje)
-                    .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo);
                 crate::controle_ui::detalhe_no_dock(
                     ui,
                     pl.0.as_ref(),
@@ -1563,8 +1696,10 @@ impl Janela {
 
     /// Os diálogos das Ações que pedem dados (corrigir, rejeitar, sinalizar, novo lote).
     pub fn dialogos_ui(&mut self, ctx: &Context, consulta: &dyn Consulta) {
+        // Antes dos diálogos: o que abrir por cima do Decidir fica por cima.
+        self.decidir_ui(ctx, consulta);
         if let Some(pl) = self.planejamento.as_ref() {
-            let hoje = self.hoje_como_data();
+            let hoje = self.hoje_do_controle();
             crate::controle_ui::desenhar_dialogo(
                 ctx,
                 pl.0.as_ref(),
@@ -1790,30 +1925,6 @@ impl Janela {
         }
         if !fechar {
             self.dialogo = Some(dialogo);
-        }
-    }
-
-    /// Lê os atalhos da lista única e os botões laterais do mouse.
-    pub fn atalhos(&mut self, ctx: &Context) {
-        if self.dialogo.is_some() {
-            return;
-        }
-        if let Some(id) = acoes::atalho_apertado(ctx)
-            && acoes::disponibilidade(id, &self.contexto_das_acoes()).habilitada()
-        {
-            self.executar(id);
-        }
-        let (tras, frente) = ctx.input(|i| {
-            (
-                i.pointer.button_clicked(PointerButton::Extra1),
-                i.pointer.button_clicked(PointerButton::Extra2),
-            )
-        });
-        if tras {
-            self.pedidos.push(Pedido::Voltar);
-        }
-        if frente {
-            self.pedidos.push(Pedido::Avancar);
         }
     }
 
@@ -2227,7 +2338,7 @@ impl Janela {
             }
             _ => {}
         }
-        let hoje = self.hoje_como_data();
+        let hoje = self.hoje_do_controle();
         let ligador = self.ligador_de_salario();
         // As regras de reconhecimento e o extrato: o favorecido de um Pix concilia por elas.
         let regras = self.regras.fonte().cloned();
@@ -2257,6 +2368,146 @@ impl Janela {
             };
         match pedido {
             P::Recarregar => controle.recarregar(),
+            P::JaPaguei { ocorrencia, valor } => {
+                let r = plan.aplicar(
+                    Alteracao::InformarPagamento {
+                        ocorrencia,
+                        valor,
+                        data: hoje,
+                        prova: None,
+                        ordem: None,
+                        origem: sbf_planejamento::OrigemDoPagamento::Manual,
+                    },
+                    Autor::Usuario,
+                );
+                let id = r.as_ref().ok().map(|r| r.alteracao_id.clone());
+                if terminar(
+                    controle,
+                    r,
+                    "Pago informado. Fica a conferir até cair no banco.",
+                ) {
+                    controle.desfazivel = id.into_iter().collect();
+                }
+            }
+            P::DesfazerLigacao { ocorrencia } => {
+                let conciliados: Vec<String> = plan
+                    .conciliacoes_da_ocorrencia(&ocorrencia)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.conciliacao.confirmada)
+                    .map(|c| c.conciliacao.movimento)
+                    .collect();
+                let alteracoes: Vec<Alteracao> = if conciliados.is_empty() {
+                    plan.pagamentos_informados(&ocorrencia)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| Alteracao::DesfazerPagamento { pagamento: p.id })
+                        .collect()
+                } else {
+                    conciliados
+                        .iter()
+                        .map(|movimento| Alteracao::Desconciliar {
+                            ocorrencia: ocorrencia.clone(),
+                            movimento: movimento.clone(),
+                        })
+                        .collect()
+                };
+                let mut ids = Vec::new();
+                let mut erro = None;
+                for a in alteracoes {
+                    match plan.aplicar(a, Autor::Usuario) {
+                        Ok(r) => ids.push(r.alteracao_id),
+                        Err(e) => {
+                            erro = Some(mensagem_de_erro(&e));
+                            break;
+                        }
+                    }
+                }
+                // Uma regra consolidada que conciliou sozinha volta a ser ativa (D4).
+                if !ids.is_empty()
+                    && let Some(mut catalogo) = regras.as_ref().and_then(|f| f.catalogo.lock().ok())
+                {
+                    for m in &conciliados {
+                        sbf_reconhecimento::favorecido::desfeito(&mut catalogo, m);
+                    }
+                }
+                controle.recarregar();
+                controle.mensagem = Some(match erro {
+                    Some(e) => (e, true),
+                    None if ids.is_empty() => ("Não há o que desfazer.".to_owned(), true),
+                    None => (
+                        "Desfeito. O vigia não refaz esta ligação.".to_owned(),
+                        false,
+                    ),
+                });
+                controle.desfazivel = ids;
+            }
+            P::Desfazer(ids) => {
+                let mut r = Ok(());
+                for id in ids.iter().rev() {
+                    if let Err(e) = plan.desfazer(id, Autor::Usuario) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+                controle.recarregar();
+                controle.mensagem = Some(match r {
+                    Ok(()) => ("Voltou como estava.".to_owned(), false),
+                    Err(e) => (mensagem_de_erro(&e), true),
+                });
+            }
+            // Coletar agora: os vigias olham o que já está aqui, e a coleta é pedida.
+            P::ColetarAgora => {
+                let resumo = plan.rodar_vigias(hoje);
+                let coleta = self.ronda.as_ref().map(|r| r.pedir_coleta());
+                controle.recarregar();
+                match resumo {
+                    Ok(r) => {
+                        let feitos = || r.conciliados.iter().chain(&r.vinculados);
+                        let mut nomes: Vec<String> = Vec::new();
+                        for f in feitos() {
+                            if !nomes.contains(&f.nome) {
+                                nomes.push(f.nome.clone());
+                            }
+                        }
+                        controle.desfazivel = feitos()
+                            .flat_map(|f| f.alteracoes.iter().cloned())
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let n = nomes.len();
+                        controle.ciclo.ronda.agora = true;
+                        controle.ciclo.ronda.achados = nomes;
+                        controle.mensagem = Some(match coleta {
+                            Some(Err(e)) if n > 0 => {
+                                (format!("{n} pagamento(s) achado(s) aqui. {e}"), true)
+                            }
+                            Some(Err(e)) => (e, true),
+                            _ if n == 1 => ("1 pagamento achado e conciliado.".to_owned(), false),
+                            _ if n > 1 => (format!("{n} pagamentos achados e conciliados."), false),
+                            _ => ("Coleta pedida. Nada novo por enquanto.".to_owned(), false),
+                        });
+                    }
+                    Err(e) => controle.mensagem = Some((mensagem_de_erro(&e), true)),
+                }
+            }
+            P::SalvarVigia(alteracao) => match plan.aplicar(*alteracao, Autor::Usuario) {
+                Ok(recibo) => {
+                    controle.recarregar();
+                    controle.ciclo.edicao = None;
+                    controle.desfazivel = vec![recibo.alteracao_id];
+                    controle.mensagem =
+                        Some(("Vigia salvo. Vale deste ciclo em diante.".to_owned(), false));
+                }
+                Err(e) => controle.mensagem = Some((mensagem_de_erro(&e), true)),
+            },
+            P::AjustarVigia { recorrente } => {
+                controle.ciclo.ajustar_vigia = Some(recorrente);
+                controle.ciclo.prova_aberta = true;
+            }
+            P::Decidir => {
+                self.decidir = Some(crate::decidir_ui::EstadoDoDecidir::novo(None));
+                controle.ciclo.decidir_aberto = true;
+            }
             P::FecharDialogo => controle.dialogo = None,
             P::Acao(A::Propostas) => controle.abrir_lateral(AbaLateral::Propostas),
             P::Acao(A::AdicionarCompromisso) => {

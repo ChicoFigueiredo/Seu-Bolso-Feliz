@@ -14,8 +14,8 @@ use crate::modelo::calculados_de;
 use crate::projecao::{projetar_competencias_seguindo, versao_vigente};
 use crate::{
     Alteracao, Assinatura, Autor, Competencia, Conciliacao, ContaDoPlanejamento, Data,
-    ErroDoPlanejamento, Filtro, IdOcorrencia, MovimentoCandidato, Ocorrencia, ParDeConta, Periodo,
-    Planejamento as _, Resultado,
+    ErroDoPlanejamento, Filtro, IdOcorrencia, Motivo, MovimentoCandidato, Ocorrencia, ParDeConta,
+    Periodo, Planejamento as _, Resultado,
 };
 
 /// Quantos dias para trás o extrato conta como histórico (~13 meses).
@@ -195,7 +195,18 @@ pub(super) fn buscar(
     periodo: &Periodo,
     hoje: Data,
 ) -> Resultado<usize> {
-    let sugestoes = sugerir_do_periodo(s, periodo, hoje)?;
+    // O motor de vigias tem a precedência: no que ele pergunta, o caminho antigo não decide.
+    let com_pergunta: HashSet<IdOcorrencia> = super::vigias::perguntas(s, hoje)?
+        .into_iter()
+        .filter(|p| p.motivo != Motivo::Rascunho)
+        .filter_map(|p| p.ocorrencia)
+        .collect();
+    // Nem sugere o par que o usuário recusou aos vigias.
+    let recusados = super::vigias::recusados(s.banco.conexao())?;
+    let recusado =
+        |c: &Conciliacao| recusados.contains(&(c.ocorrencia.clone(), c.movimento.clone()));
+    let mut sugestoes = sugerir_do_periodo(s, periodo, hoje)?;
+    sugestoes.retain(|c| !com_pergunta.contains(&c.ocorrencia) && !recusado(c));
     let mut n = sugestoes.len();
     for conciliacao in sugestoes {
         gravar_sugestao_ou_automatica(s, conciliacao, Autor::Importacao)?;
@@ -208,11 +219,12 @@ pub(super) fn buscar(
         .iter()
         .chain(controle.atrasadas_de_antes.iter())
         .filter(|o| o.sugestao_de_conciliacao && o.conciliado.is_none() && o.e_entrada())
+        .filter(|o| !com_pergunta.contains(&o.id))
     {
         let Some(sugestao) = s.sugestao_de_conciliacao(&o.id)? else {
             continue;
         };
-        if promover_se_tres_provas(s, &sugestao)? {
+        if !recusado(&sugestao) && promover_se_tres_provas(s, &sugestao)? {
             n += 1;
         }
     }

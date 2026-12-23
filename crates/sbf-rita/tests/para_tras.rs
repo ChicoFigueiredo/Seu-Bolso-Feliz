@@ -68,6 +68,7 @@ impl Extrato {
             tipo: "debito".to_owned(),
             contraparte: Some(nome.to_owned()),
             contraparte_doc: Some(doc.to_owned()),
+            cnpj_do_comerciante: None,
         });
     }
 }

@@ -1126,6 +1126,7 @@ fn ca12_candidatos_de_conciliacao_nao_levam_documento_nem_conta() {
                 tipo: "debito".into(),
                 contraparte: Some("DigitalOcean".into()),
                 contraparte_doc: Some(CPF.into()),
+                cnpj_do_comerciante: None,
             }]
         }
     }

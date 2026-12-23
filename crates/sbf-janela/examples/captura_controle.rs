@@ -6,73 +6,20 @@
 //! Abre a janela da casca com o planejamento fictício ligado, arruma a cena, tira a foto da
 //! janela em PNG e fecha. Nada aqui toca o cofre, o inventário ou a rede.
 
-use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+
+#[path = "comum/png.rs"]
+mod png;
 
 use bancada_casca::Casca;
 use bancada_casca::eframe;
 use bancada_casca::egui;
-use sbf_janela::controle::ModoDoPeriodo;
 use sbf_janela::controle_ui::AbaDoDetalhe;
 use sbf_janela::planejamento_ficticio::{HOJE_DA_DEMONSTRACAO, PlanejamentoFicticio};
 use sbf_janela::{AppSbf, EstadoDaBarra, Janela, Pedido, PedidoDoControle};
 use sbf_planejamento::{Competencia, Data, Filtro, IdOcorrencia};
 
-fn crc32(dados: &[u8]) -> u32 {
-    let mut crc = 0xffff_ffffu32;
-    for &b in dados {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            let m = (crc & 1).wrapping_neg();
-            crc = (crc >> 1) ^ (0xedb8_8320 & m);
-        }
-    }
-    !crc
-}
-
-fn adler32(dados: &[u8]) -> u32 {
-    let (mut a, mut b) = (1u32, 0u32);
-    for &x in dados {
-        a = (a + u32::from(x)) % 65_521;
-        b = (b + a) % 65_521;
-    }
-    (b << 16) | a
-}
-
-fn bloco(saida: &mut Vec<u8>, tipo: &[u8; 4], dados: &[u8]) {
-    saida.extend_from_slice(&(dados.len() as u32).to_be_bytes());
-    let mut c = tipo.to_vec();
-    c.extend_from_slice(dados);
-    saida.extend_from_slice(&c);
-    saida.extend_from_slice(&crc32(&c).to_be_bytes());
-}
-
-fn salvar_png(caminho: &Path, largura: usize, altura: usize, rgba: &[u8]) -> std::io::Result<()> {
-    let mut cru = Vec::with_capacity((largura * 4 + 1) * altura);
-    for y in 0..altura {
-        cru.push(0);
-        cru.extend_from_slice(&rgba[y * largura * 4..(y + 1) * largura * 4]);
-    }
-    let mut z = vec![0x78, 0x01];
-    let mut pedacos = cru.chunks(65_535).peekable();
-    while let Some(p) = pedacos.next() {
-        z.push(u8::from(pedacos.peek().is_none()));
-        let n = p.len() as u16;
-        z.extend_from_slice(&n.to_le_bytes());
-        z.extend_from_slice(&(!n).to_le_bytes());
-        z.extend_from_slice(p);
-    }
-    z.extend_from_slice(&adler32(&cru).to_be_bytes());
-    let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a];
-    let mut ihdr = Vec::new();
-    ihdr.extend_from_slice(&(largura as u32).to_be_bytes());
-    ihdr.extend_from_slice(&(altura as u32).to_be_bytes());
-    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    bloco(&mut png, b"IHDR", &ihdr);
-    bloco(&mut png, b"IDAT", &z);
-    bloco(&mut png, b"IEND", &[]);
-    std::fs::File::create(caminho)?.write_all(&png)
-}
+use crate::png::salvar_png;
 
 struct App {
     casca: Casca<AppSbf>,
@@ -104,7 +51,6 @@ impl App {
                 c.selecionada = Some(id("rec_internet", h));
             }
             (1, "2050") => {
-                c.navegador.trocar_modo(ModoDoPeriodo::MesCivil);
                 let _ = c.navegador.ir_para(Competencia { ano: 2050, mes: 1 });
             }
             (1, "pausada") => {

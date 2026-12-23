@@ -25,6 +25,7 @@ use sbf_coleta::nuvem::{ColetaDeNuvem, Nuvem, PastasDoCofre};
 use sbf_coleta::pastas::{Opcoes, Varredor};
 use sbf_triagem::agente::{Agente, rodar_ciclo_com};
 use sbf_triagem::rodada::Progresso;
+use sbf_worker::config::Config;
 use sbf_worker::estado::{EstadoDoWorker, agora, texto_da_barra};
 use sbf_worker::laco::{
     ArquivoNovo, ColetorDeMensageiros, ColetorDeNuvem, Dados, ResumoDaNuvem, ResumoDaTriagem,
@@ -36,7 +37,7 @@ use sbf_worker::unidade::{self, SystemctlDoSistema};
 
 use crate::triagem::{Insumos, Motor, montar_motor};
 
-const USO: &str = "uso: sbf worker rodar --inventario <pasta-do-cofre> | sbf worker instalar --inventario <pasta-do-cofre> [--sem-ligar] | sbf worker desinstalar [--sem-desligar] | sbf worker estado";
+const USO: &str = "uso: sbf worker rodar --inventario <pasta-do-cofre> | sbf worker coletar --inventario <pasta-do-cofre> | sbf worker instalar --inventario <pasta-do-cofre> [--sem-ligar] | sbf worker desinstalar [--sem-desligar] | sbf worker estado";
 
 fn valor<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     args.iter()
@@ -46,7 +47,7 @@ fn valor<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// A pasta de dados do app, fora do cofre (onde a janela guarda `nuvens.json`).
-fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
+pub(crate) fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
     let pasta = sbf_chaveiro::pasta_de_dados_do_app().map_err(|e| e.to_string())?;
     sbf_chaveiro::garantir_fora_do_cofre(&pasta, cofre).map_err(|e| e.to_string())?;
     Ok(pasta)
@@ -263,6 +264,26 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
             return ExitCode::from(3);
         }
     }
+    let hub_ativo = config.hub.ativo;
+    match montar_o_worker(dados, config) {
+        Ok(mut w) => {
+            // A ponte com o Chico Hub (spec 18): só abre o chaveiro e só sobe com `hub.ativo`. O
+            // plano real é injetado em `hub::plano_do_hub`; sem ele a ponte não sobe.
+            if hub_ativo {
+                w = w.com_hub(crate::hub::preparo(cofre));
+            }
+            w.rodar(&parar);
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("sbf: {e}");
+            ExitCode::from(3)
+        }
+    }
+}
+
+/// O worker com os coletores de verdade (sem a ponte com o Hub).
+fn montar_o_worker(dados: Dados, config: Config) -> sbf_worker::Resultado<Worker> {
     let nuvem: Box<dyn ColetorDeNuvem> = Box::new(NuvemReal {
         dados: dados.clone(),
     });
@@ -285,47 +306,71 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
     let dados_do_rag = dados.clone();
     let dados_do_ocr = dados.clone();
     let dados_dos_padroes = dados.clone();
-    let hub_ativo = config.hub.ativo;
-    match Worker::novo(dados, config, Some(nuvem), Some(triador)) {
-        Ok(w) => {
-            let mut w = w
-                .com_mensageiros(mensageiros)
-                .com_telegram(telegram)
-                .com_roteiros(Box::new(crate::roteiros::RoteirosReais::novo(
-                    dados_dos_roteiros,
-                )))
-                .com_indice(Box::new(crate::rag::IndexadorReal::novo(
-                    dados_do_rag.clone(),
-                )))
-                .com_pontos(Box::new(crate::rag::AnalistaReal::novo(dados_do_rag)))
-                .com_ocr(Box::new(crate::ocr::LeitorReal::novo(dados_do_ocr)))
-                .com_passada_de_padroes(Box::new(crate::padroes::PassadaReal::novo(
-                    dados_dos_padroes,
-                    crate::script::executor_de_script().ok(),
-                )))
-                .com_reconhecimento_das_pastas(Box::new(ReconhecimentoDasPastas::novo(
-                    dados_das_pastas,
-                )));
-            // O e-mail sempre liga: a cada intervalo o coletor olha as contas conectadas (chaveiro,
-            // ambiente ou .env) na hora, então um login feito com o worker rodando vale sem
-            // reiniciar. Sem conta conectada não é falha. Autorização vencida suspende (veja
-            // `ColetorDeGmail::pode_tentar_de_novo`).
-            w = w.com_gmail(Box::new(crate::gmail::GmailReal {
-                dados: dados_do_gmail,
-            }));
-            // A ponte com o Chico Hub (spec 18): só abre o chaveiro e só sobe com `hub.ativo`. O
-            // plano real é injetado em `hub::plano_do_hub`; sem ele a ponte não sobe.
-            if hub_ativo {
-                w = w.com_hub(crate::hub::preparo(cofre));
-            }
-            w.rodar(&parar);
-            ExitCode::SUCCESS
+    let vigias = Box::new(crate::vigias::VigiasReais {
+        cofre: dados.cofre.clone(),
+    });
+    let pluggy = Box::new(crate::pluggy::PluggyReal {
+        dados: dados.clone(),
+    });
+    // O e-mail sempre liga: a cada intervalo o coletor olha as contas conectadas (chaveiro,
+    // ambiente ou .env) na hora, então um login feito com o worker rodando vale sem reiniciar.
+    // Sem conta conectada não é falha. Autorização vencida suspende (veja
+    // `ColetorDeGmail::marca_da_credencial`).
+    let gmail = Box::new(crate::gmail::GmailReal::novo(dados_do_gmail));
+    Ok(Worker::novo(dados, config, Some(nuvem), Some(triador))?
+        .com_mensageiros(mensageiros)
+        .com_telegram(telegram)
+        .com_gmail(gmail)
+        .com_pluggy(pluggy)
+        .com_vigias(vigias)
+        .com_roteiros(Box::new(crate::roteiros::RoteirosReais::novo(
+            dados_dos_roteiros,
+        )))
+        .com_indice(Box::new(crate::rag::IndexadorReal::novo(
+            dados_do_rag.clone(),
+        )))
+        .com_pontos(Box::new(crate::rag::AnalistaReal::novo(dados_do_rag)))
+        .com_ocr(Box::new(crate::ocr::LeitorReal::novo(dados_do_ocr)))
+        .com_passada_de_padroes(Box::new(crate::padroes::PassadaReal::novo(
+            dados_dos_padroes,
+            crate::script::executor_de_script().ok(),
+        )))
+        .com_reconhecimento_das_pastas(Box::new(ReconhecimentoDasPastas::novo(dados_das_pastas))))
+}
+
+/// O que "Coletar agora" fez.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColetaAgora {
+    /// Não havia worker: as fontes foram coletadas aqui.
+    Feita,
+    /// Há um worker rodando: ele foi avisado e coleta no próximo passo.
+    Pedida,
+}
+
+/// Coleta todas as fontes sob pedido (janela ou `sbf worker coletar`). Bloqueia enquanto
+/// coleta: chame fora da thread da janela. Com o worker rodando, só deixa o pedido.
+///
+/// # Errors
+/// Inventário ou configuração ilegível.
+pub fn coletar_agora(cofre: &Path, cancelar: &AtomicBool) -> Result<ColetaAgora, String> {
+    let dados = Dados::novos(cofre, &pasta_de_dados(cofre)?);
+    std::fs::create_dir_all(&dados.pasta).map_err(|e| e.to_string())?;
+    let _trava = match Trava::tomar(&dados.lock()) {
+        Ok(t) => t,
+        Err(sbf_worker::Erro::JaRodando) => {
+            return sbf_worker::estado::pedir_coleta(&dados.pasta)
+                .map(|()| ColetaAgora::Pedida)
+                .map_err(|e| e.to_string());
         }
-        Err(e) => {
-            eprintln!("sbf: {e}");
-            ExitCode::from(3)
-        }
+        Err(e) => return Err(e.to_string()),
+    };
+    if !dados.banco.exists() {
+        return Err("não achei o inventário na pasta do cofre".to_owned());
     }
+    let config = carregar_config(&dados).map_err(|e| e.to_string())?;
+    let mut w = montar_o_worker(dados, config).map_err(|e| e.to_string())?;
+    w.coletar_tudo(sbf_worker::estado::agora(), cancelar);
+    Ok(ColetaAgora::Feita)
 }
 
 fn sobre_o_servico(sub: &str, args: &[String]) -> ExitCode {
@@ -406,6 +451,26 @@ pub fn rodar(args: &[String]) -> ExitCode {
     match args.first().map(String::as_str) {
         Some("rodar") => match valor(args, "--inventario") {
             Some(cofre) => rodar_o_laco(Path::new(cofre)),
+            None => {
+                eprintln!("sbf: falta --inventario <pasta-do-cofre>.\n{USO}");
+                ExitCode::from(2)
+            }
+        },
+        Some("coletar") => match valor(args, "--inventario") {
+            Some(cofre) => match coletar_agora(Path::new(cofre), &AtomicBool::new(false)) {
+                Ok(ColetaAgora::Feita) => {
+                    println!("fontes coletadas.");
+                    ExitCode::SUCCESS
+                }
+                Ok(ColetaAgora::Pedida) => {
+                    println!("o worker está rodando: pedido deixado para ele.");
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("sbf: {e}");
+                    ExitCode::from(3)
+                }
+            },
             None => {
                 eprintln!("sbf: falta --inventario <pasta-do-cofre>.\n{USO}");
                 ExitCode::from(2)

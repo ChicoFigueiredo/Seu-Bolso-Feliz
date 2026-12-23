@@ -23,6 +23,7 @@ pub mod datas;
 pub mod erro;
 pub mod estado;
 pub mod fonte;
+pub mod limite;
 pub mod modelo;
 pub mod numero;
 pub mod painel;

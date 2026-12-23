@@ -1,17 +1,10 @@
-//! O painel de navegação com o produto inteiro (spec 06, "O produto inteiro na
-//! navegação"). Funcionam o grupo Inventário (fatia 1), as áreas de Dinheiro sobre o
-//! livro-caixa, Relatórios e a Sincronização (fatia 2); o resto aparece com o selo da
-//! fatia em que chega e o motivo.
+//! As áreas da janela (spec 06, "O produto inteiro na navegação"): nomes, ícones, rotas e
+//! as que ainda chegam numa fatia futura.
 
-use egui::{Align, CornerRadius, Frame, Layout, Margin, RichText, ScrollArea, Sense, Ui};
 use sbf_inventario::Tipo;
-use sbf_inventario::consulta::{Area, Contagens};
+use sbf_inventario::consulta::Area;
 
-use crate::componentes;
-use crate::formato;
-use crate::icones;
-use crate::navegacao::{Destino, Pedido};
-use crate::tema;
+use crate::navegacao::Destino;
 
 /// Uma área que chega numa fatia futura.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,11 +19,25 @@ pub struct AreaFutura {
 /// As áreas das fatias futuras, na ordem do painel.
 pub const AREAS_FUTURAS: &[AreaFutura] = &[
     AreaFutura {
+        id: crate::lugares::ROTA_DA_OFICINA,
+        rotulo: "Oficina",
+        icone: "tune",
+        fatia: 5,
+        motivo: "As fontes, os vigias e o que só se abre quando algo muda.",
+    },
+    AreaFutura {
         id: "caixa",
         rotulo: "Caixa de entrada",
         icone: "inbox",
         fatia: 3,
         motivo: "A fila dos documentos recebidos e reconhecidos; abra um inventário para ligá-la",
+    },
+    AreaFutura {
+        id: crate::sem_dono_ui::ROTA,
+        rotulo: "Sem dono",
+        icone: "help",
+        fatia: 3,
+        motivo: "Os documentos que nenhum vigia reivindicou; abra um inventário para ligá-la",
     },
     AreaFutura {
         id: "controle",
@@ -348,7 +355,7 @@ fn grupo_do_destino(destino: &Destino) -> &'static str {
         Destino::Area(_) => "Inventário",
         Destino::AreaFutura(id) => match *id {
             "controle" | crate::contas_ui::ROTA => "Controle",
-            "caixa" | crate::regras_ui::ROTA => "Documentos",
+            "caixa" | crate::sem_dono_ui::ROTA | crate::regras_ui::ROTA => "Documentos",
             "conexoes" | "alertas" | "roteiros" => "Fontes",
             "sincronizacao" => "Estação",
             "perguntar" | "pontos" | "destinatarios" => "Análise",
@@ -368,6 +375,7 @@ pub fn assunto_do_destino(destino: &Destino) -> &'static str {
         Destino::Area(_) | Destino::Item(_) | Destino::Total { .. } => "Inventário",
         Destino::AreaFutura(id) => match *id {
             "caixa" => "Caixa",
+            crate::sem_dono_ui::ROTA => "Sem dono",
             "controle" | crate::contas_ui::ROTA => "Controle",
             crate::regras_ui::ROTA => "Regras",
             "conexoes" => "Conexões",
@@ -387,170 +395,10 @@ pub fn grupo_de(destino: &Destino) -> &'static str {
     grupo_do_destino(destino)
 }
 
-fn contagem_da_area(area: Area, c: &Contagens) -> Option<i64> {
-    match area {
-        Area::ATriar => Some(c.a_triar),
-        Area::EmDuvida => Some(c.em_duvida),
-        Area::Documentos => Some(c.documentos),
-        _ => None,
-    }
-}
-
-fn entrada(
-    ui: &mut Ui,
-    icone: &str,
-    rotulo: &str,
-    ativa: bool,
-    lado: impl FnOnce(&mut Ui),
-    dica: Option<&str>,
-) -> egui::Response {
-    let p = tema::paleta(ui.ctx());
-    let fundo = if ativa {
-        p.destaque_sutil
-    } else {
-        egui::Color32::TRANSPARENT
-    };
-    let quadro = Frame::new()
-        .fill(fundo)
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(8, 3))
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.horizontal(|ui| {
-                let cor = if ativa { p.destaque_tinta } else { p.tinta };
-                ui.label(icones::icone_cor(icone, 17.0, cor));
-                let texto = RichText::new(rotulo).color(cor);
-                ui.add(egui::Label::new(if ativa { texto.strong() } else { texto }).truncate());
-                ui.with_layout(Layout::right_to_left(Align::Center), lado);
-            });
-        });
-    let r = ui.interact(quadro.response.rect, ui.id().with(rotulo), Sense::click());
-    if r.hovered() && !ativa {
-        ui.painter().rect_filled(
-            quadro.response.rect,
-            CornerRadius::same(4),
-            p.superficie_3.gamma_multiply(0.5),
-        );
-    }
-    let r = r.on_hover_cursor(egui::CursorIcon::PointingHand);
-    match dica {
-        Some(d) => r.on_hover_text(d),
-        None => r,
-    }
-}
-
-/// Desenha o painel de navegação. Clique abre a área no centro.
-pub fn painel_de_navegacao(
-    ui: &mut Ui,
-    atual: &Destino,
-    contagens: Option<&Contagens>,
-    pedidos: &mut Vec<Pedido>,
-) {
-    let p = tema::paleta(ui.ctx());
-    let ativo_de = |d: &Destino| -> bool {
-        atual == d
-            || match atual {
-                Destino::Item(r) => destino_do_tipo(r.tipo).as_ref() == Some(d),
-                _ => false,
-            }
-    };
-    ScrollArea::vertical()
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            let futuras = |ui: &mut Ui, ids: &[&str], pedidos: &mut Vec<Pedido>| {
-                for id in ids {
-                    if let Some(a) = area_futura(id) {
-                        let d = Destino::AreaFutura(a.id);
-                        let r = entrada(
-                            ui,
-                            a.icone,
-                            a.rotulo,
-                            ativo_de(&d),
-                            |ui| {
-                                componentes::selo_fatia(ui, a.fatia);
-                            },
-                            Some(a.motivo),
-                        );
-                        if r.clicked() {
-                            pedidos.push(Pedido::Abrir(d));
-                        }
-                    }
-                }
-            };
-            let cabecalho = |ui: &mut Ui, texto: &str, fatia: Option<u8>| {
-                ui.add_space(10.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(8.0);
-                    componentes::rotulo_de_secao(ui, texto);
-                    if let Some(f) = fatia {
-                        componentes::selo_fatia(ui, f);
-                    }
-                });
-                ui.add_space(3.0);
-            };
-
-            let real = |ui: &mut Ui, area: Area, pedidos: &mut Vec<Pedido>| {
-                let d = Destino::Area(area);
-                let r = entrada(
-                    ui,
-                    icone_da_area(area),
-                    rotulo_da_area(area),
-                    ativo_de(&d),
-                    |_| {},
-                    None,
-                );
-                if r.clicked() {
-                    pedidos.push(Pedido::Abrir(d));
-                }
-            };
-            cabecalho(ui, "Dinheiro", Some(2));
-            for area in AREAS_DE_DINHEIRO {
-                real(ui, area, pedidos);
-            }
-            real(ui, Area::Relatorios, pedidos);
-
-            cabecalho(ui, "Documentos", None);
-            futuras(ui, &["caixa"], pedidos);
-
-            cabecalho(ui, "Inventário", Some(1));
-            for area in AREAS_DO_INVENTARIO {
-                let d = Destino::Area(area);
-                let n = contagens.and_then(|c| contagem_da_area(area, c));
-                let r = entrada(
-                    ui,
-                    icone_da_area(area),
-                    rotulo_da_area(area),
-                    ativo_de(&d),
-                    |ui| {
-                        if let Some(n) = n {
-                            ui.label(
-                                RichText::new(formato::inteiro(n))
-                                    .size(12.0)
-                                    .color(p.tinta_suave),
-                            );
-                        }
-                    },
-                    None,
-                );
-                if r.clicked() {
-                    pedidos.push(Pedido::Abrir(d));
-                }
-            }
-
-            cabecalho(ui, "Fontes", None);
-            futuras(ui, &["conexoes", "alertas", "roteiros"], pedidos);
-            cabecalho(ui, "Estação", Some(2));
-            real(ui, Area::Sincronizacao, pedidos);
-            cabecalho(ui, "Análise", None);
-            futuras(ui, &["perguntar", "pontos", "destinatarios"], pedidos);
-            ui.add_space(8.0);
-        });
-}
-
 #[cfg(test)]
 mod testes {
     use super::*;
+    use crate::icones;
 
     #[test]
     fn todo_tipo_tem_uma_area() {

@@ -12,8 +12,6 @@ use sbf_planejamento::{
     Resumo, Saldo, Sentido,
 };
 
-use serde::{Deserialize, Serialize};
-
 use crate::formato;
 
 /// Quantos meses para trás a navegação deixa ir (conferir o que passou).
@@ -23,21 +21,6 @@ pub const MESES_PARA_FRENTE: i32 = HORIZONTE_MESES as i32 - 1;
 
 /// Quantas próximas ocorrências a aba mostra de início, e quantas "Mostrar mais" soma.
 pub const PROXIMAS_DE_INICIO: u16 = 24;
-
-const MESES: [&str; 12] = [
-    "janeiro",
-    "fevereiro",
-    "março",
-    "abril",
-    "maio",
-    "junho",
-    "julho",
-    "agosto",
-    "setembro",
-    "outubro",
-    "novembro",
-    "dezembro",
-];
 
 /// `2026-11` → `11/2026`.
 pub fn competencia_texto(c: Competencia) -> String {
@@ -54,49 +37,23 @@ fn dia_mes(d: Data) -> String {
     format!("{:02}/{:02}", d.dia, d.mes)
 }
 
-/// `novembro de 2026`.
-pub fn mes_por_extenso(c: Competencia) -> String {
-    format!(
-        "{} de {}",
-        MESES[usize::from(c.mes.clamp(1, 12)) - 1],
-        c.ano
-    )
-}
-
 // ---------------------------------------------------------------------------------------
 // Navegação de período
 // ---------------------------------------------------------------------------------------
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ModoDoPeriodo {
-    /// O ciclo 20–19 (a aba do mês na planilha). Padrão (D9).
-    #[default]
-    Ciclo,
-    MesCivil,
-}
-
-impl ModoDoPeriodo {
-    pub fn rotulo(self) -> &'static str {
-        match self {
-            ModoDoPeriodo::Ciclo => "Ciclo 20–19",
-            ModoDoPeriodo::MesCivil => "Mês civil",
-        }
-    }
-}
-
-/// Onde o controle está no tempo. A âncora é a competência em que o período **começa**: o
-/// ciclo `2026-11` vai de 20/11/2026 a 19/12/2026; o mês civil `2026-11` é o mês inteiro.
+/// O ciclo que se vê (não há mês civil): a âncora é o mês em que ele começa.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Navegador {
-    pub modo: ModoDoPeriodo,
     ancora: Competencia,
     hoje: Data,
 }
 
 impl Navegador {
     pub fn novo(hoje: Data) -> Self {
-        Self::no_modo(ModoDoPeriodo::Ciclo, hoje)
+        Navegador {
+            ancora: Self::base(hoje),
+            hoje,
+        }
     }
 
     /// Para abrir a tela: o ciclo de hoje, ou o seguinte nos últimos 5 dias dele (o do
@@ -109,31 +66,18 @@ impl Navegador {
         n
     }
 
-    fn no_modo(modo: ModoDoPeriodo, hoje: Data) -> Self {
-        Navegador {
-            modo,
-            ancora: Self::base(modo, hoje),
-            hoje,
-        }
-    }
-
-    /// A competência do período que contém `hoje`.
-    fn base(modo: ModoDoPeriodo, hoje: Data) -> Competencia {
-        match modo {
-            ModoDoPeriodo::Ciclo => {
-                Competencia::de_data(Ciclo::da_data(hoje, DiaDeCorte::PADRAO).inicio)
-            }
-            ModoDoPeriodo::MesCivil => Competencia::de_data(hoje),
-        }
+    /// A competência do ciclo que contém `hoje`.
+    fn base(hoje: Data) -> Competencia {
+        Competencia::de_data(Ciclo::da_data(hoje, DiaDeCorte::PADRAO).inicio)
     }
 
     pub fn hoje(&self) -> Data {
         self.hoje
     }
 
-    /// Quantos meses a âncora está do período de hoje (negativo = passado).
+    /// Quantos meses a âncora está do ciclo de hoje (negativo = passado).
     pub fn deslocamento(&self) -> i32 {
-        Self::base(self.modo, self.hoje).meses_ate(self.ancora)
+        Self::base(self.hoje).meses_ate(self.ancora)
     }
 
     pub fn ancora(&self) -> Competencia {
@@ -142,7 +86,7 @@ impl Navegador {
 
     /// O primeiro e o último mês que a navegação alcança.
     pub fn limites(&self) -> (Competencia, Competencia) {
-        let b = Self::base(self.modo, self.hoje);
+        let b = Self::base(self.hoje);
         (
             b.somar_meses(-MESES_PARA_TRAS),
             b.somar_meses(MESES_PARA_FRENTE),
@@ -150,14 +94,11 @@ impl Navegador {
     }
 
     pub fn periodo(&self) -> Periodo {
-        match self.modo {
-            ModoDoPeriodo::Ciclo => Periodo::Ciclo(Ciclo::do_mes(
-                self.ancora.ano,
-                self.ancora.mes,
-                DiaDeCorte::PADRAO,
-            )),
-            ModoDoPeriodo::MesCivil => Periodo::MesCivil(self.ancora),
-        }
+        Periodo::Ciclo(Ciclo::do_mes(
+            self.ancora.ano,
+            self.ancora.mes,
+            DiaDeCorte::PADRAO,
+        ))
     }
 
     pub fn pode_anterior(&self) -> bool {
@@ -168,7 +109,7 @@ impl Navegador {
         self.deslocamento() < MESES_PARA_FRENTE
     }
 
-    /// Volta um período. Devolve `false` (e não muda) no limite.
+    /// Volta um ciclo. Devolve `false` (e não muda) no limite.
     pub fn anterior(&mut self) -> bool {
         if !self.pode_anterior() {
             return false;
@@ -177,7 +118,7 @@ impl Navegador {
         true
     }
 
-    /// Avança um período. Devolve `false` (e não muda) no limite dos 360 meses.
+    /// Avança um ciclo. Devolve `false` (e não muda) no limite dos 360 meses.
     pub fn proximo(&mut self) -> bool {
         if !self.pode_proximo() {
             return false;
@@ -186,9 +127,9 @@ impl Navegador {
         true
     }
 
-    /// "Hoje": o período que contém a data de hoje.
+    /// "Hoje": o ciclo que contém a data de hoje.
     pub fn ir_para_hoje(&mut self) {
-        self.ancora = Self::base(self.modo, self.hoje);
+        self.ancora = Self::base(self.hoje);
     }
 
     /// "Ir para...": qualquer mês dos próximos 360 (e os 24 anteriores).
@@ -205,40 +146,9 @@ impl Navegador {
         Ok(())
     }
 
-    /// Troca ciclo × mês civil mantendo o período que cobre o meio do atual.
-    pub fn trocar_modo(&mut self, modo: ModoDoPeriodo) {
-        if modo == self.modo {
-            return;
-        }
-        let p = self.periodo();
-        let meio = p.inicio().somar_dias(p.inicio().dias_ate(p.fim()) / 2);
-        self.modo = modo;
-        let alvo = match modo {
-            ModoDoPeriodo::Ciclo => {
-                Competencia::de_data(Ciclo::da_data(meio, DiaDeCorte::PADRAO).inicio)
-            }
-            ModoDoPeriodo::MesCivil => Competencia::de_data(meio),
-        };
-        let (a, b) = self.limites();
-        self.ancora = alvo.clamp(a, b);
-    }
-
-    /// A data de hoje mudou (virou o dia): o período escolhido fica onde está.
+    /// A data de hoje mudou (virou o dia): o ciclo escolhido fica onde está.
     pub fn atualizar_hoje(&mut self, hoje: Data) {
         self.hoje = hoje;
-    }
-
-    /// O texto do período: `Ciclo 20/11/2026 a 19/12/2026` ou `novembro de 2026`.
-    pub fn rotulo(&self) -> String {
-        match self.periodo() {
-            Periodo::Ciclo(c) => format!("Ciclo {} a {}", data_texto(c.inicio), data_texto(c.fim)),
-            Periodo::MesCivil(m) => mes_por_extenso(m),
-        }
-    }
-
-    /// O período começa depois de hoje: o que se vê é projeção.
-    pub fn e_projecao(&self) -> bool {
-        self.periodo().inicio() > self.hoje
     }
 
     pub fn contem_hoje(&self) -> bool {
@@ -1728,6 +1638,14 @@ pub fn descrever(alteracao: &Alteracao, nome: &dyn Fn(&str) -> String) -> String
         ),
         Alteracao::VincularDocumento { nome: doc, .. } => format!("Vincular o documento {doc}."),
         Alteracao::DesvincularDocumento { .. } => "Desvincular um documento.".to_owned(),
+        Alteracao::DefinirVigias {
+            recorrente, desde, ..
+        } => format!(
+            "Definir os vigias de \u{201c}{}\u{201d} a partir de {}.",
+            nome(recorrente),
+            competencia_texto(*desde)
+        ),
+        Alteracao::RecusarNoVigia { .. } => "Recusar o que um vigia perguntou.".to_owned(),
         Alteracao::MapearConta {
             codigo,
             conta_do_extrato: Some(c),
@@ -1964,18 +1882,15 @@ mod testes {
     #[test]
     fn abre_no_ciclo_que_contem_hoje() {
         let n = Navegador::novo(hoje());
-        assert_eq!(n.modo, ModoDoPeriodo::Ciclo);
         assert!(n.contem_hoje());
-        assert!(!n.e_projecao());
-        assert_eq!(n.rotulo(), "Ciclo 20/10/2026 a 19/11/2026");
+        assert_eq!(n.ancora(), Competencia { ano: 2026, mes: 10 });
     }
 
     #[test]
     fn anterior_proximo_e_hoje() {
         let mut n = Navegador::novo(hoje());
         assert!(n.proximo());
-        assert_eq!(n.rotulo(), "Ciclo 20/11/2026 a 19/12/2026");
-        assert!(n.e_projecao());
+        assert_eq!(n.ancora(), Competencia { ano: 2026, mes: 11 });
         assert!(n.anterior() && n.anterior());
         assert_eq!(n.deslocamento(), -1);
         n.ir_para_hoje();
@@ -2002,27 +1917,13 @@ mod testes {
     #[test]
     fn ir_para_aceita_o_horizonte_e_recusa_o_resto() {
         let mut n = Navegador::novo(hoje());
-        n.trocar_modo(ModoDoPeriodo::MesCivil);
-        let h = Competencia::de_data(hoje());
+        let h = n.ancora();
         assert!(n.ir_para(Competencia { ano: 2050, mes: 1 }).is_ok());
-        assert_eq!(n.rotulo(), "janeiro de 2050");
-        assert!(n.e_projecao());
         assert!(n.ir_para(h.somar_meses(359)).is_ok());
         let e = n.ir_para(h.somar_meses(360)).unwrap_err();
         assert!(e.contains("Escolha um mês entre"));
         assert_eq!(n.ancora(), h.somar_meses(359), "não mudou ao recusar");
         assert!(n.ir_para(h.somar_meses(-25)).is_err());
-    }
-
-    #[test]
-    fn trocar_o_modo_mantem_o_periodo_que_cobre_o_meio() {
-        let mut n = Navegador::novo(hoje());
-        // Ciclo 20/10 a 19/11: o meio cai em outubro/novembro; o mês civil que contém hoje.
-        n.trocar_modo(ModoDoPeriodo::MesCivil);
-        assert!(n.contem_hoje());
-        n.trocar_modo(ModoDoPeriodo::Ciclo);
-        assert!(n.contem_hoje());
-        assert_eq!(n.deslocamento(), 0);
     }
 
     #[test]
@@ -2318,19 +2219,6 @@ mod testes {
         assert!(!saldo_desatualizado(&s("2026-11-15T23:00:00Z"), hoje()));
         assert!(saldo_desatualizado(&s("2026-11-14T23:00:00Z"), hoje()));
         assert!(saldo_desatualizado(&s("lixo"), hoje()));
-    }
-
-    #[test]
-    fn mes_futuro_distante_e_projecao() {
-        let mut n = Navegador::novo(hoje());
-        n.trocar_modo(ModoDoPeriodo::MesCivil);
-        n.ir_para(Competencia { ano: 2050, mes: 1 }).unwrap();
-        let c = controle_do(&n);
-        assert!(n.e_projecao());
-        let (rotulo, _) = origem(&c.linhas[0], true);
-        assert_eq!(rotulo, "Projeção");
-        let (rotulo, _) = origem(&c.linhas[0], false);
-        assert_ne!(rotulo, "Projeção");
     }
 
     #[test]

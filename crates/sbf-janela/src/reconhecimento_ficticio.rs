@@ -220,6 +220,7 @@ fn sugestoes_do_pix(rec: &sbf_regras::Reconhecimento) -> Vec<Sugestao> {
             tipo: "debito".to_owned(),
             contraparte: None,
             contraparte_doc: None,
+            cnpj_do_comerciante: None,
         },
         alvo: Some(ocorrencia_do_mes(
             "rec_energia",

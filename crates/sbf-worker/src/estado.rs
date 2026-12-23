@@ -3,6 +3,7 @@
 //! e renomeação): a janela nunca lê um arquivo pela metade. Só números, instantes e rótulos
 //! fixos; nada de conteúdo.
 
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +31,89 @@ pub struct UltimaColeta {
     pub origem: String,
     /// Quantas origens novas.
     pub novos: u64,
+}
+
+/// O estado de uma fonte (`pluggy`, `pluggy:<conta>`, `gmail:<id>`, `telegram`, `celular`,
+/// `nuvem`). Instantes em segundos unix.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EstadoDaFonte {
+    /// A última coleta que deu certo.
+    pub ultima_boa: Option<i64>,
+    /// Até quando os dados da fonte valem. Para a Pluggy é o `lastUpdatedAt` da conexão: a API
+    /// responde bem com o banco parado há dias.
+    pub dado_ate: Option<i64>,
+    /// A categoria da última falha (`externo`, `autorizacao`...), limpa no sucesso.
+    pub ultimo_erro: Option<String>,
+    /// Falhas desde o último sucesso.
+    pub falhas_seguidas: u32,
+}
+
+/// O estado dos vigias guardado em `worker-estado.json` na pasta de dados.
+#[must_use]
+pub fn vigias(pasta: &Path) -> Option<EstadoDosVigias> {
+    EstadoDoWorker::ler(&pasta.join("worker-estado.json")).and_then(|e| e.vigias)
+}
+
+/// O estado das fontes guardado em `worker-estado.json` na pasta de dados (vazio sem arquivo).
+#[must_use]
+pub fn fontes(pasta: &Path) -> BTreeMap<String, EstadoDaFonte> {
+    EstadoDoWorker::ler(&pasta.join("worker-estado.json"))
+        .map(|e| e.fontes)
+        .unwrap_or_default()
+}
+
+/// O arquivo de pedido que o laço observa.
+const PEDIDO_DE_COLETA: &str = "coletar-agora";
+
+/// Pede ao worker que está rodando que colete as fontes já ("Coletar agora"). O laço consome o
+/// pedido na volta seguinte (cerca de 1 s).
+///
+/// # Errors
+/// Falha de disco.
+pub fn pedir_coleta(pasta: &Path) -> Resultado<()> {
+    escrever_atomico(&pasta.join(PEDIDO_DE_COLETA), b"")
+}
+
+/// Há pedido de coleta? Se há, apaga e devolve `true`.
+pub(crate) fn consumir_pedido(pasta: &Path) -> bool {
+    std::fs::remove_file(pasta.join(PEDIDO_DE_COLETA)).is_ok()
+}
+
+/// Apaga os temporários de escritas do estado que não terminaram (processo morto no meio). Só
+/// quem detém a trava do worker chama.
+pub(crate) fn limpar_temporarios(estado: &Path) {
+    let (Some(pasta), Some(nome)) = (estado.parent(), estado.file_name()) else {
+        return;
+    };
+    let prefixo = format!("{}.tmp", nome.to_string_lossy());
+    let Ok(entradas) = std::fs::read_dir(pasta) else {
+        return;
+    };
+    for e in entradas.filter_map(Result::ok) {
+        if e.file_name().to_string_lossy().starts_with(&prefixo) {
+            let _ = std::fs::remove_file(e.path());
+        }
+    }
+}
+
+/// O que os vigias acharam, para a janela dizer "desde ontem os vigias acharam…". Os nomes
+/// dos compromissos ficam só neste arquivo, local e 0600; nunca vão ao log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EstadoDosVigias {
+    /// A última rodada (segundos unix).
+    pub quando: u64,
+    /// Perguntas em aberto na última rodada.
+    pub perguntas: u32,
+    /// Quando foi a última rodada que achou algo; os três campos abaixo são dela.
+    pub achou_em: Option<u64>,
+    /// Ocorrências conciliadas.
+    pub conciliados: u32,
+    /// Documentos vinculados.
+    pub vinculados: u32,
+    /// Os compromissos que ganharam prova.
+    pub compromissos: Vec<String>,
 }
 
 /// O estado do worker.
@@ -64,6 +148,10 @@ pub struct EstadoDoWorker {
     pub gmail_contas_vencidas: u32,
     /// Falhas desde que subiu.
     pub falhas: u32,
+    /// A última rodada dos vigias (`None`: ainda não rodaram).
+    pub vigias: Option<EstadoDosVigias>,
+    /// O estado de cada fonte.
+    pub fontes: BTreeMap<String, EstadoDaFonte>,
     /// A ponte com o Chico Hub (`None`: o worker não a conhece, como num estado antigo).
     pub hub: Option<sbf_hub::EstadoDaPonte>,
 }
@@ -83,7 +171,7 @@ pub fn escrever_atomico(caminho: &Path, bytes: &[u8]) -> Resultado<()> {
         SEQUENCIA.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
     ));
     let tmp = std::path::PathBuf::from(tmp);
-    {
+    let escrita = (|| -> std::io::Result<()> {
         let mut o = std::fs::OpenOptions::new();
         o.write(true).create(true).truncate(true);
         #[cfg(unix)]
@@ -94,9 +182,13 @@ pub fn escrever_atomico(caminho: &Path, bytes: &[u8]) -> Resultado<()> {
         let mut f = o.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
+        std::fs::rename(&tmp, caminho)
+    })();
+    if escrita.is_err() {
+        // Sem isto cada falha deixava um `.tmpPID-N` para trás.
+        let _ = std::fs::remove_file(&tmp);
     }
-    std::fs::rename(&tmp, caminho)?;
-    Ok(())
+    Ok(escrita?)
 }
 
 impl EstadoDoWorker {
@@ -202,6 +294,21 @@ mod testes {
             };
             assert!(!morto.rodando(agora()));
         }
+    }
+
+    #[test]
+    fn escrita_que_falha_nao_deixa_temporario_e_a_limpeza_pega_os_velhos() {
+        let d = tempfile::tempdir().unwrap();
+        // O destino é uma pasta não vazia: a renomeação falha.
+        let destino = d.path().join("worker-estado.json");
+        std::fs::create_dir_all(destino.join("x")).unwrap();
+        assert!(escrever_atomico(&destino, b"{}").is_err());
+        assert_eq!(std::fs::read_dir(d.path()).unwrap().count(), 1);
+        std::fs::write(d.path().join("worker-estado.json.tmp123-4"), "x").unwrap();
+        std::fs::write(d.path().join("worker.json"), "{}").unwrap();
+        limpar_temporarios(&destino);
+        assert!(!d.path().join("worker-estado.json.tmp123-4").exists());
+        assert!(d.path().join("worker.json").exists());
     }
 
     #[test]

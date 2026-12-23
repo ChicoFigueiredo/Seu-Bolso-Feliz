@@ -360,6 +360,8 @@ impl Janela {
         };
         let sha = r.sha256.clone();
         self.caixa_de_entrada.reconhecendo = None;
+        // O que foi reconhecido pode mudar quem está sem dono.
+        self.controle.recarregar();
         match resposta {
             Ok(resultado) => {
                 // O dock só troca de cartão se a linha ainda é a escolhida.
@@ -493,7 +495,7 @@ impl Janela {
         let atual = self.navegacao.atual();
         if !matches!(
             atual,
-            Destino::AreaFutura("caixa") | Destino::Area(Area::ATriar)
+            Destino::AreaFutura("caixa" | crate::sem_dono_ui::ROTA) | Destino::Area(Area::ATriar)
         ) {
             return None;
         }

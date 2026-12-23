@@ -565,6 +565,7 @@ fn movimento_pix() -> sbf_planejamento::MovimentoDoExtrato {
         tipo: "debito".into(),
         contraparte: None,
         contraparte_doc: None,
+        cnpj_do_comerciante: None,
     }
 }
 

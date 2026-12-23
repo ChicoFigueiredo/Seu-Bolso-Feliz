@@ -11,7 +11,7 @@
 //! 5. **Gmail**: a cada `gmail_minutos` (padrão 30; `0` desliga), se o coletor foi ligado (o
 //!    `sbf` só liga quando as credenciais OAuth estão no ambiente): anexos para
 //!    `<cofre>/entrada/gmail/` e reconhecimento com as regras;
-//!    **Telegram**: as conversas seguidas (`telegram.json`), a cada `telegram_minutos` (15);
+//!    **Telegram**: as conversas seguidas (`telegram.json`), a cada `telegram_minutos` (15); a **Pluggy** (`pluggy.json`), a cada `pluggy_minutos` (180);
 //! 6. **Roteiros**: se há `roteiros.sqlite`, de 5 em 5 minutos executa os roteiros agendados
 //!    que já passaram do intervalo (spec 10, C1);
 //! 7. **Triagem**: um pequeno lote do agente, no horário configurado.
@@ -31,7 +31,7 @@
 //! o laço ser testável sem rclone nem `claude`. O estado vai para `worker-estado.json` a cada
 //! passo em que algo muda e, no mínimo, a cada 10 s.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -47,7 +47,7 @@ use sbf_hub::{
 };
 
 use crate::config::{Config, hora_local};
-use crate::estado::{EstadoDoWorker, UltimaColeta, agora};
+use crate::estado::{EstadoDaFonte, EstadoDoWorker, UltimaColeta, agora};
 use crate::registro::{Evento, Falha, Registro};
 use crate::{Resultado, banco};
 
@@ -178,11 +178,17 @@ pub trait ColetorDeGmail {
     /// A categoria da falha (a mensagem não sai do coletor).
     fn coletar(&mut self, cancelar: &AtomicBool) -> Result<ResumoDoGmail, Falha>;
 
-    /// Depois de [`Falha::Autorizacao`] o worker para de chamar [`Self::coletar`] e só
-    /// pergunta isto (barato, sem rede): `true` quando a pessoa entrou de novo e vale tentar.
-    /// O padrão é `true` (sem suspensão que dependa de login).
-    fn pode_tentar_de_novo(&mut self) -> bool {
-        true
+    /// Uma marca das credenciais em uso (uma impressão, nunca o segredo; barata, sem rede).
+    /// Depois de [`Falha::Autorizacao`] o worker só chama [`Self::coletar`] de novo quando a
+    /// marca muda, isto é, quando a pessoa entrou outra vez.
+    fn marca_da_credencial(&mut self) -> String {
+        String::new()
+    }
+
+    /// Como foi cada conta na última [`Self::coletar`] (id e a falha, se houve), para o estado
+    /// das fontes. O padrão é nada.
+    fn contas_do_ultimo(&mut self) -> Vec<(String, Option<Falha>)> {
+        Vec::new()
     }
 
     /// Os ids das contas com a autorização vencida agora (lê só o chaveiro; sem rede). O worker
@@ -201,6 +207,35 @@ pub struct ResumoDoTelegram {
     pub novos: usize,
 }
 
+/// O que uma coleta da Pluggy trouxe.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumoDaPluggy {
+    /// Transações lidas.
+    pub transacoes: u64,
+    /// Registros novos.
+    pub novas: u64,
+    /// Faturas de cartão.
+    pub faturas: u64,
+    /// Alguma conexão falhou: o que veio foi gravado.
+    pub parcial: bool,
+    /// Cada conta (nome de exibição) e até quando o banco a atualizou.
+    pub contas: Vec<(String, Option<i64>)>,
+}
+
+/// A coleta da Pluggy (só leitura).
+pub trait ColetorDePluggy {
+    /// Coleta todas as conexões. `None`: não há conexão configurada.
+    ///
+    /// # Errors
+    /// A classe da falha.
+    fn coletar(&mut self, cancelar: &AtomicBool) -> Result<Option<ResumoDaPluggy>, Falha>;
+
+    /// Muda quando a credencial muda (e não a revela).
+    fn marca_da_credencial(&mut self) -> String {
+        String::new()
+    }
+}
+
 /// Uma coleta do Telegram (a real é `sbf_telegram::coleta`, montada no `sbf`).
 pub trait ColetorDeTelegram {
     /// Coleta as conversas seguidas. Sem sessão guardada ou sem conversa seguida, é um `Ok`
@@ -209,6 +244,11 @@ pub trait ColetorDeTelegram {
     /// # Errors
     /// A categoria da falha (a mensagem não sai do coletor).
     fn coletar(&mut self, cancelar: &AtomicBool) -> Result<ResumoDoTelegram, Falha>;
+
+    /// Como em [`ColetorDeGmail::marca_da_credencial`].
+    fn marca_da_credencial(&mut self) -> String {
+        String::new()
+    }
 }
 
 /// O que uma coleta de nuvem fez.
@@ -429,6 +469,34 @@ pub const INTERVALO_DOS_PONTOS: u64 = 6 * 3600;
 /// [`crate::estado::VALIDADE_S`].
 pub const BATIMENTO_DO_ESTADO: u64 = 10;
 
+/// O que uma rodada dos vigias fez.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumoDosVigias {
+    /// Ocorrências conciliadas.
+    pub conciliados: usize,
+    /// Documentos vinculados.
+    pub vinculados: usize,
+    /// Os compromissos que ganharam prova, sem repetir.
+    pub compromissos: Vec<String>,
+    /// Perguntas em aberto.
+    pub perguntas: usize,
+    /// Ligações que não puderam ser gravadas.
+    pub falhas: usize,
+}
+
+/// A rodada dos vigias (spec 19 §3.4). `None`: não há onde rodar (sem planejamento, ou numa
+/// versão anterior à dos vigias).
+pub trait RodadaDosVigias {
+    /// Uma rodada.
+    ///
+    /// # Errors
+    /// A categoria da falha.
+    fn rodar(&mut self) -> Result<Option<ResumoDosVigias>, Falha>;
+}
+
+/// De quanto em quanto tempo os vigias rodam sem novidade, em segundos.
+pub const INTERVALO_DOS_VIGIAS: u64 = 3600;
+
 /// O que o `sbf` entrega ao worker para a ponte com o Hub subir: a credencial M2M (do
 /// Chaveiro), o plano do controle mensal (o adaptador sobre o `sbf-planejamento`) e, para o
 /// comprovante compartilhado pelo celular, o recebedor que grava no cofre. A credencial e o plano
@@ -455,6 +523,28 @@ impl std::fmt::Debug for PreparoDoHub {
     }
 }
 
+/// O recuo de uma fonte que falhou.
+#[derive(Debug, Default)]
+struct Recuo {
+    /// Falhas seguidas que não são de autorização.
+    falhas: u32,
+    /// A marca da credencial recusada: enquanto for a atual, a fonte fica suspensa.
+    suspensa: Option<String>,
+}
+
+/// O maior recuo entre tentativas, em segundos (nunca menor que o próprio intervalo).
+pub const TETO_DO_RECUO_S: u64 = 6 * 3600;
+/// Quanto esperar para olhar de novo se a credencial recusada mudou (sem rede).
+const ESPERA_DA_SUSPENSAO_S: u64 = 60;
+
+/// A espera depois da falha número `n` (a partir de 1): 1, 2, 4... intervalos, até o teto.
+fn espera_apos_falha(intervalo_s: u64, n: u32) -> u64 {
+    let fator = 1u64 << n.saturating_sub(1).min(20);
+    intervalo_s
+        .saturating_mul(fator)
+        .min(TETO_DO_RECUO_S.max(intervalo_s))
+}
+
 /// O worker.
 pub struct Worker {
     dados: Dados,
@@ -470,6 +560,10 @@ pub struct Worker {
     leitor: Option<Box<dyn LeitorDeImagens>>,
     passada: Option<Box<dyn PassadaDePadroes>>,
     reconhecedor_de_pastas: Option<Box<dyn ReconhecedorDePastas>>,
+    rodada_dos_vigias: Option<Box<dyn RodadaDosVigias>>,
+    /// Chegou coisa nova desde a última rodada.
+    novidade_para_os_vigias: bool,
+    proximos_vigias: u64,
     registro: Registro,
     /// A ponte com o Chico Hub (estado observável e eventos) e o que ela precisa para subir.
     ponte: Ponte,
@@ -485,11 +579,13 @@ pub struct Worker {
     proxima_nuvem: u64,
     proxima_mensageiros: u64,
     proxima_gmail: u64,
-    /// Todas as contas de e-mail venceram (`Autorizacao`): não coleta até `pode_tentar_de_novo`.
-    gmail_suspenso: bool,
+    /// O recuo de cada fonte, por id (`gmail`, `telegram`, `nuvem`...).
+    recuos: HashMap<&'static str, Recuo>,
     /// As contas de e-mail com autorização vencida já registradas no log.
     gmail_vencidas: std::collections::HashSet<String>,
     proxima_telegram: u64,
+    pluggy: Option<Box<dyn ColetorDePluggy>>,
+    proxima_pluggy: u64,
     proxima_roteiros: u64,
     proxima_triagem: u64,
     proximo_indice: u64,
@@ -544,7 +640,13 @@ impl Worker {
             }
         };
         let agora_ = agora();
+        crate::estado::limpar_temporarios(&dados.estado());
+        // As fontes valem entre uma subida e outra do worker.
+        let fontes = crate::estado::fontes(&dados.pasta);
+        let vigias = crate::estado::vigias(&dados.pasta);
         let estado = EstadoDoWorker {
+            fontes,
+            vigias,
             pid: std::process::id(),
             versao: env!("CARGO_PKG_VERSION").to_owned(),
             iniciado_em: agora_,
@@ -566,6 +668,9 @@ impl Worker {
             leitor: None,
             passada: None,
             reconhecedor_de_pastas: None,
+            rodada_dos_vigias: None,
+            novidade_para_os_vigias: false,
+            proximos_vigias: agora_,
             registro,
             ponte: Ponte::nova(),
             hub: None,
@@ -579,9 +684,11 @@ impl Worker {
             proxima_nuvem: agora_,
             proxima_mensageiros: agora_,
             proxima_gmail: agora_,
-            gmail_suspenso: false,
+            recuos: HashMap::new(),
             gmail_vencidas: std::collections::HashSet::new(),
             proxima_telegram: agora_,
+            pluggy: None,
+            proxima_pluggy: agora_,
             proxima_roteiros: agora_,
             proxima_triagem: agora_,
             proximo_indice: agora_,
@@ -629,6 +736,13 @@ impl Worker {
         self
     }
 
+    /// Liga a coleta da Pluggy, de `pluggy_minutos` em `pluggy_minutos`.
+    #[must_use]
+    pub fn com_pluggy(mut self, coletor: Box<dyn ColetorDePluggy>) -> Self {
+        self.pluggy = Some(coletor);
+        self
+    }
+
     /// Liga a execução dos roteiros agendados (sem mudar a assinatura de [`Worker::novo`]).
     #[must_use]
     pub fn com_roteiros(mut self, coletor: Box<dyn ColetorDeRoteiros>) -> Self {
@@ -661,6 +775,14 @@ impl Worker {
     #[must_use]
     pub fn com_reconhecimento_das_pastas(mut self, r: Box<dyn ReconhecedorDePastas>) -> Self {
         self.reconhecedor_de_pastas = Some(r);
+        self
+    }
+
+    /// Liga os vigias: rodam depois de coleta ou reconhecimento com novidade, e de hora em
+    /// hora.
+    #[must_use]
+    pub fn com_vigias(mut self, rodada: Box<dyn RodadaDosVigias>) -> Self {
+        self.rodada_dos_vigias = Some(rodada);
         self
     }
 
@@ -776,6 +898,7 @@ impl Worker {
             }
             match r.reconhecer(a, cancelar) {
                 Ok(()) => {
+                    self.novidade_para_os_vigias = true;
                     let v = r.vinculos_do_ultimo();
                     vinculados += v.novos;
                     if let Some(f) = v.falha {
@@ -820,6 +943,7 @@ impl Worker {
 
     fn coletou(&mut self, origem: &str, novos: u64, agora_: u64) {
         if novos > 0 {
+            self.novidade_para_os_vigias = true;
             self.estado.ultima_coleta = Some(UltimaColeta {
                 quando: agora_,
                 origem: origem.to_owned(),
@@ -827,6 +951,94 @@ impl Worker {
             });
             self.sujo = true;
         }
+    }
+
+    /// "Coletar agora": as fontes ficam na hora. O recuo de falhas passageiras é esquecido; a
+    /// suspensão por autorização continua (com a mesma credencial só falharia de novo).
+    pub fn adiantar_fontes(&mut self, agora_: u64) {
+        for r in self.recuos.values_mut() {
+            r.falhas = 0;
+        }
+        self.proxima_nuvem = agora_;
+        self.proxima_mensageiros = agora_;
+        self.proxima_gmail = agora_;
+        self.proxima_telegram = agora_;
+        self.proxima_pluggy = agora_;
+        self.proxima_reconciliacao = agora_;
+    }
+
+    /// Coleta todas as fontes uma vez, agora, e grava o estado. É o "Coletar agora" de quando
+    /// não há worker rodando (com um rodando, use [`crate::estado::pedir_coleta`]). Não roda
+    /// triagem, índice nem leitura de imagens.
+    pub fn coletar_tudo(&mut self, agora_: u64, cancelar: &AtomicBool) {
+        self.adiantar_fontes(agora_);
+        self.passo_das_fontes(agora_, cancelar);
+        self.passo_dos_vigias(agora_, cancelar);
+        self.gravar_estado();
+    }
+
+    /// A fonte pode ser chamada agora? Suspensa por autorização, só quando a `marca` muda (e
+    /// então a suspensão sai).
+    fn liberada(&mut self, id: &'static str, marca: &str) -> bool {
+        let r = self.recuos.entry(id).or_default();
+        match &r.suspensa {
+            Some(recusada) if recusada == marca => false,
+            _ => {
+                r.suspensa = None;
+                true
+            }
+        }
+    }
+
+    /// A próxima tentativa depois de um sucesso: o intervalo normal.
+    fn deu_certo(&mut self, id: &'static str, agora_: u64, intervalo_s: u64) -> u64 {
+        self.recuos.entry(id).or_default().falhas = 0;
+        agora_ + intervalo_s
+    }
+
+    /// A próxima tentativa depois de uma falha: autorização suspende (e olha a marca de minuto
+    /// em minuto), o resto recua.
+    fn recuar(
+        &mut self,
+        id: &'static str,
+        falha: Falha,
+        marca: String,
+        agora_: u64,
+        intervalo_s: u64,
+    ) -> u64 {
+        let r = self.recuos.entry(id).or_default();
+        if falha == Falha::Autorizacao {
+            r.suspensa = Some(marca);
+            agora_ + ESPERA_DA_SUSPENSAO_S
+        } else {
+            r.falhas += 1;
+            agora_ + espera_apos_falha(intervalo_s, r.falhas)
+        }
+    }
+
+    /// Anota o estado de uma fonte depois de uma tentativa (`falha: None` é sucesso).
+    fn anotar_fonte(&mut self, id: &str, falha: Option<Falha>, agora_: u64, dado_ate: Option<i64>) {
+        let agora_ = i64::try_from(agora_).unwrap_or(i64::MAX);
+        let f: &mut EstadoDaFonte = self.estado.fontes.entry(id.to_owned()).or_default();
+        match falha {
+            None => {
+                f.ultima_boa = Some(agora_);
+                f.dado_ate = dado_ate.or(Some(agora_));
+                f.ultimo_erro = None;
+                f.falhas_seguidas = 0;
+            }
+            Some(e) => {
+                f.ultimo_erro = Some(e.to_string());
+                f.falhas_seguidas = f.falhas_seguidas.saturating_add(1);
+            }
+        }
+        self.sujo = true;
+    }
+
+    /// O estado de cada fonte, como vai para o arquivo.
+    #[must_use]
+    pub fn fontes(&self) -> &BTreeMap<String, EstadoDaFonte> {
+        &self.estado.fontes
     }
 
     /// Varredura incremental de todas as pastas configuradas.
@@ -862,19 +1074,24 @@ impl Worker {
                         erros: c.erros,
                     });
                     self.coletou("pastas", c.novos, agora_);
+                    if p.fonte == "celular" {
+                        self.anotar_fonte("celular", None, agora_, None);
+                    }
                     self.reconhecer_os_pendentes(&p.fonte, cancelar);
                 }
-                Err(_) => self.falhou("reconciliacao", Falha::Banco),
+                Err(_) => {
+                    if p.fonte == "celular" {
+                        self.anotar_fonte("celular", Some(Falha::Disco), agora_, None);
+                    }
+                    self.falhou("reconciliacao", Falha::Banco);
+                }
             }
         }
     }
 
-    /// Um passo do laço. `espera` é quanto o vigia pode esperar por avisos (faz de "sono").
-    pub fn passo(&mut self, agora_: u64, espera: Duration, cancelar: &AtomicBool) {
-        self.passo_do_vigia(espera, agora_);
-        if cancelar.load(Ordering::Relaxed) {
-            return;
-        }
+    /// As fontes que já venceram o intervalo: pastas, nuvem, mensageiros, e-mail, Telegram e
+    /// Pluggy.
+    fn passo_das_fontes(&mut self, agora_: u64, cancelar: &AtomicBool) {
         if agora_ >= self.proxima_reconciliacao {
             self.proxima_reconciliacao = agora_ + self.config.reconciliar_minutos.max(1) * 60;
             if !self.config.pastas.is_empty() {
@@ -887,7 +1104,6 @@ impl Worker {
             self.sujo = true;
         }
         if nuvem_ligada && agora_ >= self.proxima_nuvem {
-            self.proxima_nuvem = agora_ + self.config.nuvem_minutos.max(1) * 60;
             self.passo_da_nuvem(cancelar, agora_);
         }
         let mensageiros = mensageiros_ligados(&self.dados);
@@ -914,9 +1130,27 @@ impl Worker {
             && agora_ >= self.proxima_telegram
             && !cancelar.load(Ordering::Relaxed)
         {
-            self.proxima_telegram = agora_ + self.config.telegram_minutos * 60;
             self.passo_do_telegram(cancelar, agora_);
         }
+        if self.config.pluggy_minutos > 0
+            && self.pluggy.is_some()
+            && agora_ >= self.proxima_pluggy
+            && !cancelar.load(Ordering::Relaxed)
+        {
+            self.passo_da_pluggy(cancelar, agora_);
+        }
+    }
+
+    /// Um passo do laço. `espera` é quanto o vigia pode esperar por avisos (faz de "sono").
+    pub fn passo(&mut self, agora_: u64, espera: Duration, cancelar: &AtomicBool) {
+        self.passo_do_vigia(espera, agora_);
+        if cancelar.load(Ordering::Relaxed) {
+            return;
+        }
+        if crate::estado::consumir_pedido(&self.dados.pasta) {
+            self.adiantar_fontes(agora_);
+        }
+        self.passo_das_fontes(agora_, cancelar);
         if self.dados.pasta.join("roteiros.sqlite").exists()
             && agora_ >= self.proxima_roteiros
             && !cancelar.load(Ordering::Relaxed)
@@ -950,9 +1184,53 @@ impl Worker {
             self.proximos_pontos = agora_ + INTERVALO_DOS_PONTOS;
             self.passo_dos_pontos();
         }
+        self.passo_dos_vigias(agora_, cancelar);
         self.sincronizar_a_ponte();
         if self.sujo || agora_.saturating_sub(self.gravado_em) >= 10 {
             self.gravar_estado();
+        }
+    }
+
+    fn passo_dos_vigias(&mut self, agora_: u64, cancelar: &AtomicBool) {
+        if cancelar.load(Ordering::Relaxed)
+            || !(self.novidade_para_os_vigias || agora_ >= self.proximos_vigias)
+        {
+            return;
+        }
+        let Some(mut v) = self.rodada_dos_vigias.take() else {
+            return;
+        };
+        self.novidade_para_os_vigias = false;
+        self.proximos_vigias = agora_ + INTERVALO_DOS_VIGIAS;
+        match v.rodar() {
+            Ok(Some(r)) => self.anotar_vigias(r, agora_),
+            Ok(None) => {}
+            Err(f) => self.falhou("vigias", f),
+        }
+        self.rodada_dos_vigias = Some(v);
+    }
+
+    fn anotar_vigias(&mut self, r: ResumoDosVigias, agora_: u64) {
+        let _ = self.registro.registrar(&Evento::Vigias {
+            conciliados: r.conciliados,
+            vinculados: r.vinculados,
+            perguntas: r.perguntas,
+            falhas: r.falhas,
+        });
+        let contagem = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let estado = self.estado.vigias.get_or_insert_default();
+        estado.quando = agora_;
+        estado.perguntas = contagem(r.perguntas);
+        // A rodada sem achado não apaga o da anterior.
+        if r.conciliados + r.vinculados > 0 {
+            estado.achou_em = Some(agora_);
+            estado.conciliados = contagem(r.conciliados);
+            estado.vinculados = contagem(r.vinculados);
+            estado.compromissos = r.compromissos;
+        }
+        self.sujo = true;
+        if r.falhas > 0 {
+            self.falhou("vigias", Falha::Banco);
         }
     }
 
@@ -1061,15 +1339,26 @@ impl Worker {
         let Some(mut n) = self.nuvem.take() else {
             return;
         };
+        let intervalo = self.config.nuvem_minutos.max(1) * 60;
         match n.coletar(cancelar) {
             Ok(r) => {
                 let _ = self.registro.registrar(&Evento::Nuvem {
                     listados: r.listados,
                     baixados: r.baixados,
                 });
+                self.proxima_nuvem = self.deu_certo("nuvem", agora_, intervalo);
+                self.anotar_fonte("nuvem", None, agora_, None);
                 self.coletou("nuvem", r.baixados as u64, agora_);
             }
-            Err(f) => self.falhou("nuvem", f),
+            Err(f) => {
+                self.proxima_nuvem = self.recuar("nuvem", f, String::new(), agora_, intervalo);
+                // A nuvem não tem credencial a observar: a suspensão vira recuo.
+                if let Some(r) = self.recuos.get_mut("nuvem") {
+                    r.suspensa = None;
+                }
+                self.anotar_fonte("nuvem", Some(f), agora_, None);
+                self.falhou("nuvem", f);
+            }
         }
         self.nuvem = Some(n);
     }
@@ -1091,48 +1380,57 @@ impl Worker {
         self.mensageiros = Some(m);
     }
 
-    /// Quanto esperar para olhar de novo se a pessoa entrou no Gmail (sem rede, só o chaveiro).
-    const ESPERA_DA_SUSPENSAO_S: u64 = 60;
-
     fn passo_do_gmail(&mut self, cancelar: &AtomicBool, agora_: u64) {
         let Some(mut g) = self.gmail.take() else {
             return;
         };
-        if self.gmail_suspenso {
-            if !g.pode_tentar_de_novo() {
-                // Continua vencido: nada de rede, só olha de novo daqui a pouco.
-                self.proxima_gmail = agora_ + Self::ESPERA_DA_SUSPENSAO_S;
-                self.gmail = Some(g);
-                return;
-            }
-            self.gmail_suspenso = false;
+        let marca = g.marca_da_credencial();
+        if !self.liberada("gmail", &marca) {
+            // Continua vencido: nada de rede nem de log, só olha de novo daqui a pouco.
+            self.proxima_gmail = agora_ + ESPERA_DA_SUSPENSAO_S;
+            self.gmail = Some(g);
+            return;
         }
-        self.proxima_gmail = agora_ + self.config.gmail_minutos * 60;
-        match g.coletar(cancelar) {
+        let intervalo = self.config.gmail_minutos * 60;
+        let resultado = g.coletar(cancelar);
+        let contas = g.contas_do_ultimo();
+        for (id, falha) in &contas {
+            self.anotar_fonte(&format!("gmail:{id}"), *falha, agora_, None);
+        }
+        // Cada conta com a autorização vencida é registrada uma vez (quando vence); as outras
+        // contas seguem coletando normalmente.
+        let vencidas = g.contas_vencidas();
+        let novas: Vec<&String> = vencidas
+            .iter()
+            .filter(|i| !self.gmail_vencidas.contains(*i))
+            .collect();
+        match resultado {
             Ok(r) => {
                 let _ = self.registro.registrar(&Evento::Gmail {
                     mensagens: r.mensagens,
                     novos: r.novos,
                 });
+                self.proxima_gmail = self.deu_certo("gmail", agora_, intervalo);
+                if contas.is_empty() && r.mensagens > 0 {
+                    self.anotar_fonte("gmail", None, agora_, None);
+                }
                 self.coletou("gmail", r.novos as u64, agora_);
             }
             Err(f) => {
-                if f == Falha::Autorizacao {
-                    // Todas as contas venceram: não martela o Google, suspende até a pessoa
-                    // entrar de novo.
-                    self.gmail_suspenso = true;
-                    self.proxima_gmail = agora_ + Self::ESPERA_DA_SUSPENSAO_S;
+                self.proxima_gmail = self.recuar("gmail", f, marca, agora_, intervalo);
+                if contas.is_empty() {
+                    self.anotar_fonte("gmail", Some(f), agora_, None);
                 }
-                self.falhou("gmail", f);
+                // Uma falha de autorização é uma linha só: a da conta, se ela é nova.
+                if f == Falha::Autorizacao && !novas.is_empty() {
+                    self.estado.falhas += 1;
+                    self.sujo = true;
+                } else {
+                    self.falhou("gmail", f);
+                }
             }
         }
-        // Cada conta com a autorização vencida é registrada uma vez (quando vence); as outras
-        // contas seguem coletando normalmente.
-        let vencidas = g.contas_vencidas();
-        for id in vencidas
-            .iter()
-            .filter(|i| !self.gmail_vencidas.contains(*i))
-        {
+        for id in &novas {
             let _ = self.registro.registrar(&Evento::FalhouConta {
                 passo: "gmail",
                 falha: Falha::Autorizacao,
@@ -1152,19 +1450,77 @@ impl Worker {
         let Some(mut t) = self.telegram.take() else {
             return;
         };
+        let marca = t.marca_da_credencial();
+        if !self.liberada("telegram", &marca) {
+            self.proxima_telegram = agora_ + ESPERA_DA_SUSPENSAO_S;
+            self.telegram = Some(t);
+            return;
+        }
+        let intervalo = self.config.telegram_minutos * 60;
         match t.coletar(cancelar) {
             Ok(r) => {
+                self.proxima_telegram = self.deu_certo("telegram", agora_, intervalo);
+                // Nenhuma conversa: o Telegram não está ligado, não há fonte a mostrar.
                 if r.conversas > 0 {
                     let _ = self.registro.registrar(&Evento::Telegram {
                         conversas: r.conversas,
                         novos: r.novos,
                     });
+                    self.anotar_fonte("telegram", None, agora_, None);
                 }
                 self.coletou("telegram", r.novos as u64, agora_);
             }
-            Err(f) => self.falhou("telegram", f),
+            Err(f) => {
+                self.proxima_telegram = self.recuar("telegram", f, marca, agora_, intervalo);
+                self.anotar_fonte("telegram", Some(f), agora_, None);
+                self.falhou("telegram", f);
+            }
         }
         self.telegram = Some(t);
+    }
+
+    fn passo_da_pluggy(&mut self, cancelar: &AtomicBool, agora_: u64) {
+        let Some(mut p) = self.pluggy.take() else {
+            return;
+        };
+        let marca = p.marca_da_credencial();
+        if !self.liberada("pluggy", &marca) {
+            self.proxima_pluggy = agora_ + ESPERA_DA_SUSPENSAO_S;
+            self.pluggy = Some(p);
+            return;
+        }
+        let intervalo = self.config.pluggy_minutos * 60;
+        match p.coletar(cancelar) {
+            Ok(None) => self.proxima_pluggy = agora_ + intervalo,
+            Ok(Some(r)) => {
+                let _ = self.registro.registrar(&Evento::Pluggy {
+                    transacoes: r.transacoes,
+                    novas: r.novas,
+                    faturas: r.faturas,
+                });
+                for (conta, ate) in &r.contas {
+                    self.anotar_fonte(&format!("pluggy:{conta}"), None, agora_, *ate);
+                }
+                // A fonte vale pelo dado mais velho entre as contas.
+                let ate = r.contas.iter().filter_map(|(_, a)| *a).min();
+                if r.parcial {
+                    self.proxima_pluggy =
+                        self.recuar("pluggy", Falha::Externo, marca, agora_, intervalo);
+                    self.anotar_fonte("pluggy", Some(Falha::Externo), agora_, None);
+                    self.falhou("pluggy", Falha::Externo);
+                } else {
+                    self.proxima_pluggy = self.deu_certo("pluggy", agora_, intervalo);
+                    self.anotar_fonte("pluggy", None, agora_, ate);
+                }
+                self.coletou("pluggy", r.novas, agora_);
+            }
+            Err(f) => {
+                self.proxima_pluggy = self.recuar("pluggy", f, marca, agora_, intervalo);
+                self.anotar_fonte("pluggy", Some(f), agora_, None);
+                self.falhou("pluggy", f);
+            }
+        }
+        self.pluggy = Some(p);
     }
 
     fn passo_dos_roteiros(&mut self, cancelar: &AtomicBool, agora_: u64) {

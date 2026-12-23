@@ -15,15 +15,16 @@ use serde_json::json;
 
 pub use crate::cliente::Credenciais;
 use crate::cliente::{ClienteHub, ErroDoGateway};
+use crate::decidir::{TELA_DECIDIR, tela_decidir, telas_das_decisoes};
 use crate::despacho::{
-    ACAO_ABRIR_TELA, ACAO_DESFAZER_PAUSA, ACAO_ESCOLHER, ACAO_ORDEM, ACAO_PAUSAR, ACAO_RETOMAR,
-    Resposta, despachar, indisponivel,
+    ACAO_ABRIR_TELA, ACAO_DECIDIR, ACAO_DESFAZER_DECISAO, ACAO_DESFAZER_PAUSA, ACAO_ESCOLHER,
+    ACAO_ORDEM, ACAO_PAUSAR, ACAO_RETOMAR, Resposta, despachar, indisponivel,
 };
 use crate::envio::RecebedorDeEnvios;
 use crate::formato::{dia_de, dia_mes, hora_de, hora_minuto};
 use crate::manifesto::ID_DO_PLUGIN;
 use crate::plano::{
-    LimitesDosCiclos, LinhaDoHub, PainelDaRita, PlanoDoHub, RitaDoHub, VisaoDoCiclo,
+    DecisoesDoHub, LimitesDosCiclos, LinhaDoHub, PainelDaRita, PlanoDoHub, RitaDoHub, VisaoDoCiclo,
 };
 use crate::recebimento::Recebimento;
 use crate::resumo::{EstadoDoResumo, Passo, decidir};
@@ -31,7 +32,7 @@ use crate::telas::{
     ACAO_CARREGAR_CICLOS, Borda, CICLOS_POR_LADO, Carimbo, GRUPO_DOS_CICLOS, LugarNoCarrossel,
     MAXIMO_DE_DETALHES, TELA_PROPOSTAS, chave_de_conteudo, ciclo_a, ciclo_da_ordem, ciclo_da_tela,
     ciclo_da_tela_da_ocorrencia, ciclo_do_nome, id_da_tela_da_linha, id_da_tela_do_ciclo,
-    ordem_do_ciclo, tela_do_ciclo_com, tela_ocorrencia_com, tela_propostas,
+    ordem_do_ciclo, tela_do_ciclo_decidindo, tela_ocorrencia_com, tela_propostas,
 };
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
@@ -258,6 +259,10 @@ struct Laco<'a> {
     sujos: BTreeSet<i64>,
     /// Ciclos com uma ordem da Rita em andamento: relidos enquanto ela trabalha.
     acompanhados: BTreeSet<i64>,
+    /// Quantas perguntas dos vigias há (a linha do card do ciclo corrente).
+    para_decidir: usize,
+    /// As Telas de pergunta que estão no Gateway.
+    perguntas_publicadas: BTreeSet<String>,
     /// A `order` da última página de grupo publicada (a âncora da poda do Gateway).
     ancora: i64,
     /// O cache de Telas de detalhe publicadas, a mais antiga primeiro.
@@ -537,6 +542,8 @@ impl Ponte {
             ultima_completa_ms: None,
             sujos: BTreeSet::new(),
             acompanhados: BTreeSet::new(),
+            para_decidir: 0,
+            perguntas_publicadas: BTreeSet::new(),
             ancora: 0,
             detalhes: Vec::new(),
             indice: HashMap::new(),
@@ -913,6 +920,11 @@ impl Laco<'_> {
             },
         );
         self.publicar_simples(TELA_PROPOSTAS, propostas)?;
+        // As perguntas antes dos cards: a linha "N para decidir" nunca aponta para o nada.
+        match self.plano.decisoes(hoje) {
+            Ok(d) => self.publicar_decisoes(&d, agora)?,
+            Err(_) => self.ponte.evento("plano_indisponivel"),
+        }
         let mut ordenados: Vec<i64> = alvo.into_iter().collect();
         ordenados.sort_by_key(|o| std::cmp::Reverse((o - ordem_corrente).abs()));
         let mut visao_corrente = None;
@@ -939,6 +951,82 @@ impl Laco<'_> {
             self.montar_limpeza();
         }
         Ok(visao_corrente)
+    }
+
+    /// Publica as Telas das perguntas (e a lista por último) e apaga as que sumiram. Sem nada
+    /// para decidir nem para desfazer, não publica Tela nenhuma que já não estivesse lá.
+    fn publicar_decisoes(&mut self, d: &DecisoesDoHub, agora: i64) -> Result<(), ErroDoGateway> {
+        self.para_decidir = d.perguntas.len();
+        let c = Carimbo {
+            versao: 1,
+            agora_ms: agora,
+        };
+        let mut telas = telas_das_decisoes(d, c);
+        if telas.is_empty() && self.publicadas.contains_key(TELA_DECIDIR) {
+            telas.push((TELA_DECIDIR.to_owned(), tela_decidir(d, c)));
+        }
+        let atuais: BTreeSet<String> = telas
+            .iter()
+            .map(|(id, _)| id.clone())
+            .filter(|id| id != TELA_DECIDIR)
+            .collect();
+        for (id, tela) in telas {
+            self.publicar_simples(&id, tela)?;
+        }
+        let sumidas: Vec<String> = self
+            .perguntas_publicadas
+            .difference(&atuais)
+            .cloned()
+            .collect();
+        for id in sumidas {
+            match self.cliente.apagar_tela(&id) {
+                Ok(()) | Err(ErroDoGateway::NaoEncontrado) => {
+                    self.perguntas_publicadas.remove(&id);
+                    self.publicadas.remove(&id);
+                    self.ponte.evento("tela_apagada");
+                }
+                Err(_) => self.ponte.evento("apagar_falhou"),
+            }
+        }
+        self.perguntas_publicadas.extend(atuais);
+        Ok(())
+    }
+
+    /// `abrir-tela` da lista ou de uma pergunta: publica de novo o que há para decidir.
+    fn abrir_decisoes(&mut self, tela_id: &str) -> Resposta {
+        let (agora, hoje) = self.agora_e_hoje();
+        let Ok(d) = self.plano.decisoes(hoje) else {
+            return indisponivel();
+        };
+        self.publicadas.remove(tela_id);
+        let c = Carimbo {
+            versao: 1,
+            agora_ms: agora,
+        };
+        let publicou = self.publicar_decisoes(&d, agora).and_then(|()| {
+            // A lista vazia só sai se alguém a pedir.
+            if tela_id == TELA_DECIDIR {
+                self.publicar_simples(TELA_DECIDIR, tela_decidir(&d, c))
+            } else {
+                Ok(())
+            }
+        });
+        if publicou.is_err() {
+            return Resposta {
+                ok: false,
+                mensagem: "Não consegui publicar agora; tente de novo".to_owned(),
+            };
+        }
+        if tela_id != TELA_DECIDIR && !self.perguntas_publicadas.contains(tela_id) {
+            return Resposta {
+                ok: false,
+                mensagem: "Isto já foi resolvido".to_owned(),
+            };
+        }
+        Resposta {
+            ok: true,
+            mensagem: "Pronto".to_owned(),
+        }
     }
 
     /// Publica o card de `visao`, os detalhes dela (todos se é o ciclo corrente; só os que já estão
@@ -1004,9 +1092,10 @@ impl Laco<'_> {
                 None
             },
         };
-        let tela = tela_do_ciclo_com(
+        let tela = tela_do_ciclo_decidindo(
             visao,
             painel,
+            self.para_decidir,
             lugar,
             hoje,
             Carimbo {
@@ -1317,6 +1406,10 @@ impl Laco<'_> {
         {
             ciclos.extend(self.janela.range(desde..).map(|(_, c)| *c));
         }
+        // Uma resposta aos vigias pode mexer numa ocorrência de qualquer ciclo.
+        if matches!(a.acao.as_str(), ACAO_DECIDIR | ACAO_DESFAZER_DECISAO) {
+            ciclos.extend(self.janela.values().copied());
+        }
         for c in ciclos {
             let o = ordem_do_ciclo(&c);
             // Um card fora da janela (depois de reiniciar a ponte, por exemplo) também é
@@ -1432,6 +1525,9 @@ impl Laco<'_> {
                 mensagem: "Pedido inválido".to_owned(),
             };
         };
+        if tela_id == TELA_DECIDIR || tela_id.starts_with("perg-") {
+            return self.abrir_decisoes(tela_id);
+        }
         let (_, hoje) = self.agora_e_hoje();
         let corrente = Ciclo::da_data(hoje, DiaDeCorte::PADRAO);
         let limites = match self.plano.limites_dos_ciclos(hoje) {

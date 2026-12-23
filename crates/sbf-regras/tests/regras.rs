@@ -117,7 +117,7 @@ fn ac_lua_01_tipo_novo_por_configuracao_reconhece_apos_reload() {
     }
     // Reload: abre de novo o arquivo e monta o motor das vigentes.
     let c = Catalogo::abrir(&caminho).unwrap();
-    assert_eq!(c.versao_do_esquema().unwrap(), 3);
+    assert_eq!(c.versao_do_esquema().unwrap(), 4);
     let motor = Motor::das_vigentes(&c, None).unwrap();
     let e = entrada("doc-1", COMPROVANTE);
     let l = motor.ler(&e);
@@ -2078,4 +2078,29 @@ fn o_modelo_de_conciliar_preenche_a_data_de_pagamento_extraida() {
     };
     assert_eq!(data, "2026-11-27");
     assert_eq!(data_pagamento.as_deref(), Some("2026-12-15"));
+}
+
+#[test]
+fn os_campos_lidos_ficam_gravados_mesmo_sem_proposta_e_so_de_padrao_em_uso() {
+    let pasta = tempfile::tempdir().unwrap();
+    let caminho = pasta.path().join("regras.sqlite");
+    let le = |caminho: &std::path::Path| sbf_regras::catalogo::campos_das_entradas(caminho);
+    assert!(le(&caminho).unwrap().is_empty(), "sem arquivo, vazio");
+    let mut def = def_comprovante();
+    def.propor.clear();
+    let mut c = Catalogo::abrir(&caminho).unwrap();
+    ativa(&mut c, nova("comprovante-pix-banco-exemplo", def), None);
+    let motor = Motor::das_vigentes(&c, None).unwrap();
+    let sha = "a".repeat(64);
+    c.registrar_execucao(&motor.ler(&entrada(&sha, COMPROVANTE)))
+        .unwrap();
+    // O que não é documento (um registro do banco) não entra.
+    c.registrar_execucao(&motor.ler(&entrada("pluggy:txn_1", COMPROVANTE)))
+        .unwrap();
+    let gravados = le(&caminho).unwrap();
+    assert_eq!(gravados.len(), 1);
+    assert_eq!(
+        gravados[&sha].campos["valor_centavos"].valor,
+        Valor::Centavos(123_456)
+    );
 }

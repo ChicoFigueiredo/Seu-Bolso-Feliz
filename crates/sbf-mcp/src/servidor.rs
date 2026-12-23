@@ -34,6 +34,10 @@ use crate::roteiros_escritos::{
 use crate::telegram::{
     FERRAMENTAS as FERRAMENTAS_DO_TELEGRAM, PedidoDeColeta, PedidoDeConversas, PedidoDeSeguir,
 };
+use crate::vigias::{
+    FERRAMENTAS as FERRAMENTAS_DOS_VIGIAS, PedidoDeDefinirVigias, PedidoDePerguntas,
+    PedidoDeResposta,
+};
 
 macro_rules! esquema {
     ($nome:ident, $alvo:ident { $( $(#[$m:meta])* $campo:ident : $tipo:ty ),* $(,)? }) => {
@@ -198,7 +202,11 @@ impl Servidor {
     pub fn novo(nucleo: Nucleo) -> Self {
         let mut tool_router = Self::tool_router();
         if !nucleo.tem_planejamento() {
-            for nome in FERRAMENTAS_DO_PLANO.iter().chain(&ESCRITA_DO_PLANO) {
+            for nome in FERRAMENTAS_DO_PLANO
+                .iter()
+                .chain(&ESCRITA_DO_PLANO)
+                .chain(&FERRAMENTAS_DOS_VIGIAS)
+            {
                 tool_router.remove_route(nome);
             }
         }
@@ -754,6 +762,43 @@ impl Servidor {
     }
 
     #[tool(
+        description = "APLICA AGORA uma rodada dos vigias: concilia os movimentos do extrato e vincula os documentos que cada vigia ativo procura, e deixa como pergunta o que não dá para decidir sozinho. Rodar de novo sem novidade não faz nada. Histórico com autor vigia:<id>; para voltar atrás: desfazer na janela. Backup automático antes da primeira escrita."
+    )]
+    fn vigias_rodar(&self) -> Result<String, String> {
+        self.plano("vigias_rodar", |l| l.vigias_rodar())
+    }
+
+    #[tool(
+        description = "Lê as perguntas em aberto dos vigias (empate, fora da faixa, divergência, sem dono, rascunho) com os achados. Com recorrente, traz também os vigias daquele compromisso, por vigência. Não grava nada."
+    )]
+    fn vigias_perguntas(
+        &self,
+        Parameters(p): Parameters<PedidoDePerguntas>,
+    ) -> Result<String, String> {
+        self.plano("vigias_perguntas", |l| l.vigias_perguntas(&p))
+    }
+
+    #[tool(
+        description = "APLICA AGORA a resposta a UMA pergunta dos vigias. resposta é um objeto com tipo: escolher|so_neste_mes|alargar_faixa (com achado = o movimento ou o sha256), nenhum, nao_e, vale_o_banco, vale_o_informado, ligar_a (com ocorrencia {recorrente, competencia {ano, mes}, parcela}), nao_e_meu, ativar, descartar, ou compromisso_novo (com recorrente e vigiar). Para voltar atrás: desfazer. Backup automático antes da primeira escrita."
+    )]
+    fn vigias_responder(
+        &self,
+        Parameters(p): Parameters<PedidoDeResposta>,
+    ) -> Result<String, String> {
+        self.plano("vigias_responder", |l| l.vigias_responder(&p))
+    }
+
+    #[tool(
+        description = "APLICA AGORA os vigias de um compromisso a partir de uma competência (AAAA-MM): a lista inteira substitui a anterior daquela vigência; vigias ausente para de vigiar a partir dela. Cada vigia: {id, estado: rascunho|ativo, procura: {tipo: banco, conta, quem} ou {tipo: documento, tipo_de_documento, quem}, faixa: {de, ate} em centavos ou null}; quem: {texto, nome, doc só dígitos}. Um doc que voltou mascarado, num vigia de mesmo id, fica como está. Para voltar atrás: desfazer. Backup automático antes da primeira escrita."
+    )]
+    fn vigias_definir(
+        &self,
+        Parameters(p): Parameters<PedidoDeDefinirVigias>,
+    ) -> Result<String, String> {
+        self.plano("vigias_definir", |l| l.vigias_definir(&p))
+    }
+
+    #[tool(
         description = "DESFAZ uma alteração que o MCP aplicou: a última ainda não desfeita, ou a de alteracao_id (só as do mcp). O Desfazer vai para o histórico com autor mcp. Não desfaz o que o usuário fez. Backup automático antes da primeira escrita."
     )]
     fn desfazer(&self, Parameters(p): Parameters<PedidoDeDesfazer>) -> Result<String, String> {
@@ -888,7 +933,7 @@ impl Servidor {
     router = self.tool_router,
     name = "sbf",
     version = "0.1.0",
-    instructions = "Inventario financeiro, livro-caixa e controle mensal do usuario. DESDE A D15 (2026-11-18) este servidor tem CONTROLE TOTAL: as ferramentas aplicar_*, criar_compromisso, pausar, retomar, cancelar, excecao, excluir_logicamente, conciliar, desconciliar, recusar_proposta, criar_modelo, aplicar_modelo, definir_parametro, ajustar_quantidade, informar_pagamento, desfazer_pagamento e as de regra (ativar_regra, desativar_regra, reverter_regra, consolidar_regra) APLICAM na hora, sem confirmacao na janela, com autor mcp no historico e no Rastro (gmail_coletar e telegram_coletar/telegram_seguir tambem aplicam direto: coletam o Gmail e o Telegram para o cofre); desfazer volta atras a ultima alteracao do mcp (reverter_regra para regras). As ferramentas propor_* continuam so propondo. Exemplo de regra falhando bloqueia a ativacao (vale para o mcp tambem). ROTEIROS ESCRITOS (Luau, navegador com credenciais) sao diferentes das regras: o mcp so PROPOE (propor_roteiro_escrito cria um RASCUNHO com autor mcp) e consulta (listar_roteiros_escritos, ver_roteiro_escrito); NAO existe ferramenta que ative, desative, teste ou execute roteiro escrito, e ativar e so do usuario, no terminal (sbf roteiros escrito ativar) ou na janela. Antes da primeira escrita de cada banco na sessao ha backup automatico em <cofre>/backups/mcp/ (e fazer_backup sob demanda); se o backup falha, a escrita e recusada. A triagem do inventario continua so do usuario: sugerir apenas PROPOE classificacoes (Inventario > Triagem por IA). Valores em centavos. Comece por inventario_resumo; simule antes de aplicar (simular_mudanca, simular_regra, testar_regra); leia fornecedores e decisoes_recentes para seguir o criterio do usuario."
+    instructions = "Inventario financeiro, livro-caixa e controle mensal do usuario. DESDE A D15 (2026-11-18) este servidor tem CONTROLE TOTAL: as ferramentas aplicar_*, criar_compromisso, pausar, retomar, cancelar, excecao, excluir_logicamente, conciliar, desconciliar, recusar_proposta, criar_modelo, aplicar_modelo, definir_parametro, ajustar_quantidade, informar_pagamento, desfazer_pagamento e as de regra (ativar_regra, desativar_regra, reverter_regra, consolidar_regra) APLICAM na hora, sem confirmacao na janela, com autor mcp no historico e no Rastro (gmail_coletar e telegram_coletar/telegram_seguir tambem aplicam direto: coletam o Gmail e o Telegram para o cofre); desfazer volta atras a ultima alteracao do mcp (reverter_regra para regras). As ferramentas propor_* continuam so propondo. Exemplo de regra falhando bloqueia a ativacao (vale para o mcp tambem). ROTEIROS ESCRITOS (Luau, navegador com credenciais) sao diferentes das regras: o mcp so PROPOE (propor_roteiro_escrito cria um RASCUNHO com autor mcp) e consulta (listar_roteiros_escritos, ver_roteiro_escrito); NAO existe ferramenta que ative, desative, teste ou execute roteiro escrito, e ativar e so do usuario, no terminal (sbf roteiros escrito ativar) ou na janela. Antes da primeira escrita de cada banco na sessao ha backup automatico em <cofre>/backups/mcp/ (e fazer_backup sob demanda); se o backup falha, a escrita e recusada. A triagem do inventario continua so do usuario: sugerir apenas PROPOE classificacoes (Inventario > Triagem por IA). VIGIAS: vigias_perguntas le o que os vigias nao decidiram sozinhos; vigias_rodar, vigias_responder e vigias_definir aplicam na hora. Valores em centavos. Comece por inventario_resumo; simule antes de aplicar (simular_mudanca, simular_regra, testar_regra); leia fornecedores e decisoes_recentes para seguir o criterio do usuario."
 )]
 impl rmcp::ServerHandler for Servidor {}
 

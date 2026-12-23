@@ -330,6 +330,7 @@ mod testes {
                 tipo: "credito".to_owned(),
                 contraparte: None,
                 contraparte_doc: None,
+                cnpj_do_comerciante: None,
             })
             .filter(|m| de <= m.data && m.data <= ate)
             .collect()

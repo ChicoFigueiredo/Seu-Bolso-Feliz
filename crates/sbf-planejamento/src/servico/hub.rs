@@ -15,6 +15,13 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+mod decisoes;
+
+pub use decisoes::{
+    AchadoDoVigiaNoHub, EscolhaNoHub, JA_RESOLVIDO, LigavelNoHub, MAXIMO_DE_LIGAVEIS,
+    MAXIMO_DE_RESPONDIDAS, PerguntaDoVigiaNoHub, RespondidaNoHub, chave_do_achado_no_hub,
+};
+
 use super::{PlanejamentoSqlite, banco, fotografar};
 use crate::banco::{de_rfc3339, novo_id, rfc3339};
 use crate::escrita::aplicar_na;

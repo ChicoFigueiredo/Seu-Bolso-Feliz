@@ -41,6 +41,9 @@ mod mcp;
 mod ocr;
 mod padroes;
 mod planejamento;
+mod pluggy;
+#[cfg(test)]
+mod ponta_a_ponta;
 mod rag;
 mod reconhecer;
 mod regras;
@@ -52,6 +55,7 @@ mod servidor;
 mod telegram;
 mod triagem;
 mod versao;
+mod vigias;
 mod worker;
 
 use std::path::PathBuf;
@@ -88,7 +92,8 @@ impl App {
         if let Ok(t) = std::env::var("SBF_TEMA") {
             config.tema_inicial = t;
         }
-        let casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        let mut casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        sbf_janela::lugares::arrumar(&mut casca);
         Ok(Self {
             casca,
             estacao: None,
@@ -134,7 +139,7 @@ impl eframe::App for App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(3));
         }
-        self.casca.desenhar(ui);
+        sbf_janela::lugares::quadro(&mut self.casca, ui);
         if let Some(p) = self.casca.app.tomar_preferencias_da_casca() {
             self.casca.aplicar_preferencias(&p);
         }
@@ -358,6 +363,15 @@ fn app_de_demonstracao() -> Result<App, String> {
         _ => {}
     }
     janela.ligar_estacao(Box::new(livro.clone()));
+    let rita_ficticia = Box::new(sbf_janela::rita_barra::RitaFicticia);
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    janela
+        .oficina
+        .ligar(Box::new(sbf_janela::oficina::FontesFicticias::novas(agora)));
     // A caixa de entrada fictícia (fatia 3): rascunhos ligados aos documentos do acervo e as
     // movimentações do livro como base de edição.
     let documentos: Vec<sbf_inventario::Ref> = sbf_inventario::Consulta::tabela(
@@ -407,12 +421,25 @@ fn app_de_demonstracao() -> Result<App, String> {
     }
     // O reconhecedor fictício vem depois das regras: o Pix e o caso ambíguo leem o catálogo.
     sbf_janela::reconhecimento_ficticio::ligar_na_demonstracao(&mut janela);
+    // O ciclo fictício (spec 19), com a data dele: a tela Ciclo abre primeiro.
+    ligar_o_ciclo_de_demonstracao(&mut janela);
     let cena = preparar_cena_da_caixa(&caixa, &consulta, &livro, &mut janela);
     let consulta = sbf_janela::ConsultaComposta::nova(Box::new(consulta), Some(Box::new(livro)));
     let mut app = App::novo(janela, Box::new(consulta), Box::new(comandos), barra)
         .map_err(|e| format!("os temas não carregaram: {e}"))?;
     app.cena = cena;
+    app.casca.app.barra_unica.rita.ligar(rita_ficticia);
     Ok(app)
+}
+
+fn ligar_o_ciclo_de_demonstracao(janela: &mut Janela) {
+    use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
+    let Some(hoje) = sbf_planejamento::Data::de_iso(HOJE_DO_CICLO) else {
+        return;
+    };
+    janela.hoje_do_ciclo = Some(hoje);
+    janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+    janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
 }
 
 /// A primeira linha com alvo de uma área (para as cenas de captura).
@@ -509,7 +536,7 @@ fn preparar_cena_da_caixa(
     }
 }
 
-const AJUDA: &str = "uso: sbf | sbf --demonstracao | sbf --inventario <pasta-do-cofre> | sbf reprojetar --inventario <pasta-do-cofre> | sbf mcp --inventario <pasta-do-cofre> | sbf planejamento importar|ocultos|conciliar|contas --inventario <pasta-do-cofre> | sbf reconhecer --inventario <pasta-do-cofre> --arquivo <caminho> | sbf regras --inventario <pasta-do-cofre> <subcomando> (veja `sbf regras --ajuda`) | sbf roteiros escrito [--dados <pasta>] importar|listar|mostrar|testar|ativar|desativar (veja `sbf roteiros --ajuda`) | sbf rita --documento <sha|caminho> \"pedido\" (veja `sbf rita --ajuda`) | sbf servidor [--endereco 127.0.0.1:PORTA] | sbf worker rodar|instalar|desinstalar|estado | sbf hub credencial|estado|manifesto | sbf gmail coletar --inventario <pasta-do-cofre> [--consulta \"<query>\"] [--desde AAAA-MM-DD] [--limite N] | sbf telegram entrar|sair|conversas|seguir|deixar|coletar|estado | sbf coletor-vps [gmail|pluggy|comparar] | sbf canais [vincular-telegram|alertas|nivel|desvincular] | sbf estacao importar-credencial [--servidor <url>] | sbf --versao";
+const AJUDA: &str = "uso: sbf | sbf --demonstracao | sbf --inventario <pasta-do-cofre> | sbf reprojetar --inventario <pasta-do-cofre> | sbf mcp --inventario <pasta-do-cofre> | sbf planejamento importar|ocultos|conciliar|contas --inventario <pasta-do-cofre> | sbf reconhecer --inventario <pasta-do-cofre> --arquivo <caminho> | sbf regras --inventario <pasta-do-cofre> <subcomando> (veja `sbf regras --ajuda`) | sbf roteiros escrito [--dados <pasta>] importar|listar|mostrar|testar|ativar|desativar (veja `sbf roteiros --ajuda`) | sbf rita --documento <sha|caminho> \"pedido\" (veja `sbf rita --ajuda`) | sbf servidor [--endereco 127.0.0.1:PORTA] | sbf worker rodar|coletar|instalar|desinstalar|estado | sbf vigias rodar|propor|perguntas|luzes --inventario <pasta-do-cofre> [--simular] | sbf hub credencial|estado|manifesto | sbf gmail coletar --inventario <pasta-do-cofre> [--consulta \"<query>\"] [--desde AAAA-MM-DD] [--limite N] | sbf telegram entrar|sair|conversas|seguir|deixar|coletar|estado | sbf pluggy credencial|coletar|estado | sbf coletor-vps [gmail|pluggy|comparar] | sbf canais [vincular-telegram|alertas|nivel|desvincular] | sbf estacao importar-credencial [--servidor <url>] | sbf --versao";
 
 /// Gancho de pânico (achado A16 da revisão de segurança): mostra uma mensagem genérica e só
 /// o local (arquivo e linha). **Nunca o payload**, que pode carregar trecho de PDF ou outro
@@ -563,9 +590,11 @@ fn main() -> ExitCode {
         Some("servidor") => servidor::rodar(&args[1..]),
         Some("coletor-vps") => coletor::rodar(&args[1..]),
         Some("worker") => worker::rodar(&args[1..]),
+        Some("vigias") => vigias::rodar(&args[1..]),
         Some("gmail") | Some("email") => email::rodar(&args[1..]),
         Some("hub") => hub::rodar(&args[1..]),
         Some("telegram") => telegram::rodar(&args[1..]),
+        Some("pluggy") => pluggy::rodar(&args[1..]),
         Some("canais") => canais::rodar(&args[1..]),
         Some("mcp") => mcp::rodar(&args[1..]),
         Some("planejamento") => planejamento::rodar(&args[1..]),

@@ -22,11 +22,11 @@ use sbf_inventario::{Comandos, Consulta, Tipo};
 
 use crate::acoes::{self, ACOES, Aba, IdAcao};
 use crate::areas;
+use crate::barra_de_status::EstadoDaBarra;
 use crate::componentes;
 use crate::dock::PainelDoDock;
 use crate::formato;
 use crate::janela::{Janela, Mensagem};
-use crate::moldura::EstadoDaBarra;
 use crate::navegacao::{self, Destino};
 use crate::pagina::Vista;
 use crate::tema;
@@ -71,16 +71,27 @@ pub fn config_da_casca() -> ConfigCasca {
 
 /// O app do SBF dentro da casca.
 pub struct AppSbf {
-    janela: RefCell<Janela>,
+    pub(crate) janela: RefCell<Janela>,
     consulta: Box<dyn Consulta>,
     comandos: Box<dyn Comandos>,
     pub barra: EstadoDaBarra,
+    /// A barra "Procurar ou mandar" (Ctrl+K).
+    pub barra_unica: crate::barra_unica::BarraUnica,
     vistas_flutuantes: HashMap<u64, Vista>,
     paineis_visiveis: BTreeMap<String, bool>,
     tema_atual: String,
     textos: Textos,
     /// As preferências da casca lidas do arquivo, à espera de o integrador aplicá-las.
     casca_a_aplicar: Option<Preferencias>,
+    /// Já passou um quadro (antes disso a casca ainda lê os painéis para as preferências).
+    desenhou: bool,
+    /// Onde a casca foi desenhada no arranjo enxuto, e a que altura dela a página começa:
+    /// com isso a faixa verde do Ciclo encosta na barra de cima.
+    pub(crate) topo_da_casca: f32,
+    pub(crate) topo_da_pagina: Option<f32>,
+    /// O painel lateral do arranjo enxuto: a aba escolhida e se a pessoa o fechou.
+    lateral_ativa: Option<PainelDoDock>,
+    lateral_fechada: bool,
 }
 
 impl std::fmt::Debug for AppSbf {
@@ -98,6 +109,8 @@ const PREFIXO_TEMA: &str = "exibir.tema.";
 
 /// O Botão da Notificação do Controle que recarrega a grade (linha mudada por fora).
 const BOTAO_RECARREGAR_CONTROLE: &str = "controle.recarregar";
+/// O Botão "Desfazer" da Notificação: o prefixo, seguido dos ids das alterações.
+const BOTAO_DESFAZER_CONTROLE: &str = "controle.desfazer:";
 
 /// O id (egui) do painel lateral que a casca desenha.
 const ID_DA_LATERAL: &str = "casca.dock";
@@ -148,6 +161,42 @@ fn fica_de_fora(id: IdAcao) -> bool {
     )
 }
 
+/// Com o Decidir ou um diálogo na frente, nenhum atalho da casca ou da janela age (Ctrl+K,
+/// F10, os das Ações, os botões de voltar do mouse). As teclas sem modificador continuam: são
+/// deles. Num campo de texto ficam também as de edição.
+fn calar_os_atalhos(ctx: &egui::Context) {
+    use egui::Key;
+    let escrevendo = ctx.egui_wants_keyboard_input();
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key, modifiers, .. } => {
+                let de_edicao = escrevendo
+                    && matches!(
+                        key,
+                        Key::A
+                            | Key::Z
+                            | Key::Y
+                            | Key::ArrowLeft
+                            | Key::ArrowRight
+                            | Key::Home
+                            | Key::End
+                            | Key::Backspace
+                            | Key::Delete
+                    );
+                let de_funcao = (Key::F1..=Key::F12).contains(key);
+                let atalho = modifiers.command || modifiers.alt || de_funcao;
+                let apagar = *key == Key::Delete && !escrevendo;
+                de_edicao || !(atalho || apagar)
+            }
+            egui::Event::PointerButton { button, .. } => !matches!(
+                button,
+                egui::PointerButton::Extra1 | egui::PointerButton::Extra2
+            ),
+            _ => true,
+        });
+    });
+}
+
 impl AppSbf {
     pub fn novo(
         janela: Janela,
@@ -176,11 +225,17 @@ impl AppSbf {
             consulta,
             comandos,
             barra,
+            barra_unica: crate::barra_unica::BarraUnica::default(),
             vistas_flutuantes: HashMap::new(),
             paineis_visiveis,
             tema_atual: tema::TEMA_PADRAO.to_owned(),
             textos: Textos::pt_br(),
             casca_a_aplicar: None,
+            desenhou: false,
+            topo_da_casca: 0.0,
+            topo_da_pagina: None,
+            lateral_ativa: None,
+            lateral_fechada: false,
         }
     }
 
@@ -275,6 +330,13 @@ impl AppSbf {
             if erro && texto.contains("recarregue") {
                 n = n.botao(BOTAO_RECARREGAR_CONTROLE, "Recarregar");
             }
+            let ids = std::mem::take(&mut j.controle.desfazivel);
+            if !erro && !ids.is_empty() {
+                n = n.botao(
+                    format!("{BOTAO_DESFAZER_CONTROLE}{}", ids.join(",")),
+                    "Desfazer",
+                );
+            }
             bancada_casca::notificar(ctx, n);
         }
         if let Some((erro, texto)) = j.regras.tomar_mensagem() {
@@ -290,6 +352,8 @@ impl AppSbf {
         if std::mem::take(&mut j.reconhecimento.painel_pedido) {
             let id = id_do_painel(PainelDoDock::Reconhecimento);
             self.paineis_visiveis.insert(id.to_owned(), true);
+            self.lateral_ativa = Some(PainelDoDock::Reconhecimento);
+            self.lateral_fechada = false;
             // Mostra o painel E o deixa como a aba ativa da pilha (antes ele só aparecia,
             // atrás da aba aberta). O pedido é idempotente.
             bancada_casca::mostrar_painel(ctx, id);
@@ -313,11 +377,160 @@ impl AppSbf {
         self.janela.borrow_mut()
     }
 
+    /// A Oficina é a tela da [`Janela`] mais o que é desta máquina: o estado, o chaveiro, a
+    /// cópia e as opções (que no menu clássico ficam na aba Arquivo).
+    fn pagina_da_oficina(&mut self, ui: &mut Ui, destino: &Destino, local: Local) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .id_salt("oficina")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let livre = ui.available_rect_before_wrap();
+                let mut coluna = crate::lugares::coluna(livre);
+                coluna.max.x = coluna.max.x.min(coluna.min.x + 900.0);
+                let externo = ui;
+                let mut filho = externo.new_child(egui::UiBuilder::new().max_rect(coluna));
+                let ui = &mut filho;
+                ui.add_space(14.0);
+                let AppSbf {
+                    janela, consulta, ..
+                } = self;
+                janela
+                    .get_mut()
+                    .desenhar_destino(ui, consulta.as_ref(), destino, None);
+                ui.add_space(18.0);
+                componentes::rotulo_de_secao(ui, "Esta estação");
+                let p = tema::paleta(ui.ctx());
+                for s in self.status() {
+                    let cor = match s.tom {
+                        Tom::Aviso | Tom::Perigo => p.aviso,
+                        _ => p.tinta_suave,
+                    };
+                    let resposta = ui.label(RichText::new(&s.texto).color(cor));
+                    if !s.dica.is_empty() {
+                        resposta.on_hover_text(s.dica);
+                    }
+                }
+                for secao in self.secoes_bastidores() {
+                    egui::CollapsingHeader::new(secao.rotulo.clone())
+                        .id_salt(("oficina", secao.id.clone()))
+                        .show(ui, |ui| self.desenhar_bastidores(ui, &secao.id));
+                }
+                ui.add_space(24.0);
+                // A coluna é um filho: o rolo precisa saber até onde ela foi.
+                externo.expand_to_include_rect(ui.min_rect());
+            });
+        if local == Local::Centro {
+            let j = self.janela.get_mut();
+            j.dialogos_ui(&ctx, self.consulta.as_ref());
+            j.ferramentas_ui(&ctx);
+            self.processar(&ctx);
+            self.despachar_mensagens(&ctx, destino);
+        }
+    }
+
+    /// O que a janela faz antes de a casca ler o teclado: a barra única fica com o Ctrl+K e,
+    /// aberta, com as setas, o Enter e o Esc.
+    pub fn antes_da_casca(&mut self, ctx: &egui::Context) {
+        let j = self.janela.get_mut();
+        if j.decidir.is_some() || j.dialogo.is_some() {
+            self.barra_unica.fechar();
+            calar_os_atalhos(ctx);
+            return;
+        }
+        self.barra_unica.teclado(ctx);
+    }
+
+    /// O que se desenha por cima da casca.
+    pub fn depois_da_casca(&mut self, ctx: &egui::Context) {
+        self.barra_unica_ui(ctx);
+    }
+
+    /// Sem o menu clássico não há dock: os painéis que ele mostrava (Detalhe, Prévia,
+    /// Reconhecimento...) vão num painel à direita, só quando há o que mostrar.
+    fn lateral(&mut self, ui: &mut egui::Ui, destino: &Destino) {
+        let visivel = |p: &PainelDoDock| {
+            self.paineis_visiveis
+                .get(id_do_painel(*p))
+                .copied()
+                .unwrap_or(false)
+        };
+        let chamados = [PainelDoDock::Reconhecimento, PainelDoDock::Rita]
+            .into_iter()
+            .any(|p| visivel(&p));
+        let cabe = ui.available_width() >= 900.0;
+        // O Ciclo tem a sua Prova. No Sem dono, só a linha escolhida abre o painel.
+        let ciclo = *destino == Destino::AreaFutura(crate::lugares::ROTA_DO_CICLO);
+        let (ha_foco, sem_dono_vazio) = {
+            let j = self.janela.borrow();
+            let sem_dono = *destino == Destino::AreaFutura(crate::sem_dono_ui::ROTA);
+            (
+                j.foco().is_some(),
+                sem_dono && j.foco_da_caixa_de_entrada().is_none(),
+            )
+        };
+        if !cabe || sem_dono_vazio || !(chamados || (ha_foco && !ciclo)) {
+            return;
+        }
+        let documento = matches!(destino, Destino::Item(_) | Destino::Area(Area::Documentos));
+        let abas: Vec<PainelDoDock> = PainelDoDock::TODOS
+            .into_iter()
+            .filter(|p| visivel(p) || (documento && *p == PainelDoDock::Rita))
+            .collect();
+        let Some(&primeira) = abas.first() else {
+            return;
+        };
+        if self.lateral_fechada {
+            egui::Panel::right("sbf.lateral.fechada")
+                .resizable(false)
+                .default_size(36.0)
+                .show(ui, |ui| {
+                    if ui
+                        .button("\u{2039}")
+                        .on_hover_text("Painel lateral")
+                        .clicked()
+                    {
+                        self.lateral_fechada = false;
+                    }
+                });
+            return;
+        }
+        let mut ativa = self
+            .lateral_ativa
+            .filter(|p| abas.contains(p))
+            .unwrap_or(primeira);
+        egui::Panel::right("sbf.lateral")
+            .resizable(true)
+            .default_size(360.0)
+            .size_range(280.0..=560.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for p in &abas {
+                        if ui.selectable_label(*p == ativa, p.titulo()).clicked() {
+                            ativa = *p;
+                        }
+                    }
+                    if ui
+                        .button("\u{2715}")
+                        .on_hover_text("Fechar o painel")
+                        .clicked()
+                    {
+                        self.lateral_fechada = true;
+                    }
+                });
+                ui.separator();
+                self.lateral_ativa = Some(ativa);
+                self.janela
+                    .get_mut()
+                    .dock_ui(ui, self.consulta.as_ref(), ativa);
+            });
+    }
+
     pub fn consulta(&self) -> &dyn Consulta {
         self.consulta.as_ref()
     }
 
-    fn processar(&mut self, ctx: &egui::Context) {
+    pub(crate) fn processar(&mut self, ctx: &egui::Context) {
         let AppSbf {
             janela,
             consulta,
@@ -663,9 +876,12 @@ impl AppCasca for AppSbf {
             let mut painel_ids: Vec<String> = Vec::new();
             let mut ribbon_ids: Vec<&str> = Vec::new();
             if aba == Aba::Exibir {
-                painel_ids = PainelDoDock::TODOS
+                // A Rita saiu do menu: fala-se com ela pela barra (Ctrl+K).
+                painel_ids = self
+                    .paineis()
                     .iter()
-                    .map(|p| ids::painel(id_do_painel(*p)))
+                    .filter(|p| p.id != id_do_painel(PainelDoDock::Rita))
+                    .map(|p| ids::painel(&p.id))
                     .collect();
                 ribbon_ids = vec![
                     ids::RIBBON_CLASSICO,
@@ -725,7 +941,7 @@ impl AppCasca for AppSbf {
             let mut j = self.janela.borrow_mut();
             j.contagens(self.consulta.as_ref())
         };
-        let caixa_de_entrada = self.janela.borrow_mut().contagens_da_caixa_de_entrada();
+        let sem_dono = self.janela.borrow().sem_dono();
         let futura = |id: &str| {
             areas::area_futura(id).map(|a| {
                 ItemNavegacao::novo(a.id, a.rotulo, a.icone)
@@ -740,8 +956,12 @@ impl AppCasca for AppSbf {
                 areas::icone_da_area(a),
             )
         };
-        let mut dinheiro: Vec<ItemNavegacao> =
-            areas::AREAS_DE_DINHEIRO.iter().map(|a| real(*a)).collect();
+        // Hoje e Recorrentes saíram do menu: o Ciclo os absorve (spec 19, §6).
+        let mut dinheiro: Vec<ItemNavegacao> = areas::AREAS_DE_DINHEIRO
+            .iter()
+            .filter(|a| !matches!(a, Area::Hoje | Area::Recorrentes))
+            .map(|a| real(*a))
+            .collect();
         dinheiro.push(real(Area::Relatorios));
         let estacao = {
             let mut item = real(Area::Sincronizacao);
@@ -804,15 +1024,12 @@ impl AppCasca for AppSbf {
                 .recolhivel(),
             GrupoNavegacao::novo("Documentos", {
                 // As Regras de reconhecimento (spec 13) já funcionam: sem selo de fatia.
-                // A Caixa de entrada funciona quando está ligada ao reconhecimento: sem
-                // etiqueta de fatia e com o contador dos não resolvidos.
-                let mut v = match caixa_de_entrada {
-                    Some(c) => vec![
-                        ItemNavegacao::novo("caixa", "Caixa de entrada", "inbox")
-                            .contagem(c.reconhecidos.max(0) as u64),
-                    ],
-                    None => futuras(&["caixa"]),
-                };
+                // Sem dono substitui a Caixa de entrada (spec 19 §6), que segue
+                // alcançável por lá ("Ver tudo o que chegou").
+                let mut v = vec![
+                    ItemNavegacao::novo(crate::sem_dono_ui::ROTA, "Sem dono", "help")
+                        .contagem(sem_dono),
+                ];
                 v.push(ItemNavegacao::novo(
                     crate::regras_ui::ROTA,
                     "Padrões de reconhecimento",
@@ -846,6 +1063,14 @@ impl AppCasca for AppSbf {
             })
             .recolhivel(),
         ];
+        grupos.push(GrupoNavegacao::novo(
+            "Oficina",
+            vec![ItemNavegacao::novo(
+                crate::lugares::ROTA_DA_OFICINA,
+                "Oficina",
+                "tune",
+            )],
+        ));
         // O Controle mensal é o primeiro grupo quando o planejamento está ligado.
         if self.janela.borrow().planejamento.is_some() {
             grupos.insert(
@@ -950,19 +1175,63 @@ impl AppCasca for AppSbf {
             return;
         };
         if local == Local::Centro {
+            let topo = ui.cursor().top() - self.topo_da_casca;
+            if self.topo_da_pagina != Some(topo) {
+                self.topo_da_pagina = Some(topo);
+                ctx.request_repaint();
+            }
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
             self.despachar_mensagens(&ctx, &destino);
+        }
+        if destino == Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) {
+            self.pagina_da_oficina(ui, &destino, local);
+            return;
+        }
+        if local == Local::Centro && self.janela.get_mut().enxuta {
+            self.lateral(ui, &destino);
         }
         let AppSbf {
             janela,
             consulta,
             vistas_flutuantes,
+            desenhou,
             ..
         } = self;
         let janela = janela.get_mut();
+        // No Ciclo sem o menu clássico, a página vai de borda a borda, como no protótipo.
+        let mut borda_a_borda;
+        let ui = if local == Local::Centro
+            && janela.enxuta
+            && destino == Destino::AreaFutura(crate::lugares::ROTA_DO_CICLO)
+        {
+            let livre = ui.available_rect_before_wrap();
+            let cheia = egui::Rect::from_min_max(
+                livre.min - egui::vec2(12.0, 0.0),
+                livre.max + egui::vec2(12.0, 6.0),
+            );
+            borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(cheia));
+            borda_a_borda.set_clip_rect(cheia);
+            &mut borda_a_borda
+        } else if local == Local::Centro
+            && janela.enxuta
+            && (matches!(destino, Destino::Area(a) if crate::lugares::aba_do_dinheiro(a).is_some())
+                || destino == Destino::AreaFutura(crate::sem_dono_ui::ROTA))
+        {
+            // Dinheiro e Sem dono ficam na mesma coluna centrada do Ciclo.
+            let coluna = crate::lugares::coluna(ui.available_rect_before_wrap());
+            borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(coluna));
+            borda_a_borda.add_space(14.0);
+            &mut borda_a_borda
+        } else {
+            ui
+        };
         match local {
             Local::Centro => {
+                *desenhou = true;
+                if let Destino::Area(a) = destino {
+                    crate::lugares::abas(ui, a);
+                }
                 janela.desenhar_destino(ui, consulta.as_ref(), &destino, None);
                 janela.dialogos_ui(&ctx, consulta.as_ref());
                 janela.ferramentas_ui(&ctx);
@@ -981,6 +1250,22 @@ impl AppCasca for AppSbf {
     }
 
     fn paineis(&self) -> Vec<PainelDock> {
+        // A tela Ciclo tem a sua Prova: o dock só aparece nela quando o Reconhecimento ou a
+        // Rita foram chamados. Lista vazia não desmonta o dock, só não o desenha.
+        let aberto = |p| {
+            self.paineis_visiveis
+                .get(id_do_painel(p))
+                .copied()
+                .unwrap_or(false)
+        };
+        // No Sem dono também: sem uma linha escolhida, Detalhe e Prévia estariam vazios.
+        if self.desenhou
+            && self.janela.borrow().pagina_sem_painel()
+            && !aberto(PainelDoDock::Reconhecimento)
+            && !aberto(PainelDoDock::Rita)
+        {
+            return Vec::new();
+        }
         PainelDoDock::TODOS
             .into_iter()
             .map(|p| {
@@ -1333,10 +1618,16 @@ impl AppCasca for AppSbf {
     }
 
     fn ao_responder_notificacao(&mut self, _ctx: &egui::Context, resposta: Resposta) {
-        if let TipoResposta::Botao(id) = resposta.tipo
-            && id == BOTAO_RECARREGAR_CONTROLE
-        {
+        let TipoResposta::Botao(id) = resposta.tipo else {
+            return;
+        };
+        if id == BOTAO_RECARREGAR_CONTROLE {
             self.janela.get_mut().controle.recarregar();
+        } else if let Some(ids) = id.strip_prefix(BOTAO_DESFAZER_CONTROLE) {
+            let ids = ids.split(',').map(str::to_owned).collect();
+            self.janela
+                .get_mut()
+                .controle_pedido(crate::controle_ui::PedidoDoControle::Desfazer(ids));
         }
     }
 
