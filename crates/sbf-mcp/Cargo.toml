@@ -12,6 +12,8 @@ sbf-triagem = { path = "../sbf-triagem" }
 sbf-indice = { path = "../sbf-indice" }
 sbf-ia = { path = "../sbf-ia" }
 sbf-planejamento = { path = "../sbf-planejamento" }
+# A regra única de CPF/CNPJ no texto que sai.
+sbf-mascara = { path = "../sbf-mascara" }
 sbf-regras = { workspace = true }
 sbf-script = { workspace = true }
 # Roteiros escritos (Luau): o MCP só propõe rascunho e consulta (spec 16, RE-19).

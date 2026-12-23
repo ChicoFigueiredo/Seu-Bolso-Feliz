@@ -16,6 +16,7 @@ pub(crate) mod hub;
 pub(crate) mod ordens_do_hub;
 pub(crate) mod propostas_do_hub;
 mod salario;
+mod vigias;
 
 use crate::banco::{
     self, Banco, Dados, agora_unix, carregar_dados, carregar_um, de_json, de_rfc3339, json,
@@ -30,9 +31,9 @@ use crate::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Centavos, Competencia, Composicao, Conciliacao,
     ContaDoPlanejamento, Controle, Data, DocumentoVinculado, EntradaDoHistorico,
     ErroDoPlanejamento, EstadoDaOcorrencia, EstadoDaProposta, Excecao, ExcecaoGravada, Filtro,
-    FonteDeMovimentos, FonteDeSaldos, Grupo, HORIZONTE_MESES, MovimentoCandidato, Natureza,
-    Ocorrencia, OrigemImportada, ParDeConta, Periodo, Planejamento, Proposta, Recibo, Recorrente,
-    Resultado, SemMovimentos, Simulacao, TotaisDoMes,
+    FonteDeColetas, FonteDeDocumentos, FonteDeMovimentos, FonteDeSaldos, Grupo, HORIZONTE_MESES,
+    MovimentoCandidato, Natureza, Ocorrencia, OrigemImportada, ParDeConta, Periodo, Planejamento,
+    Proposta, Recibo, Recorrente, Resultado, SemMovimentos, Simulacao, TotaisDoMes,
 };
 
 /// Quantos meses para trás o controle procura o que está em atraso.
@@ -47,6 +48,10 @@ pub struct PlanejamentoSqlite {
     pub saldos: Box<dyn FonteDeSaldos>,
     /// O extrato (a Pluggy no inventário); sem ele, nenhuma sugestão de conciliação.
     pub movimentos: Box<dyn FonteDeMovimentos>,
+    /// Os documentos que os vigias olham; sem a fonte, nenhum.
+    documentos: Option<Box<dyn FonteDeDocumentos>>,
+    /// Até quando cada fonte coletou; sem isso, nenhuma luz fica cega.
+    coletas: Option<Box<dyn FonteDeColetas>>,
     relogio: Box<dyn Fn() -> i64 + Send>,
     /// Quem executa o Cálculo dos Modelos de compromisso, e o cache dele.
     calculadora: Calculadora,
@@ -66,6 +71,8 @@ impl PlanejamentoSqlite {
             banco,
             saldos,
             movimentos: Box::new(SemMovimentos),
+            documentos: None,
+            coletas: None,
             relogio: Box::new(agora_unix),
             calculadora: Calculadora::nova(),
         }
@@ -98,6 +105,32 @@ impl PlanejamentoSqlite {
         self
     }
 
+    /// Liga os documentos do cofre, para os vigias de documento e o Sem dono.
+    #[must_use]
+    pub fn com_documentos(mut self, documentos: Box<dyn FonteDeDocumentos>) -> PlanejamentoSqlite {
+        self.documentos = Some(documentos);
+        self
+    }
+
+    /// Liga o estado das coletas, para a luz cega.
+    #[must_use]
+    pub fn com_coletas(mut self, coletas: Box<dyn FonteDeColetas>) -> PlanejamentoSqlite {
+        self.coletas = Some(coletas);
+        self
+    }
+
+    /// O pré-teste, sobre o histórico, dos vigias mais novos de cada compromisso.
+    ///
+    /// # Errors
+    /// Falha ao ler o banco.
+    pub fn pre_testes_dos_compromissos(
+        &self,
+        recorrentes: &[String],
+        hoje: Data,
+    ) -> Resultado<Vec<crate::PreTeste>> {
+        vigias::pre_testes(self, recorrentes, hoje)
+    }
+
     /// Troca o relógio (segundos Unix UTC): os testes fixam o "agora" das propostas e do
     /// histórico.
     #[must_use]
@@ -115,7 +148,7 @@ impl PlanejamentoSqlite {
 // Leitura: ajudantes
 // ---------------------------------------------------------------------------------------
 
-fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, hoje: Data) -> bool {
+fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, inicio: Option<Data>, hoje: Data) -> bool {
     use EstadoDaOcorrencia::*;
     if filtro == Filtro::PausadosECancelados {
         return o.suprimida();
@@ -125,8 +158,11 @@ fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, hoje: Data) -> bool {
     }
     match filtro {
         Filtro::Todos => true,
-        Filtro::APagar => matches!(o.estado, Prevista | Adiada | Parcial | EmAtraso),
-        Filtro::EmAtraso => o.devida_vencida(hoje),
+        // O corte do passado (spec 19 §3.5) tira o que venceu antes do acompanhamento.
+        Filtro::APagar => {
+            !o.cortada(inicio) && matches!(o.estado, Prevista | Adiada | Parcial | EmAtraso)
+        }
+        Filtro::EmAtraso => !o.cortada(inicio) && o.devida_vencida(hoje),
         Filtro::Pagos => matches!(o.estado, PagoInformado | Conciliada),
         // Informado e ainda sem o banco cobrir (D7: o que está a conferir).
         Filtro::SemComprovante => o.a_conferir().0 > 0,
@@ -299,7 +335,16 @@ fn recorrente_do_alvo(c: &Connection, alteracao: &Alteracao) -> Resultado<Option
         | Alteracao::DefinirApelidoDaConta { .. }
         | Alteracao::CriarModelo { .. }
         | Alteracao::NovaVersaoDoCalculo { .. } => None,
+        Alteracao::RecusarNoVigia {
+            recorrente,
+            ocorrencia,
+            ..
+        } => ocorrencia
+            .as_ref()
+            .map(|o| o.recorrente.clone())
+            .or_else(|| recorrente.clone()),
         Alteracao::DefinirAssinatura { recorrente, .. }
+        | Alteracao::DefinirVigias { recorrente, .. }
         | Alteracao::AplicarModelo { recorrente, .. }
         | Alteracao::DefinirParametro { recorrente, .. } => Some(recorrente.clone()),
     })
@@ -542,17 +587,25 @@ impl PlanejamentoSqlite {
                         && !o.suprimida()
                         && matches!(o.natureza, Natureza::Saida)
                         && o.devida_vencida(hoje)
+                        && !o.cortada(dados.inicio)
                 }),
             );
         }
 
         // O resumo é do período inteiro, não do que o filtro ou a busca deixam ver.
         let visiveis: Vec<Ocorrencia> = linhas.iter().filter(|o| !o.suprimida()).cloned().collect();
-        let resumo = resumo::calcular(&visiveis, &atrasadas, &self.saldos.saldos(), hoje);
+        let resumo = resumo::calcular(
+            &visiveis,
+            &atrasadas,
+            &self.saldos.saldos(),
+            dados.inicio,
+            hoje,
+        );
 
         let busca = busca.map(normalizar).filter(|b| !b.trim().is_empty());
         let procura = |o: &Ocorrencia| {
-            (com_suprimidas && filtro == Filtro::Todos || passa_no_filtro(o, filtro, hoje))
+            (com_suprimidas && filtro == Filtro::Todos
+                || passa_no_filtro(o, filtro, dados.inicio, hoje))
                 && busca
                     .as_deref()
                     .is_none_or(|b| normalizar(&o.nome).contains(b.trim()))
@@ -676,7 +729,10 @@ impl Planejamento for PlanejamentoSqlite {
                 dados.inicio,
                 dados.apoio_de(&rec.id, &calculados),
             ) {
-                if o.suprimida() || o.estado == EstadoDaOcorrencia::Dispensada {
+                if o.suprimida()
+                    || o.estado == EstadoDaOcorrencia::Dispensada
+                    || (o.cortada(dados.inicio) && o.pago().is_none())
+                {
                     continue;
                 }
                 let Ok(indice) =
@@ -1093,6 +1149,40 @@ impl Planejamento for PlanejamentoSqlite {
 
     fn conciliacoes_do_compromisso(&self, recorrente: &str) -> Resultado<Vec<crate::Conciliacao>> {
         self.conciliacoes(recorrente)
+    }
+
+    fn vigias(&self, recorrente: &str) -> Resultado<Vec<crate::VigiasDoCompromisso>> {
+        banco::ler_vigias(self.banco.conexao(), Some(recorrente))
+    }
+
+    fn rodar_vigias(&mut self, hoje: Data) -> Resultado<crate::ResumoDaRodada> {
+        vigias::rodar(self, hoje)
+    }
+
+    fn perguntas(&self, hoje: Data) -> Resultado<Vec<crate::Pergunta>> {
+        vigias::perguntas(self, hoje)
+    }
+
+    fn responder(
+        &mut self,
+        pergunta: &str,
+        resposta: crate::Resposta,
+        hoje: Data,
+        autor: &Autor,
+    ) -> Resultado<Recibo> {
+        vigias::responder(self, pergunta, resposta, hoje, autor)
+    }
+
+    fn luzes(
+        &self,
+        periodo: &Periodo,
+        hoje: Data,
+    ) -> Resultado<Vec<(crate::IdOcorrencia, crate::Luzes)>> {
+        vigias::luzes(self, periodo, hoje)
+    }
+
+    fn propor_vigias(&mut self, hoje: Data) -> Resultado<Vec<crate::VigiasDoCompromisso>> {
+        vigias::propor(self, hoje)
     }
 
     fn baixas_pelo_contracheque(

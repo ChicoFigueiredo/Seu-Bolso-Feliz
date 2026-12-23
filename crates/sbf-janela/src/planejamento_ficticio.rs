@@ -1599,7 +1599,16 @@ fn alvo_da(a: &Alteracao) -> Option<String> {
         | Alteracao::DefinirApelidoDaConta { .. }
         | Alteracao::CriarModelo { .. }
         | Alteracao::NovaVersaoDoCalculo { .. } => None,
+        Alteracao::RecusarNoVigia {
+            recorrente,
+            ocorrencia,
+            ..
+        } => ocorrencia
+            .as_ref()
+            .map(|o| o.recorrente.clone())
+            .or_else(|| recorrente.clone()),
         Alteracao::DefinirAssinatura { recorrente, .. }
+        | Alteracao::DefinirVigias { recorrente, .. }
         | Alteracao::AplicarModelo { recorrente, .. }
         | Alteracao::DefinirParametro { recorrente, .. } => Some(recorrente.clone()),
     }
@@ -2216,6 +2225,9 @@ impl PlanejamentoFicticio {
             | Alteracao::DefinirParametro { .. } => Err(ErroDoPlanejamento::Invalida(
                 "o conjunto fictício não tem modelos de compromisso".into(),
             )),
+            Alteracao::DefinirVigias { .. } | Alteracao::RecusarNoVigia { .. } => Err(
+                ErroDoPlanejamento::Invalida("o conjunto fictício não tem vigias".into()),
+            ),
         }
     }
 

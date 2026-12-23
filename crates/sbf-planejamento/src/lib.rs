@@ -33,6 +33,7 @@ mod projecao;
 mod resumo;
 mod rotulo;
 mod servico;
+mod vigia;
 
 pub use banco::{Banco, VERSAO_DO_ESQUEMA};
 pub use modelo::FABRICA_NOME_DO_MODELO;
@@ -49,6 +50,12 @@ pub use servico::hub::{
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
 pub use servico::propostas_do_hub::PropostaDoHubRegistrada;
+pub use vigia::{
+    Acao, Achado, ColetaDaFonte, DocumentoAchado, EntradaDaRodada, EstadoDoVigia, Faixa,
+    FeitoPeloVigia, LuzDaProva, Luzes, Motivo, Paga, Pergunta, PreTeste, Procura, Quem, Recusa,
+    Resposta, ResumoDaRodada, Rodada, Vigia, VigiasDoCompromisso, Vinculo, avaliar, id_da_pergunta,
+    luzes_da_ocorrencia, pre_testar, rascunhos_do_historico, vigentes,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -537,6 +544,9 @@ pub struct MovimentoDoExtrato {
     /// O CPF/CNPJ da contraparte, às vezes formatado. Dado pessoal: nunca vai a log.
     #[serde(default)]
     pub contraparte_doc: Option<String>,
+    /// O CNPJ do estabelecimento, numa compra no cartão. Dado pessoal: nunca vai a log.
+    #[serde(default)]
+    pub cnpj_do_comerciante: Option<String>,
 }
 
 /// Uma conciliação gravada da ocorrência, com o movimento do extrato quando ele ainda aparece
@@ -1114,6 +1124,21 @@ pub enum Alteracao {
     DesvincularDocumento {
         id: String,
     },
+    /// Grava a lista de vigias do compromisso a partir de `desde` (spec 19); `None` tira a
+    /// lista desse `desde`.
+    DefinirVigias {
+        recorrente: String,
+        desde: Competencia,
+        vigias: Option<Vec<Vigia>>,
+    },
+    /// O usuário recusou o que um vigia perguntou: os `achados` não voltam para a ocorrência
+    /// e, sem achados, a pergunta não é refeita.
+    RecusarNoVigia {
+        pergunta: String,
+        recorrente: Option<String>,
+        ocorrencia: Option<IdOcorrencia>,
+        achados: Vec<String>,
+    },
     /// Desfaz uma conciliação (confirmada ou sugerida): exclusão lógica, com histórico. A
     /// ocorrência volta a poder ser sugerida.
     Desconciliar {
@@ -1515,6 +1540,53 @@ pub trait Planejamento {
         let _ = (periodo, hoje);
         Ok(0)
     }
+
+    /// Todas as listas de vigias do compromisso, da competência mais antiga à mais nova. O
+    /// padrão é nenhuma.
+    fn vigias(&self, recorrente: &str) -> Resultado<Vec<VigiasDoCompromisso>> {
+        let _ = recorrente;
+        Ok(Vec::new())
+    }
+
+    /// Roda os vigias e grava o que decidiram, com autor `Regra { "vigia:<id>" }`. Rodar de
+    /// novo sem novidade não faz nada.
+    fn rodar_vigias(&mut self, hoje: Data) -> Resultado<ResumoDaRodada> {
+        let _ = hoje;
+        Ok(ResumoDaRodada::default())
+    }
+
+    /// As perguntas que só o usuário responde. Não grava nada.
+    fn perguntas(&self, hoje: Data) -> Resultado<Vec<Pergunta>> {
+        let _ = hoje;
+        Ok(Vec::new())
+    }
+
+    /// Responde uma pergunta. Responder de novo a mesma devolve o mesmo recibo. O
+    /// `alteracao_id` do recibo é o que o [`Planejamento::desfazer`] desfaz.
+    fn responder(
+        &mut self,
+        pergunta: &str,
+        resposta: Resposta,
+        hoje: Data,
+        autor: &Autor,
+    ) -> Resultado<Recibo> {
+        let _ = (pergunta, resposta, hoje, autor);
+        Err(ErroDoPlanejamento::Invalida(
+            "este planejamento não tem vigias".to_owned(),
+        ))
+    }
+
+    /// As duas luzes de cada ocorrência do período (e das atrasadas de antes).
+    fn luzes(&self, periodo: &Periodo, hoje: Data) -> Resultado<Vec<(IdOcorrencia, Luzes)>> {
+        let _ = (periodo, hoje);
+        Ok(Vec::new())
+    }
+
+    /// Cria rascunhos de vigia, das conciliações passadas, para quem nunca teve vigia.
+    fn propor_vigias(&mut self, hoje: Data) -> Resultado<Vec<VigiasDoCompromisso>> {
+        let _ = hoje;
+        Ok(Vec::new())
+    }
 }
 
 /// Os saldos das contas, vindos de fora (a Pluggy no inventário).
@@ -1526,6 +1598,17 @@ pub trait FonteDeSaldos {
 /// inclusive.
 pub trait FonteDeMovimentos {
     fn movimentos(&self, de: Data, ate: Data) -> Vec<MovimentoDoExtrato>;
+}
+
+/// Os documentos do cofre com os campos que o reconhecimento tirou, vindos de fora: os que
+/// chegaram de `desde` em diante.
+pub trait FonteDeDocumentos {
+    fn documentos(&self, desde: Data) -> Vec<DocumentoAchado>;
+}
+
+/// Até quando cada fonte trouxe dado (o estado do worker), para as luzes.
+pub trait FonteDeColetas {
+    fn coletas(&self) -> Vec<ColetaDaFonte>;
 }
 
 /// Sem extrato.

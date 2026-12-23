@@ -107,6 +107,17 @@ pub enum Evento<'a> {
         /// Arquivos novos.
         novos: usize,
     },
+    /// Rodada dos vigias (só contagens: nem compromisso, nem documento, nem valor).
+    Vigias {
+        /// Ocorrências conciliadas.
+        conciliados: usize,
+        /// Documentos vinculados.
+        vinculados: usize,
+        /// Perguntas em aberto.
+        perguntas: usize,
+        /// Ligações que não puderam ser gravadas.
+        falhas: usize,
+    },
     /// Coleta da Pluggy (só contagens).
     Pluggy {
         /// Transações lidas.
@@ -236,6 +247,15 @@ impl fmt::Display for Evento<'_> {
             Self::Telegram { conversas, novos } => {
                 write!(f, "telegram conversas={conversas} novos={novos}")
             }
+            Self::Vigias {
+                conciliados,
+                vinculados,
+                perguntas,
+                falhas,
+            } => write!(
+                f,
+                "vigias conciliados={conciliados} vinculados={vinculados} perguntas={perguntas} falhas={falhas}"
+            ),
             Self::Pluggy {
                 transacoes,
                 novas,

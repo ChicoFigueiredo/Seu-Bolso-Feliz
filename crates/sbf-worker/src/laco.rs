@@ -469,6 +469,34 @@ pub const INTERVALO_DOS_PONTOS: u64 = 6 * 3600;
 /// [`crate::estado::VALIDADE_S`].
 pub const BATIMENTO_DO_ESTADO: u64 = 10;
 
+/// O que uma rodada dos vigias fez.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ResumoDosVigias {
+    /// Ocorrências conciliadas.
+    pub conciliados: usize,
+    /// Documentos vinculados.
+    pub vinculados: usize,
+    /// Os compromissos que ganharam prova, sem repetir.
+    pub compromissos: Vec<String>,
+    /// Perguntas em aberto.
+    pub perguntas: usize,
+    /// Ligações que não puderam ser gravadas.
+    pub falhas: usize,
+}
+
+/// A rodada dos vigias (spec 19 §3.4). `None`: não há onde rodar (sem planejamento, ou numa
+/// versão anterior à dos vigias).
+pub trait RodadaDosVigias {
+    /// Uma rodada.
+    ///
+    /// # Errors
+    /// A categoria da falha.
+    fn rodar(&mut self) -> Result<Option<ResumoDosVigias>, Falha>;
+}
+
+/// De quanto em quanto tempo os vigias rodam sem novidade, em segundos.
+pub const INTERVALO_DOS_VIGIAS: u64 = 3600;
+
 /// O que o `sbf` entrega ao worker para a ponte com o Hub subir: a credencial M2M (do
 /// Chaveiro), o plano do controle mensal (o adaptador sobre o `sbf-planejamento`) e, para o
 /// comprovante compartilhado pelo celular, o recebedor que grava no cofre. A credencial e o plano
@@ -532,6 +560,10 @@ pub struct Worker {
     leitor: Option<Box<dyn LeitorDeImagens>>,
     passada: Option<Box<dyn PassadaDePadroes>>,
     reconhecedor_de_pastas: Option<Box<dyn ReconhecedorDePastas>>,
+    rodada_dos_vigias: Option<Box<dyn RodadaDosVigias>>,
+    /// Chegou coisa nova desde a última rodada.
+    novidade_para_os_vigias: bool,
+    proximos_vigias: u64,
     registro: Registro,
     /// A ponte com o Chico Hub (estado observável e eventos) e o que ela precisa para subir.
     ponte: Ponte,
@@ -611,8 +643,10 @@ impl Worker {
         crate::estado::limpar_temporarios(&dados.estado());
         // As fontes valem entre uma subida e outra do worker.
         let fontes = crate::estado::fontes(&dados.pasta);
+        let vigias = crate::estado::vigias(&dados.pasta);
         let estado = EstadoDoWorker {
             fontes,
+            vigias,
             pid: std::process::id(),
             versao: env!("CARGO_PKG_VERSION").to_owned(),
             iniciado_em: agora_,
@@ -634,6 +668,9 @@ impl Worker {
             leitor: None,
             passada: None,
             reconhecedor_de_pastas: None,
+            rodada_dos_vigias: None,
+            novidade_para_os_vigias: false,
+            proximos_vigias: agora_,
             registro,
             ponte: Ponte::nova(),
             hub: None,
@@ -738,6 +775,14 @@ impl Worker {
     #[must_use]
     pub fn com_reconhecimento_das_pastas(mut self, r: Box<dyn ReconhecedorDePastas>) -> Self {
         self.reconhecedor_de_pastas = Some(r);
+        self
+    }
+
+    /// Liga os vigias: rodam depois de coleta ou reconhecimento com novidade, e de hora em
+    /// hora.
+    #[must_use]
+    pub fn com_vigias(mut self, rodada: Box<dyn RodadaDosVigias>) -> Self {
+        self.rodada_dos_vigias = Some(rodada);
         self
     }
 
@@ -853,6 +898,7 @@ impl Worker {
             }
             match r.reconhecer(a, cancelar) {
                 Ok(()) => {
+                    self.novidade_para_os_vigias = true;
                     let v = r.vinculos_do_ultimo();
                     vinculados += v.novos;
                     if let Some(f) = v.falha {
@@ -897,6 +943,7 @@ impl Worker {
 
     fn coletou(&mut self, origem: &str, novos: u64, agora_: u64) {
         if novos > 0 {
+            self.novidade_para_os_vigias = true;
             self.estado.ultima_coleta = Some(UltimaColeta {
                 quando: agora_,
                 origem: origem.to_owned(),
@@ -926,6 +973,7 @@ impl Worker {
     pub fn coletar_tudo(&mut self, agora_: u64, cancelar: &AtomicBool) {
         self.adiantar_fontes(agora_);
         self.passo_das_fontes(agora_, cancelar);
+        self.passo_dos_vigias(agora_, cancelar);
         self.gravar_estado();
     }
 
@@ -1136,9 +1184,53 @@ impl Worker {
             self.proximos_pontos = agora_ + INTERVALO_DOS_PONTOS;
             self.passo_dos_pontos();
         }
+        self.passo_dos_vigias(agora_, cancelar);
         self.sincronizar_a_ponte();
         if self.sujo || agora_.saturating_sub(self.gravado_em) >= 10 {
             self.gravar_estado();
+        }
+    }
+
+    fn passo_dos_vigias(&mut self, agora_: u64, cancelar: &AtomicBool) {
+        if cancelar.load(Ordering::Relaxed)
+            || !(self.novidade_para_os_vigias || agora_ >= self.proximos_vigias)
+        {
+            return;
+        }
+        let Some(mut v) = self.rodada_dos_vigias.take() else {
+            return;
+        };
+        self.novidade_para_os_vigias = false;
+        self.proximos_vigias = agora_ + INTERVALO_DOS_VIGIAS;
+        match v.rodar() {
+            Ok(Some(r)) => self.anotar_vigias(r, agora_),
+            Ok(None) => {}
+            Err(f) => self.falhou("vigias", f),
+        }
+        self.rodada_dos_vigias = Some(v);
+    }
+
+    fn anotar_vigias(&mut self, r: ResumoDosVigias, agora_: u64) {
+        let _ = self.registro.registrar(&Evento::Vigias {
+            conciliados: r.conciliados,
+            vinculados: r.vinculados,
+            perguntas: r.perguntas,
+            falhas: r.falhas,
+        });
+        let contagem = |n: usize| u32::try_from(n).unwrap_or(u32::MAX);
+        let estado = self.estado.vigias.get_or_insert_default();
+        estado.quando = agora_;
+        estado.perguntas = contagem(r.perguntas);
+        // A rodada sem achado não apaga o da anterior.
+        if r.conciliados + r.vinculados > 0 {
+            estado.achou_em = Some(agora_);
+            estado.conciliados = contagem(r.conciliados);
+            estado.vinculados = contagem(r.vinculados);
+            estado.compromissos = r.compromissos;
+        }
+        self.sujo = true;
+        if r.falhas > 0 {
+            self.falhou("vigias", Falha::Banco);
         }
     }
 

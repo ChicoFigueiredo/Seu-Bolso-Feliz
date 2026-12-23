@@ -30,8 +30,10 @@ fn abrir_planejamento(arquivo: &Path) -> Result<Box<dyn sbf_planejamento::Planej
     let banco = sbf_planejamento::Banco::abrir(arquivo).map_err(|e| e.to_string())?;
     let cofre = arquivo.parent().unwrap_or(Path::new("."));
     Ok(Box::new(crate::script::com_calculo(
-        sbf_planejamento::PlanejamentoSqlite::novo(banco, saldos_do_cofre(cofre))
-            .com_movimentos(movimentos_do_cofre(cofre)),
+        crate::vigias::ligar_fontes(
+            sbf_planejamento::PlanejamentoSqlite::novo(banco, saldos_do_cofre(cofre)),
+            cofre,
+        ),
     )))
 }
 

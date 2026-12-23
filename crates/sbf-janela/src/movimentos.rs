@@ -714,6 +714,7 @@ mod testes {
                 tipo: "credito".into(),
                 contraparte: None,
                 contraparte_doc: None,
+                cnpj_do_comerciante: None,
             },
             bate_assinatura: true,
             mesma_conta,
@@ -1008,6 +1009,7 @@ mod testes {
             tipo: "debito".into(),
             contraparte: favorecido.map(str::to_owned),
             contraparte_doc: Some("000.000.000-00".into()),
+            cnpj_do_comerciante: None,
         });
         g
     }

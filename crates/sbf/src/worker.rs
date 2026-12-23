@@ -47,7 +47,7 @@ fn valor<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
 }
 
 /// A pasta de dados do app, fora do cofre (onde a janela guarda `nuvens.json`).
-fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
+pub(crate) fn pasta_de_dados(cofre: &Path) -> Result<PathBuf, String> {
     let pasta = sbf_chaveiro::pasta_de_dados_do_app().map_err(|e| e.to_string())?;
     sbf_chaveiro::garantir_fora_do_cofre(&pasta, cofre).map_err(|e| e.to_string())?;
     Ok(pasta)
@@ -306,6 +306,9 @@ fn montar_o_worker(dados: Dados, config: Config) -> sbf_worker::Resultado<Worker
     let dados_do_rag = dados.clone();
     let dados_do_ocr = dados.clone();
     let dados_dos_padroes = dados.clone();
+    let vigias = Box::new(crate::vigias::VigiasReais {
+        cofre: dados.cofre.clone(),
+    });
     let pluggy = Box::new(crate::pluggy::PluggyReal {
         dados: dados.clone(),
     });
@@ -319,6 +322,7 @@ fn montar_o_worker(dados: Dados, config: Config) -> sbf_worker::Resultado<Worker
         .com_telegram(telegram)
         .com_gmail(gmail)
         .com_pluggy(pluggy)
+        .com_vigias(vigias)
         .com_roteiros(Box::new(crate::roteiros::RoteirosReais::novo(
             dados_dos_roteiros,
         )))

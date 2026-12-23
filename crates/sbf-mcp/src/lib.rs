@@ -22,6 +22,7 @@ pub mod regras;
 pub mod roteiros_escritos;
 pub mod servidor;
 pub mod telegram;
+pub mod vigias;
 
 pub use ferramentas::{ColetorDoGmail, Nucleo, ParamsDeColetaDoGmail};
 pub use plano::Fabrica;

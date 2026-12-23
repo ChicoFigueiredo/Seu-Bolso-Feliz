@@ -53,6 +53,7 @@ mod servidor;
 mod telegram;
 mod triagem;
 mod versao;
+mod vigias;
 mod worker;
 
 use std::path::PathBuf;
@@ -510,7 +511,7 @@ fn preparar_cena_da_caixa(
     }
 }
 
-const AJUDA: &str = "uso: sbf | sbf --demonstracao | sbf --inventario <pasta-do-cofre> | sbf reprojetar --inventario <pasta-do-cofre> | sbf mcp --inventario <pasta-do-cofre> | sbf planejamento importar|ocultos|conciliar|contas --inventario <pasta-do-cofre> | sbf reconhecer --inventario <pasta-do-cofre> --arquivo <caminho> | sbf regras --inventario <pasta-do-cofre> <subcomando> (veja `sbf regras --ajuda`) | sbf roteiros escrito [--dados <pasta>] importar|listar|mostrar|testar|ativar|desativar (veja `sbf roteiros --ajuda`) | sbf rita --documento <sha|caminho> \"pedido\" (veja `sbf rita --ajuda`) | sbf servidor [--endereco 127.0.0.1:PORTA] | sbf worker rodar|coletar|instalar|desinstalar|estado | sbf hub credencial|estado|manifesto | sbf gmail coletar --inventario <pasta-do-cofre> [--consulta \"<query>\"] [--desde AAAA-MM-DD] [--limite N] | sbf telegram entrar|sair|conversas|seguir|deixar|coletar|estado | sbf pluggy credencial|coletar|estado | sbf coletor-vps [gmail|pluggy|comparar] | sbf canais [vincular-telegram|alertas|nivel|desvincular] | sbf estacao importar-credencial [--servidor <url>] | sbf --versao";
+const AJUDA: &str = "uso: sbf | sbf --demonstracao | sbf --inventario <pasta-do-cofre> | sbf reprojetar --inventario <pasta-do-cofre> | sbf mcp --inventario <pasta-do-cofre> | sbf planejamento importar|ocultos|conciliar|contas --inventario <pasta-do-cofre> | sbf reconhecer --inventario <pasta-do-cofre> --arquivo <caminho> | sbf regras --inventario <pasta-do-cofre> <subcomando> (veja `sbf regras --ajuda`) | sbf roteiros escrito [--dados <pasta>] importar|listar|mostrar|testar|ativar|desativar (veja `sbf roteiros --ajuda`) | sbf rita --documento <sha|caminho> \"pedido\" (veja `sbf rita --ajuda`) | sbf servidor [--endereco 127.0.0.1:PORTA] | sbf worker rodar|coletar|instalar|desinstalar|estado | sbf vigias rodar|propor|perguntas|luzes --inventario <pasta-do-cofre> [--simular] | sbf hub credencial|estado|manifesto | sbf gmail coletar --inventario <pasta-do-cofre> [--consulta \"<query>\"] [--desde AAAA-MM-DD] [--limite N] | sbf telegram entrar|sair|conversas|seguir|deixar|coletar|estado | sbf pluggy credencial|coletar|estado | sbf coletor-vps [gmail|pluggy|comparar] | sbf canais [vincular-telegram|alertas|nivel|desvincular] | sbf estacao importar-credencial [--servidor <url>] | sbf --versao";
 
 /// Gancho de pânico (achado A16 da revisão de segurança): mostra uma mensagem genérica e só
 /// o local (arquivo e linha). **Nunca o payload**, que pode carregar trecho de PDF ou outro
@@ -564,6 +565,7 @@ fn main() -> ExitCode {
         Some("servidor") => servidor::rodar(&args[1..]),
         Some("coletor-vps") => coletor::rodar(&args[1..]),
         Some("worker") => worker::rodar(&args[1..]),
+        Some("vigias") => vigias::rodar(&args[1..]),
         Some("gmail") | Some("email") => email::rodar(&args[1..]),
         Some("hub") => hub::rodar(&args[1..]),
         Some("telegram") => telegram::rodar(&args[1..]),

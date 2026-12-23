@@ -480,8 +480,88 @@ CREATE TABLE IF NOT EXISTS identidade_da_entrada (
 CREATE INDEX IF NOT EXISTS identidade_por_regra ON identidade_da_entrada (regra, identidade);
 ";
 
+/// Os campos do último reconhecimento de cada documento (a `entrada` é o sha256), com ou sem
+/// proposta: os vigias os leem sem abrir o arquivo de novo. Sem o CPF/CNPJ da contraparte e
+/// sem as linhas de exibição, como a `proposta`.
+const ESQUEMA_4: &str = "
+CREATE TABLE IF NOT EXISTS campos_da_entrada (
+    entrada TEXT PRIMARY KEY,
+    conteudo TEXT NOT NULL,
+    em TEXT NOT NULL
+);
+";
+
 /// As migrações, em ordem; `PRAGMA user_version` guarda quantas já rodaram.
-const MIGRACOES: &[&str] = &[ESQUEMA_1, ESQUEMA_2, ESQUEMA_3];
+const MIGRACOES: &[&str] = &[ESQUEMA_1, ESQUEMA_2, ESQUEMA_3, ESQUEMA_4];
+
+/// As linhas de `exibir` são só para a tela e podem ter texto do documento, e o CPF/CNPJ da
+/// contraparte nunca fica gravado, nem como campo extraído.
+fn sem_o_que_nao_se_grava(r: &Reconhecimento) -> Reconhecimento {
+    let mut limpo = Reconhecimento {
+        exibir: Vec::new(),
+        ..r.clone()
+    };
+    limpo
+        .campos
+        .retain(|_, c| !matches!(&c.de_onde, DeOnde::Dica { nome } if nome == "contraparte_doc"));
+    limpo
+}
+
+fn e_sha256(entrada: &str) -> bool {
+    entrada.len() == 64 && entrada.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// O que os padrões gravaram de cada documento (sha256 → último reconhecimento): os campos
+/// lidos e, para o que é de antes da tabela própria, os das propostas. Abre só para leitura,
+/// sem migrar nada; sem arquivo ou sem as tabelas, vazio.
+///
+/// # Errors
+/// [`ErroDasRegras::Banco`].
+pub fn campos_das_entradas(caminho: &Path) -> Resultado<BTreeMap<String, Reconhecimento>> {
+    let mut saida = BTreeMap::new();
+    if !caminho.is_file() {
+        return Ok(saida);
+    }
+    let conn = Connection::open_with_flags(caminho, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .map_err(banco)?;
+    conn.busy_timeout(std::time::Duration::from_secs(5))
+        .map_err(banco)?;
+    // A ordem faz o mais novo, e depois a tabela própria, valerem.
+    for (tabela, sql) in [
+        (
+            "proposta",
+            "SELECT entrada, conteudo FROM proposta ORDER BY id",
+        ),
+        (
+            "campos_da_entrada",
+            "SELECT entrada, conteudo FROM campos_da_entrada",
+        ),
+    ] {
+        let existe: bool = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                [tabela],
+                |r| r.get::<_, i64>(0).map(|n| n > 0),
+            )
+            .map_err(banco)?;
+        if !existe {
+            continue;
+        }
+        let mut st = conn.prepare(sql).map_err(banco)?;
+        let linhas = st
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(banco)?;
+        for linha in linhas {
+            let (entrada, conteudo) = linha.map_err(banco)?;
+            if e_sha256(&entrada)
+                && let Ok(r) = serde_json::from_str(&conteudo)
+            {
+                saida.insert(entrada, r);
+            }
+        }
+    }
+    Ok(saida)
+}
 
 const COLUNAS_DA_VERSAO: &str = "regra, versao, definicao, script, checksum, autor, motivo, \
      criada_em, estado, aceitas_seguidas, ativada_em, consolidada_em, desativada_em";
@@ -1170,6 +1250,23 @@ impl Catalogo {
             )
             .map_err(banco)?;
         }
+        // Só o que um padrão em uso leu, e só de documento (a `entrada` é o sha256).
+        if let Decisao::Reconhecido(r) = &leitura.decisao
+            && matches!(r.estado, Estado::Ativa | Estado::Consolidada)
+            && e_sha256(&leitura.entrada)
+        {
+            tx.execute(
+                "INSERT INTO campos_da_entrada (entrada, conteudo, em) VALUES (?1, ?2, ?3)
+                 ON CONFLICT (entrada) DO UPDATE
+                 SET conteudo = excluded.conteudo, em = excluded.em",
+                params![
+                    leitura.entrada,
+                    serde_json::to_string(&sem_o_que_nao_se_grava(r)).map_err(banco)?,
+                    agora()
+                ],
+            )
+            .map_err(banco)?;
+        }
         for e in &leitura.execucoes {
             if e.resultado == ResultadoDaExecucao::NaoSeAplica {
                 continue;
@@ -1276,17 +1373,7 @@ impl Catalogo {
     /// # Errors
     /// [`ErroDasRegras::Banco`].
     pub fn registrar_proposta(&mut self, r: &Reconhecimento, entrada: &str) -> Resultado<bool> {
-        // As linhas de `exibir` são só para a tela e podem ter texto do documento: não ficam
-        // gravadas.
-        // O CPF/CNPJ da contraparte nunca fica gravado, nem como campo extraído.
-        let mut sem_exibir = Reconhecimento {
-            exibir: Vec::new(),
-            ..r.clone()
-        };
-        sem_exibir.campos.retain(
-            |_, c| !matches!(&c.de_onde, DeOnde::Dica { nome } if nome == "contraparte_doc"),
-        );
-        let conteudo = serde_json::to_string(&sem_exibir).map_err(banco)?;
+        let conteudo = serde_json::to_string(&sem_o_que_nao_se_grava(r)).map_err(banco)?;
         let n = self
             .conn
             .execute(
