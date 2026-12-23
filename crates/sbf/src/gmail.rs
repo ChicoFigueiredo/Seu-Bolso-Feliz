@@ -23,7 +23,7 @@ use std::sync::atomic::AtomicBool;
 
 use sbf_chaveiro::Chaveiro;
 use sbf_gmail::config::{ARQUIVO_DA_CONFIG, Config, Conta, arquivo_dos_rotulos};
-use sbf_gmail::credenciais::{Credenciais, marcar_vencida, presentes};
+use sbf_gmail::credenciais::{Credenciais, impressao, marcar_vencida, presentes};
 use sbf_gmail::{ClienteReal, Erro, OpcoesDaColeta, ReconhecimentoDoCofre, ResumoDaColeta};
 use sbf_worker::laco::{ColetorDeGmail, Dados, ResumoDoGmail};
 use sbf_worker::registro::Falha;
@@ -285,6 +285,18 @@ pub fn resumo_em_json(r: &ResumoDaColeta) -> serde_json::Value {
 /// conectadas, cada rótulo no seu checkpoint.
 pub struct GmailReal {
     pub dados: Dados,
+    /// Como foi cada conta na última coleta, para o estado das fontes.
+    ultimas: Vec<(String, Option<Falha>)>,
+}
+
+impl GmailReal {
+    #[must_use]
+    pub fn novo(dados: Dados) -> Self {
+        Self {
+            dados,
+            ultimas: Vec::new(),
+        }
+    }
 }
 
 /// O erro da coleta como categoria do log do worker.
@@ -308,6 +320,10 @@ impl ColetorDeGmail for GmailReal {
             &OpcoesDaColeta::default(),
             cancelar,
         );
+        self.ultimas = resultados
+            .iter()
+            .map(|(id, r)| (id.clone(), r.as_ref().err().map(falha_de)))
+            .collect();
         if resultados.is_empty() {
             // Nenhuma conta conectada (ainda): não é falha.
             return Ok(ResumoDoGmail::default());
@@ -319,11 +335,20 @@ impl ColetorDeGmail for GmailReal {
         })
     }
 
-    fn pode_tentar_de_novo(&mut self) -> bool {
+    fn marca_da_credencial(&mut self) -> String {
         let chaveiro = Chaveiro::abrir_na_pasta_padrao().ok();
         let dados = pasta_de_dados();
-        contas(dados.as_deref(), chaveiro.as_ref())
-            .is_ok_and(|cfg| cfg.contas.iter().any(|c| tentavel(c, chaveiro.as_ref())))
+        let Ok(cfg) = contas(dados.as_deref(), chaveiro.as_ref()) else {
+            return String::new();
+        };
+        marca_das_contas(cfg.contas.iter().filter_map(|c| {
+            let cred = Credenciais::do_ambiente(chaveiro.as_ref(), c.alvo()).ok()?;
+            Some((c.id.as_str(), cred))
+        }))
+    }
+
+    fn contas_do_ultimo(&mut self) -> Vec<(String, Option<Falha>)> {
+        std::mem::take(&mut self.ultimas)
     }
 
     fn contas_vencidas(&mut self) -> Vec<String> {
@@ -340,9 +365,39 @@ impl ColetorDeGmail for GmailReal {
     }
 }
 
+/// A marca das credenciais de todas as contas: muda com login novo, conta nova ou troca do
+/// aplicativo, e nunca leva o segredo (só impressões).
+fn marca_das_contas<'a>(contas: impl Iterator<Item = (&'a str, Credenciais)>) -> String {
+    contas
+        .map(|(id, c)| {
+            let app = impressao(&format!("{}\n{}", *c.client_id, *c.client_secret));
+            format!("{id}:{}:{app};", c.impressao_do_token())
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod testes {
     use super::*;
+
+    #[test]
+    fn a_marca_muda_com_o_token_e_nao_leva_o_segredo() {
+        let cred = |token: &str| Credenciais {
+            client_id: String::from("id-ficticio").into(),
+            client_secret: String::from("segredo-ficticio").into(),
+            refresh_token: String::from(token).into(),
+        };
+        let um = marca_das_contas([("gmail", cred("token-um"))].into_iter());
+        assert_eq!(
+            um,
+            marca_das_contas([("gmail", cred("token-um"))].into_iter())
+        );
+        assert_ne!(
+            um,
+            marca_das_contas([("gmail", cred("token-dois"))].into_iter())
+        );
+        assert!(!um.contains("segredo-ficticio") && !um.contains("token-um"));
+    }
 
     fn a(v: &[&str]) -> Vec<String> {
         v.iter().map(|s| (*s).to_owned()).collect()

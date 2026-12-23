@@ -309,10 +309,8 @@ fn rodar_o_laco(cofre: &Path) -> ExitCode {
             // O e-mail sempre liga: a cada intervalo o coletor olha as contas conectadas (chaveiro,
             // ambiente ou .env) na hora, então um login feito com o worker rodando vale sem
             // reiniciar. Sem conta conectada não é falha. Autorização vencida suspende (veja
-            // `ColetorDeGmail::pode_tentar_de_novo`).
-            w = w.com_gmail(Box::new(crate::gmail::GmailReal {
-                dados: dados_do_gmail,
-            }));
+            // `ColetorDeGmail::marca_da_credencial`).
+            w = w.com_gmail(Box::new(crate::gmail::GmailReal::novo(dados_do_gmail)));
             // A ponte com o Chico Hub (spec 18): só abre o chaveiro e só sobe com `hub.ativo`. O
             // plano real é injetado em `hub::plano_do_hub`; sem ele a ponte não sobe.
             if hub_ativo {
