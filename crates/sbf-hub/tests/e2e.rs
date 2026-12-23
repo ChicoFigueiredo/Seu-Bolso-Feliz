@@ -9,8 +9,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
 
 use comum::{CLIENT_ID, GatewayFalso, SEGREDO, ciclos_em};
-use sbf_hub::falso::{PlanoFalso, RelogioFalso, linha_de_teste, pausada_de_teste};
-use sbf_hub::plano::{EstadoDaLinha, PlanoDoHub};
+use sbf_hub::falso::{
+    PlanoFalso, RelogioFalso, linha_de_teste, pausada_de_teste, pergunta_de_teste,
+};
+use sbf_hub::plano::{EstadoDaLinha, MotivoDaDecisao, PlanoDoHub};
 use sbf_hub::telas::{ciclo_a, id_da_tela_da_linha, id_da_tela_do_ciclo, ordem_do_ciclo};
 use sbf_hub::{Config, Credenciais, EstadoDaPonte, Ponte};
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
@@ -1500,4 +1502,71 @@ fn estado_ausente_ou_corrompido_cai_no_comportamento_de_hoje() {
         assert_eq!(ciclos_em(&c.g.estado()).len(), 13, "caso {nome}");
         assert_eq!(ordens_lembradas(&arquivo).len(), 13, "caso {nome}");
     }
+}
+
+#[test]
+fn perguntas_dos_vigias_publicam_respondem_uma_vez_e_se_desfazem() {
+    let pergunta = "perg-0123456789abcdef0123";
+    let c = Cenario::novo(MEIO_DIA);
+    c.plano.definir_perguntas(vec![pergunta_de_teste(
+        pergunta,
+        MotivoDaDecisao::ForaDaFaixa,
+        d("2026-12-04"),
+    )]);
+    let mut c = c;
+    c.ligar(SEGREDO);
+    c.esperar_home();
+    assert!(c.g.esperar(3000, |e| e.telas.contains_key("decidir")));
+    assert!(c.g.tela(pergunta).is_some());
+    let card = c.g.tela("ciclo-2026-11").unwrap().to_string();
+    assert!(card.contains("1 para decidir"), "{card}");
+    // Só o card corrente leva a linha.
+    assert!(
+        !c.g.tela("ciclo-2026-12")
+            .map_or(String::new(), |t| t.to_string())
+            .contains("para decidir")
+    );
+
+    let params = json!({"pergunta": pergunta, "resposta": "nao_e"});
+    c.relogio.avancar(5_000);
+    c.g.enfileirar("d-1", pergunta, "decidir", &params);
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("d-1")));
+    assert_eq!(c.g.resultado("d-1").unwrap()["ok"], true);
+    let tela = c.g.tela(pergunta).unwrap().to_string();
+    assert!(
+        tela.contains("Respondido") && tela.contains("desfazer-decisao"),
+        "{tela}"
+    );
+    let card = c.g.tela("ciclo-2026-11").unwrap().to_string();
+    assert!(!card.contains("para decidir"), "{card}");
+
+    // Outro toque na mesma pergunta: já resolvida, sem erro e sem efeito.
+    c.g.enfileirar("d-2", pergunta, "decidir", &params);
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("d-2")));
+    assert_eq!(
+        c.g.resultado("d-2").unwrap(),
+        json!({"ok": true, "message": "Isto já foi resolvido."})
+    );
+    assert_eq!(c.plano.efeitos(), 1);
+
+    c.g.enfileirar(
+        "u-1",
+        pergunta,
+        "desfazer-decisao",
+        &json!({"alteracao": "alt1"}),
+    );
+    assert!(c.g.esperar(3000, |e| e.resultados.contains_key("u-1")));
+    assert!(
+        c.g.tela("ciclo-2026-11")
+            .unwrap()
+            .to_string()
+            .contains("1 para decidir")
+    );
+}
+
+#[test]
+fn sem_perguntas_nao_ha_tela_de_decidir() {
+    let c = Cenario::iniciar(MEIO_DIA);
+    c.esperar_tudo();
+    assert!(c.g.tela("decidir").is_none());
 }
