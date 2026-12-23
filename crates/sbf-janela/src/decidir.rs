@@ -356,7 +356,10 @@ fn do_sem_dono(d: Option<&DocumentoAchado>) -> Cartao {
         .and_then(|d| d.favorecido.clone())
         .unwrap_or_else(|| "quem não reconheci".to_owned());
     let titulo = match d.map(|d| (d.tipo.as_str(), d.comprova_pagamento)) {
-        Some((_, true)) => format!("De que é este pagamento para {quem}?"),
+        Some((_, true)) => match d.and_then(|d| d.favorecido.as_deref()) {
+            Some(favorecido) => format!("De que é este pagamento para {favorecido}?"),
+            None => "De que é este pagamento?".to_owned(),
+        },
         Some(("boleto", _)) => format!("Chegou um boleto de {quem}. O que ele é?"),
         Some(("fatura", _)) => format!("Chegou uma fatura de {quem}. O que ela é?"),
         _ => format!("Chegou um documento de {quem}. O que ele é?"),
