@@ -49,6 +49,12 @@ pub struct EstadoDaFonte {
     pub falhas_seguidas: u32,
 }
 
+/// O estado dos vigias guardado em `worker-estado.json` na pasta de dados.
+#[must_use]
+pub fn vigias(pasta: &Path) -> Option<EstadoDosVigias> {
+    EstadoDoWorker::ler(&pasta.join("worker-estado.json")).and_then(|e| e.vigias)
+}
+
 /// O estado das fontes guardado em `worker-estado.json` na pasta de dados (vazio sem arquivo).
 #[must_use]
 pub fn fontes(pasta: &Path) -> BTreeMap<String, EstadoDaFonte> {
@@ -91,6 +97,25 @@ pub(crate) fn limpar_temporarios(estado: &Path) {
     }
 }
 
+/// O que os vigias acharam, para a janela dizer "desde ontem os vigias acharam…". Os nomes
+/// dos compromissos ficam só neste arquivo, local e 0600; nunca vão ao log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct EstadoDosVigias {
+    /// A última rodada (segundos unix).
+    pub quando: u64,
+    /// Perguntas em aberto na última rodada.
+    pub perguntas: u32,
+    /// Quando foi a última rodada que achou algo; os três campos abaixo são dela.
+    pub achou_em: Option<u64>,
+    /// Ocorrências conciliadas.
+    pub conciliados: u32,
+    /// Documentos vinculados.
+    pub vinculados: u32,
+    /// Os compromissos que ganharam prova.
+    pub compromissos: Vec<String>,
+}
+
 /// O estado do worker.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(default)]
@@ -123,6 +148,8 @@ pub struct EstadoDoWorker {
     pub gmail_contas_vencidas: u32,
     /// Falhas desde que subiu.
     pub falhas: u32,
+    /// A última rodada dos vigias (`None`: ainda não rodaram).
+    pub vigias: Option<EstadoDosVigias>,
     /// O estado de cada fonte.
     pub fontes: BTreeMap<String, EstadoDaFonte>,
     /// A ponte com o Chico Hub (`None`: o worker não a conhece, como num estado antigo).

@@ -15,8 +15,8 @@ use sbf_worker::laco::{
     Analista, ArquivoNovo, ColetorDeGmail, ColetorDeMensageiros, ColetorDeNuvem, ColetorDePluggy,
     ColetorDeTelegram, Dados, Indexador, LeitorDeImagens, PassadaDePadroes, ReconhecedorDePastas,
     ResumoDaNuvem, ResumoDaPassada, ResumoDaPluggy, ResumoDaTriagem, ResumoDeMensageiros,
-    ResumoDoGmail, ResumoDoIndice, ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, Triador,
-    Vinculos, Worker,
+    ResumoDoGmail, ResumoDoIndice, ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, ResumoDosVigias,
+    RodadaDosVigias, Triador, Vinculos, Worker,
 };
 use sbf_worker::registro::Falha;
 
@@ -1396,4 +1396,76 @@ fn pluggy_anota_cada_conta_com_o_dado_mais_velho_e_respeita_o_intervalo() {
         "{log}"
     );
     assert!(!log.contains("Banco A"), "o log não leva nome de conta");
+}
+
+struct VigiasFalsos {
+    respostas: Vec<Result<Option<ResumoDosVigias>, Falha>>,
+    chamadas: Rc<Cell<usize>>,
+}
+
+impl RodadaDosVigias for VigiasFalsos {
+    fn rodar(&mut self) -> Result<Option<ResumoDosVigias>, Falha> {
+        self.chamadas.set(self.chamadas.get() + 1);
+        self.respostas.remove(0)
+    }
+}
+
+#[test]
+fn os_vigias_rodam_com_novidade_e_de_hora_em_hora_sem_levar_nome_ao_log() {
+    let d = tempfile::tempdir().expect("pasta");
+    let dados = Dados::novos(&d.path().join("cofre"), &d.path().join("dados"));
+    let achou = ResumoDosVigias {
+        conciliados: 1,
+        vinculados: 0,
+        compromissos: vec!["Compromisso Exemplo".into()],
+        perguntas: 2,
+        falhas: 0,
+    };
+    let vazia = ResumoDosVigias::default();
+    let chamadas = Rc::new(Cell::new(0));
+    let pluggy = PluggyFalsa {
+        respostas: Rc::new(RefCell::new(vec![Ok(Some(ResumoDaPluggy {
+            transacoes: 1,
+            novas: 1,
+            faturas: 0,
+            parcial: false,
+            contas: Vec::new(),
+        }))])),
+        chamadas: Rc::new(Cell::new(0)),
+    };
+    let config = Config {
+        pluggy_minutos: 600,
+        ..Config::default()
+    };
+    let mut w = Worker::novo(dados.clone(), config, None, None)
+        .expect("worker")
+        .com_pluggy(Box::new(pluggy))
+        .com_vigias(Box::new(VigiasFalsos {
+            respostas: vec![Ok(Some(achou)), Err(Falha::Banco), Ok(Some(vazia))],
+            chamadas: Rc::clone(&chamadas),
+        }));
+    let t0 = 2_000_000_000;
+    let parar = AtomicBool::new(false);
+    w.passo(t0, Duration::ZERO, &parar);
+    assert_eq!(chamadas.get(), 1);
+    w.passo(t0 + 3599, Duration::ZERO, &parar);
+    assert_eq!(chamadas.get(), 1);
+    // Uma rodada que falha não derruba o laço.
+    w.passo(t0 + 3600, Duration::ZERO, &parar);
+    w.passo(t0 + 7200, Duration::ZERO, &parar);
+    assert_eq!(chamadas.get(), 3);
+    let estado = w.estado.vigias.clone().expect("estado dos vigias");
+    assert_eq!(estado.quando, t0 + 7200);
+    assert_eq!(
+        estado.achou_em,
+        Some(t0),
+        "a rodada vazia não apaga o achado"
+    );
+    assert_eq!(estado.compromissos, vec!["Compromisso Exemplo".to_owned()]);
+    let log = std::fs::read_to_string(dados.log()).expect("log");
+    assert!(
+        log.contains("vigias conciliados=1 vinculados=0 perguntas=2 falhas=0"),
+        "{log}"
+    );
+    assert!(!log.contains("Compromisso Exemplo"));
 }
