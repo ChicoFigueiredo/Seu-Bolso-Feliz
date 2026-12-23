@@ -110,6 +110,9 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
 11. **Sem dono:** documento financeiro que nenhum vigia reivindicou, ou sem padrão vindo de canal
     filtrado, chegado depois do início do acompanhamento.
 12. **Comprovante sem o débito ainda:** vincula e informa o pagamento. Boleto ou fatura só vincula.
+13. **Comprovante de um débito já conhecido não é Sem dono.** Se o valor é igual, a data difere em até
+    um dia e há um só movimento assim, o documento é a prova daquele movimento. Se o movimento já
+    está conciliado, vincula à ocorrência dele; se não, acompanha o movimento quando ele achar dono.
 
 ### 3.3 Gravação
 
