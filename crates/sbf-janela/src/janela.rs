@@ -8,7 +8,7 @@
 use bancada_casca::Tom;
 use std::collections::HashMap;
 
-use egui::{Align, Context, Id, Layout, PointerButton, RichText, Ui};
+use egui::{Align, Context, Id, Layout, RichText, Ui};
 use sbf_inventario::comando::{Acao, IdDecisao, PedidoDeDecisao};
 use sbf_inventario::consulta::{Area, Celula, Contagens, Filtro, PedidoDeTabela};
 use sbf_inventario::{Comandos, Consulta, Ref, Tipo};
@@ -986,85 +986,6 @@ impl Janela {
 
     // ------------------------------------------------------------------ vistas
 
-    /// O painel de navegação (à esquerda).
-    pub fn navegacao_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let contagens = self.contagens(consulta);
-        let atual = self.navegacao.atual().clone();
-        areas::painel_de_navegacao(ui, &atual, contagens.as_ref(), &mut self.pedidos);
-    }
-
-    /// A trilha com Voltar e Avançar ("Inventário › Fornecedores › Energia Exemplo").
-    pub fn trilha_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        let p = tema::paleta(ui.ctx());
-        let atual = self.navegacao.atual().clone();
-        let mut leitor = Leitor::novo(consulta, &mut self.cache);
-        let pedidos = &mut self.pedidos;
-        ui.horizontal(|ui| {
-            if componentes::botao_icone(
-                ui,
-                "arrow_back",
-                "Voltar (Alt+←)",
-                self.navegacao.pode_voltar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Voltar);
-            }
-            if componentes::botao_icone(
-                ui,
-                "arrow_forward",
-                "Avançar (Alt+→)",
-                self.navegacao.pode_avancar(),
-            )
-            .clicked()
-            {
-                pedidos.push(Pedido::Avancar);
-            }
-            let separador = |ui: &mut Ui| {
-                ui.label(icones::icone_cor("chevron_right", 14.0, p.tinta_suave));
-            };
-            let destino_da_area = match &atual {
-                Destino::Item(r) => areas::destino_do_tipo(r.tipo),
-                Destino::Total { .. } => None,
-                outro => Some(outro.clone()),
-            };
-            if let Some(d) = &destino_da_area {
-                ui.label(RichText::new(areas::grupo_de(d)).color(p.tinta_suave));
-                separador(ui);
-                if matches!(atual, Destino::Item(_)) {
-                    componentes::link_para(ui, &areas::rotulo_do_destino(d), d.clone(), pedidos);
-                } else {
-                    ui.label(
-                        RichText::new(areas::rotulo_do_destino(d))
-                            .strong()
-                            .color(p.tinta),
-                    );
-                }
-            }
-            match &atual {
-                Destino::Item(r) => {
-                    separador(ui);
-                    let rotulo = leitor.rotulo(r);
-                    ui.label(RichText::new(rotulo).strong().color(p.tinta));
-                }
-                Destino::Total { titulo, .. } => {
-                    ui.label(RichText::new("Total").color(p.tinta_suave));
-                    separador(ui);
-                    ui.label(RichText::new(titulo).strong().color(p.tinta));
-                }
-                _ => {}
-            }
-        });
-    }
-
-    /// O centro: a área, a página do item ou a lista de um total.
-    pub fn centro_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta) {
-        self.trilha_ui(ui, consulta);
-        self.mensagem_ui(ui);
-        let atual = self.navegacao.atual().clone();
-        self.desenhar_destino(ui, consulta, &atual, None);
-    }
-
     /// A mensagem da última Ação, no topo da página.
     pub fn mensagem_ui(&mut self, ui: &mut Ui) {
         if let Some(m) = &self.mensagem {
@@ -1991,30 +1912,6 @@ impl Janela {
         }
         if !fechar {
             self.dialogo = Some(dialogo);
-        }
-    }
-
-    /// Lê os atalhos da lista única e os botões laterais do mouse.
-    pub fn atalhos(&mut self, ctx: &Context) {
-        if self.dialogo.is_some() || self.decidir.is_some() {
-            return;
-        }
-        if let Some(id) = acoes::atalho_apertado(ctx)
-            && acoes::disponibilidade(id, &self.contexto_das_acoes()).habilitada()
-        {
-            self.executar(id);
-        }
-        let (tras, frente) = ctx.input(|i| {
-            (
-                i.pointer.button_clicked(PointerButton::Extra1),
-                i.pointer.button_clicked(PointerButton::Extra2),
-            )
-        });
-        if tras {
-            self.pedidos.push(Pedido::Voltar);
-        }
-        if frente {
-            self.pedidos.push(Pedido::Avancar);
         }
     }
 

@@ -22,7 +22,7 @@ use sbf_inventario::{Comandos, Consulta, Tipo};
 
 use crate::acoes::{self, ACOES, Aba, IdAcao};
 use crate::areas;
-use crate::moldura::EstadoDaBarra;
+use crate::barra_de_status::EstadoDaBarra;
 use crate::componentes;
 use crate::dock::PainelDoDock;
 use crate::formato;
@@ -1145,15 +1145,6 @@ impl AppCasca for AppSbf {
             self.processar(&ctx);
         }
         let Some(destino) = Destino::da_rota(rota.como_texto()) else {
-            if rota.como_texto() == crate::lugares::ROTA_SEM_DONO {
-                componentes::aviso(
-                    ui,
-                    "inbox",
-                    "A lista Sem dono ainda não está nesta versão.",
-                    Tom::Info,
-                );
-                return;
-            }
             componentes::aviso(
                 ui,
                 "help",
