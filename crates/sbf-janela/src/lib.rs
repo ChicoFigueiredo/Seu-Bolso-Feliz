@@ -50,6 +50,7 @@ pub mod movimentos;
 pub mod mudancas;
 pub mod navegacao;
 pub mod nuvens;
+pub mod oficina;
 pub mod opcoes_do_worker;
 pub mod padroes_visiveis;
 pub mod pagina;

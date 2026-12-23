@@ -359,6 +359,50 @@ impl AppSbf {
         Some(n)
     }
 
+    /// A Oficina é a tela da [`Janela`] mais o que é desta máquina: o estado, o chaveiro, a
+    /// cópia e as opções (que no menu clássico ficam na aba Arquivo).
+    fn pagina_da_oficina(&mut self, ui: &mut Ui, destino: &Destino, local: Local) {
+        let ctx = ui.ctx().clone();
+        egui::ScrollArea::vertical()
+            .id_salt("oficina")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                let coluna = ui.available_width().min(900.0);
+                ui.set_max_width(coluna);
+                let AppSbf {
+                    janela, consulta, ..
+                } = self;
+                janela
+                    .get_mut()
+                    .desenhar_destino(ui, consulta.as_ref(), destino, None);
+                ui.add_space(18.0);
+                componentes::rotulo_de_secao(ui, "Esta estação");
+                let p = tema::paleta(ui.ctx());
+                for s in self.status() {
+                    let cor = match s.tom {
+                        Tom::Aviso | Tom::Perigo => p.aviso,
+                        _ => p.tinta_suave,
+                    };
+                    let resposta = ui.label(RichText::new(&s.texto).color(cor));
+                    if !s.dica.is_empty() {
+                        resposta.on_hover_text(s.dica);
+                    }
+                }
+                for secao in self.secoes_bastidores() {
+                    egui::CollapsingHeader::new(secao.rotulo.clone())
+                        .id_salt(("oficina", secao.id.clone()))
+                        .show(ui, |ui| self.desenhar_bastidores(ui, &secao.id));
+                }
+            });
+        if local == Local::Centro {
+            let j = self.janela.get_mut();
+            j.dialogos_ui(&ctx, self.consulta.as_ref());
+            j.ferramentas_ui(&ctx);
+            self.processar(&ctx);
+            self.despachar_mensagens(&ctx, destino);
+        }
+    }
+
     pub fn consulta(&self) -> &dyn Consulta {
         self.consulta.as_ref()
     }
@@ -1010,6 +1054,10 @@ impl AppCasca for AppSbf {
             );
             return;
         };
+        if destino == Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) {
+            self.pagina_da_oficina(ui, &destino, local);
+            return;
+        }
         if local == Local::Centro {
             let topo = ui.cursor().top() - self.topo_da_casca;
             if self.topo_da_pagina != Some(topo) {

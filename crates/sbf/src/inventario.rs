@@ -200,6 +200,11 @@ impl AppDoInventario {
                 {
                     // Conexões › Telegram, Pluggy e pastas do worker (só estado, mais o
                     // "Coletar agora" do Telegram).
+                    janela
+                        .oficina
+                        .ligar(Box::new(sbf_janela::oficina::FontesDoWorker {
+                            pasta: dados.clone(),
+                        }));
                     janela.conexoes.ligar(
                         self.pasta.clone(),
                         dados.clone(),

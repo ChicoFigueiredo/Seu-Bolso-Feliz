@@ -361,6 +361,14 @@ fn app_de_demonstracao() -> Result<App, String> {
         _ => {}
     }
     janela.ligar_estacao(Box::new(livro.clone()));
+    let agora = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|d| i64::try_from(d.as_secs()).ok())
+        .unwrap_or(0);
+    janela
+        .oficina
+        .ligar(Box::new(sbf_janela::oficina::FontesFicticias::novas(agora)));
     // A caixa de entrada fictícia (fatia 3): rascunhos ligados aos documentos do acervo e as
     // movimentações do livro como base de edição.
     let documentos: Vec<sbf_inventario::Ref> = sbf_inventario::Consulta::tabela(

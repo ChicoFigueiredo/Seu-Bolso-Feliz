@@ -154,6 +154,8 @@ pub struct Janela {
     pub na_casca: bool,
     /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
     pub enxuta: bool,
+    /// A Oficina: as fontes do worker e os vigias.
+    pub oficina: crate::oficina::Oficina,
     /// As Ferramentas do inventário real (PDF protegido, estante, cópia, chaveiro).
     /// `None` no modo demonstração.
     pub ferramentas: Option<crate::ferramentas::Ferramentas>,
@@ -320,6 +322,7 @@ impl Janela {
             hoje_do_ciclo: None,
             na_casca: false,
             enxuta: false,
+            oficina: crate::oficina::Oficina::default(),
             ferramentas: None,
             previas: crate::previa::Previas::nova(),
             chaveiro_trancado: false,
@@ -621,6 +624,37 @@ impl Janela {
             return Err("Abra o Controle mensal.".into());
         }
         crate::controle::disponibilidade(acao, &self.controle.contexto())
+    }
+
+    /// As linhas do ciclo de agora (o mesmo que a tela Ciclo abre), com as atrasadas.
+    pub(crate) fn linhas_de_agora(&self) -> Vec<crate::ciclo::LinhaDoCiclo> {
+        let hoje = self.hoje_do_controle();
+        let Some(pl) = &self.planejamento else {
+            return Vec::new();
+        };
+        let periodo = crate::controle::Navegador::abertura(hoje).periodo();
+        match pl
+            .0
+            .controle(&periodo, sbf_planejamento::Filtro::Todos, None, hoje)
+        {
+            Ok(c) => {
+                crate::ciclo_ui::montar_vm(pl.0.as_ref(), &c, periodo.inicio(), periodo.fim(), hoje)
+                    .linhas
+            }
+            Err(_) => Vec::new(),
+        }
+    }
+
+    /// Vai ao Ciclo com a ocorrência selecionada e a Prova dela.
+    pub(crate) fn abrir_no_ciclo(&mut self, ctx: &Context, id: sbf_planejamento::IdOcorrencia) {
+        let hoje = self.hoje_do_controle();
+        self.controle.navegador = crate::controle::Navegador::abertura(hoje);
+        self.controle.filtro = sbf_planejamento::Filtro::Todos;
+        self.controle.busca.clear();
+        self.controle.selecionada = Some(id);
+        self.controle.ciclo.prova_aberta = true;
+        self.controle.ciclo.rolar_para_selecao = true;
+        bancada_casca::abrir(ctx, crate::lugares::ROTA_DO_CICLO);
     }
 
     /// Liga a caixa de entrada e a edição (a real, ou a fictícia da demonstração).
@@ -1387,6 +1421,7 @@ impl Janela {
                     crate::contas_ui::area(ui, pl.0.as_ref(), &mut self.controle, pedidos);
                 }
             }
+            Destino::AreaFutura(crate::lugares::ROTA_DA_OFICINA) => self.oficina_ui(ui),
             Destino::AreaFutura("roteiros") => self.roteiros.area(ui),
             Destino::AreaFutura("conexoes") => self.conexoes.area(ui),
             Destino::AreaFutura(crate::regras_ui::ROTA) => {
