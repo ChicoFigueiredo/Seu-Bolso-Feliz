@@ -103,7 +103,7 @@ pub(crate) fn montar_vm(
     .then(|| c.resumo.disponivel_agora.iter().map(|s| s.valor).sum());
     let saldos = saldo.map(|s| ciclo::saldo_por_dia(s, &linhas, hoje, inicio, fim));
     let manchete = if atual {
-        ciclo::manchete(saldos.as_deref(), &linhas, inicio, hoje)
+        ciclo::manchete(saldo, saldos.as_deref(), &linhas, inicio, hoje)
     } else if fim < hoje {
         "Este ciclo já terminou.".to_owned()
     } else {
@@ -111,6 +111,12 @@ pub(crate) fn montar_vm(
     };
     let mut avisos = Vec::new();
     if atual {
+        if let Some(saldo) = saldo {
+            let vencidas = ciclo::vencidas_sem_prova(&linhas, hoje);
+            if let Some(t) = ciclo::saldo_nao_cobre(saldo, &vencidas) {
+                avisos.push((t, vencidas[0].id.clone()));
+            }
+        }
         let entradas = ciclo::entradas_sem_prova(&linhas, hoje);
         if let Some(t) = ciclo::falta_provar_entrada(&entradas) {
             avisos.push((t, entradas[0].id.clone()));
