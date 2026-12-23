@@ -288,7 +288,7 @@ pub struct PreTeste {
 impl PreTeste {
     /// Achou o pagamento certo em todos os meses, sem empate.
     pub fn certeiro(&self) -> bool {
-        self.meses > 0 && self.achados == self.meses
+        self.meses > 0 && self.achados == self.meses && self.empates == 0
     }
 }
 
@@ -1517,12 +1517,6 @@ fn perguntas_de_rascunho(
             if !vistos.insert((&o.id.recorrente, &v.id)) {
                 continue;
             }
-            let historico: Vec<Paga> = e
-                .historico
-                .iter()
-                .filter(|p| p.ocorrencia.recorrente == o.id.recorrente)
-                .cloned()
-                .collect();
             perguntas.push(Pergunta {
                 // Pelo compromisso, e não pelo mês: descartar vale para sempre.
                 id: id_da_pergunta(Motivo::Rascunho, &o.id.recorrente, &v.id, &[]),
@@ -1530,7 +1524,13 @@ fn perguntas_de_rascunho(
                 ocorrencia: Some(o.id.clone()),
                 vigia: Some(v.id.clone()),
                 achados: Vec::new(),
-                pre_teste: Some(pre_testar(v, &historico, brutos)),
+                pre_teste: Some(pre_testar(
+                    &o.id.recorrente,
+                    vigentes(&e.vigias, &o.id.recorrente, o.id.competencia),
+                    &e.vigias,
+                    &e.historico,
+                    brutos,
+                )),
             });
         }
     }
@@ -1769,16 +1769,64 @@ pub fn luzes_da_ocorrencia(
 // Pré-teste e rascunhos
 // ---------------------------------------------------------------------------------------
 
-/// Roda o vigia do banco sobre os meses já pagos: em quantos ele acharia o pagamento certo.
+/// Dois vigias do banco que procuram a mesma pessoa, em contas que se cruzam e com faixas que
+/// se sobrepõem.
+fn disputam(a: &Vigia, b: &Vigia) -> bool {
+    let (
+        Procura::Banco {
+            conta: conta_a,
+            quem: a_quem,
+        },
+        Procura::Banco {
+            conta: conta_b,
+            quem: b_quem,
+        },
+    ) = (&a.procura, &b.procura)
+    else {
+        return false;
+    };
+    let igual = |x: &Option<String>, y: &Option<String>| {
+        x.as_deref()
+            .zip(y.as_deref())
+            .is_some_and(|(x, y)| palavras(x) == palavras(y))
+    };
+    let mesma_conta = conta_a.is_none() || conta_b.is_none() || igual(conta_a, conta_b);
+    let sobrepostas = match (a.faixa, b.faixa) {
+        (Some(x), Some(y)) => x.de <= y.ate && y.de <= x.ate,
+        _ => true,
+    };
+    mesma_conta
+        && sobrepostas
+        && (igual(&a_quem.doc, &b_quem.doc)
+            || igual(&a_quem.nome, &b_quem.nome)
+            || igual(&a_quem.texto, &b_quem.texto))
+}
+
+/// Roda os vigias do banco de um compromisso, juntos, sobre os meses já pagos: em quantos eles
+/// achariam o pagamento certo. `historico` e `outros` são os de todos os compromissos: o que é
+/// de outro mês deste não é candidato, mas o que é de outro compromisso, ou de ninguém, é; e
+/// quem disputa a mesma identidade com outro compromisso não é certeiro.
 pub fn pre_testar(
-    vigia: &Vigia,
+    recorrente: &str,
+    vigias: &[Vigia],
+    outros: &[VigiasDoCompromisso],
     historico: &[Paga],
     movimentos: &[MovimentoDoExtrato],
 ) -> PreTeste {
-    let mut meses: Vec<&Paga> = historico.iter().collect();
-    meses.sort_by_key(|p| (p.vencimento, &p.movimento));
+    let iofs: HashMap<usize, usize> = pares_de_iof(movimentos).into_iter().collect();
+    let sao_iof: HashSet<usize> = iofs.values().copied().collect();
+    let ids_de_iof: HashSet<&str> = sao_iof
+        .iter()
+        .map(|&i| movimentos[i].movimento.as_str())
+        .collect();
+    let mut dele: Vec<&Paga> = historico
+        .iter()
+        .filter(|p| p.ocorrencia.recorrente == recorrente)
+        .filter(|p| !ids_de_iof.contains(p.movimento.as_str()))
+        .collect();
+    dele.sort_by_key(|p| (p.vencimento, &p.movimento));
     let mut por_mes: Vec<(Competencia, Vec<&Paga>)> = Vec::new();
-    for p in meses {
+    for p in &dele {
         match por_mes.last_mut() {
             Some((c, pagas)) if *c == p.ocorrencia.competencia => pagas.push(p),
             _ => por_mes.push((p.ocorrencia.competencia, vec![p])),
@@ -1794,26 +1842,40 @@ pub fn pre_testar(
     let mut anterior: Option<Data> = None;
     for (competencia, pagas) in por_mes {
         let vencimento = pagas[0].vencimento;
-        let desde = anterior.map_or_else(|| um_mes_antes(vencimento), |a: Data| a.somar_dias(1));
+        let um_mes = um_mes_antes(vencimento);
+        let mut desde = anterior.map_or(um_mes, |a: Data| a.somar_dias(1).max(um_mes));
         anterior = Some(vencimento);
+        // Pago adiantado ou atrasado: a janela estica até o pagamento.
+        desde = pagas.iter().map(|p| p.data).fold(desde, Data::min);
         let ultimo = pagas.iter().map(|p| p.data).max().unwrap_or(vencimento);
         let ate = ultimo.max(vencimento).somar_dias(FOLGA_DO_DOCUMENTO);
         let sinal = movimentos
             .iter()
             .find(|m| m.movimento == pagas[0].movimento)
             .map(|m| m.valor.0 > 0);
+        let de_outro_mes: HashSet<&str> = dele
+            .iter()
+            .filter(|p| p.ocorrencia.competencia != competencia)
+            .map(|p| p.movimento.as_str())
+            .filter(|m| !pagas.iter().any(|p| p.movimento == *m))
+            .collect();
         let candidatos: Vec<&MovimentoDoExtrato> = movimentos
             .iter()
-            .filter(|m| {
-                desde <= m.data
+            .enumerate()
+            .filter(|(n, m)| {
+                let iof = iofs.get(n).map_or(0, |&i| movimentos[i].valor.0.abs());
+                let valor = Centavos(m.valor.0.abs() + iof);
+                !sao_iof.contains(n)
+                    && desde <= m.data
                     && m.data <= ate
                     && !excluidos.contains(&m.tipo)
                     && sinal.is_none_or(|s| (m.valor.0 > 0) == s)
-                    && vigia
-                        .faixa
-                        .is_none_or(|f| f.contem(Centavos(m.valor.0.abs())))
-                    && identidade_do_movimento(vigia, m)
+                    && !de_outro_mes.contains(m.movimento.as_str())
+                    && vigias.iter().any(|v| {
+                        v.faixa.is_none_or(|f| f.contem(valor)) && identidade_do_movimento(v, m)
+                    })
             })
+            .map(|(_, m)| m)
             .collect();
         teste.meses += 1;
         match candidatos.as_slice() {
@@ -1821,6 +1883,14 @@ pub fn pre_testar(
             [_, _, ..] => teste.empates += 1,
             _ => teste.faltaram.push(competencia),
         }
+    }
+    let disputado = outros
+        .iter()
+        .filter(|o| o.recorrente != recorrente)
+        .flat_map(|o| &o.vigias)
+        .any(|o| vigias.iter().any(|v| disputam(v, o)));
+    if disputado {
+        teste.empates = teste.empates.max(teste.meses);
     }
     teste
 }

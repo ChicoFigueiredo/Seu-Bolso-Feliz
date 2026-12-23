@@ -119,6 +119,18 @@ impl PlanejamentoSqlite {
         self
     }
 
+    /// O pré-teste, sobre o histórico, dos vigias mais novos do compromisso.
+    ///
+    /// # Errors
+    /// Falha ao ler o banco.
+    pub fn pre_teste_do_compromisso(
+        &self,
+        recorrente: &str,
+        hoje: Data,
+    ) -> Resultado<crate::PreTeste> {
+        vigias::pre_teste(self, recorrente, hoje)
+    }
+
     /// Troca o relógio (segundos Unix UTC): os testes fixam o "agora" das propostas e do
     /// histórico.
     #[must_use]

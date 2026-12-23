@@ -18,9 +18,10 @@ use crate::{
     Acao, Achado, Alteracao, AlvoDoDocumento, Autor, Centavos, Ciclo, Competencia, Conciliacao,
     Data, DiaDeCorte, DocumentoAchado, EntradaDaRodada, ErroDoPlanejamento, EstadoDoVigia, Excecao,
     Faixa, FeitoPeloVigia, Filtro, IdOcorrencia, Luzes, Motivo, Natureza, NovoRecorrente,
-    Ocorrencia, OrigemDoPagamento, Paga, Pergunta, Periodo, Planejamento as _, Procura, Quem,
-    Recibo, Recusa, Resposta, Resultado, ResumoDaRodada, TipoDeDocumento, Vigia,
-    VigiasDoCompromisso, Vinculo, avaliar, luzes_da_ocorrencia, rascunhos_do_historico, vigentes,
+    Ocorrencia, OrigemDoPagamento, Paga, Pergunta, Periodo, Planejamento as _, PreTeste, Procura,
+    Quem, Recibo, Recusa, Resposta, Resultado, ResumoDaRodada, TipoDeDocumento, Vigia,
+    VigiasDoCompromisso, Vinculo, avaliar, luzes_da_ocorrencia, pre_testar, rascunhos_do_historico,
+    vigentes,
 };
 
 /// Sem início do acompanhamento, os vigias olham só os últimos dois meses.
@@ -1036,6 +1037,28 @@ pub(super) fn luzes(
             Ok((o.id, luzes))
         })
         .collect()
+}
+
+/// O pré-teste, sobre o histórico, dos vigias mais novos do compromisso (o conjunto deles).
+pub(super) fn pre_teste(
+    s: &PlanejamentoSqlite,
+    recorrente: &str,
+    hoje: Data,
+) -> Resultado<PreTeste> {
+    let e = montar(s, hoje)?;
+    let vigias = e
+        .vigias
+        .iter()
+        .filter(|v| v.recorrente == recorrente)
+        .max_by_key(|v| v.desde)
+        .map_or(&[][..], |v| &v.vigias);
+    Ok(pre_testar(
+        recorrente,
+        vigias,
+        &e.vigias,
+        &e.historico,
+        &e.movimentos,
+    ))
 }
 
 /// Cria, como rascunho, o vigia do banco de cada compromisso que nunca teve vigia e já tem

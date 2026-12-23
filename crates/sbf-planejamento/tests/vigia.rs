@@ -868,14 +868,18 @@ fn rascunho_prefere_o_documento_e_cai_no_texto_quando_so_ha_descricao() {
 fn pre_teste_conta_achados_empates_e_meses_que_faltaram() {
     let (historico, mut movimentos) = pagas(&[(8, 2_000), (9, 2_000), (10, 2_000)]);
     let vigia = rascunhos_do_historico(&historico, &movimentos).remove(0);
-    let tudo = pre_testar(&vigia, &historico, &movimentos);
+    let testar = |historico: &[Paga], movimentos: &[MovimentoDoExtrato]| {
+        let vigias = std::slice::from_ref(&vigia);
+        pre_testar("diarista", vigias, &[], historico, movimentos)
+    };
+    let tudo = testar(&historico, &movimentos);
     assert_eq!((tudo.meses, tudo.achados, tudo.empates), (3, 3, 0));
 
     let mut gemeo = movimentos[1].clone();
     gemeo.movimento = "gemeo".into();
     movimentos.push(gemeo);
     movimentos[2].contraparte = Some("Outra Pessoa".into());
-    let teste = pre_testar(&vigia, &historico, &movimentos);
+    let teste = testar(&historico, &movimentos);
     assert_eq!((teste.meses, teste.achados, teste.empates), (3, 1, 1));
     assert_eq!(teste.faltaram, [comp(10)]);
     assert!(!teste.certeiro());
@@ -1137,4 +1141,37 @@ fn rascunho_junta_o_mesmo_lugar_sem_cidade_pais_nem_numero() {
         ]
     );
     assert_eq!(vigias, rascunhos_do_historico(&historico, &movimentos));
+}
+
+#[test]
+fn pagamento_atrasado_nao_empata_mas_o_sem_dono_e_o_de_outro_empatam() {
+    let (mut historico, mut movimentos) = pagas(&[(8, 2_000), (9, 2_000), (10, 2_000)]);
+    // O de agosto saiu atrasado, dentro da janela de setembro.
+    movimentos[0].data = data(9, 2);
+    historico[0].data = data(9, 2);
+    let vigias = rascunhos_do_historico(&historico, &movimentos);
+    let testar = |outros: &[VigiasDoCompromisso], h: &[Paga], m: &[MovimentoDoExtrato]| {
+        pre_testar("diarista", &vigias, outros, h, m)
+    };
+    let teste = testar(&[], &historico, &movimentos);
+    assert!(teste.certeiro(), "{teste:?}");
+
+    // Um pagamento igual de outro compromisso, que o mesmo vigia pegaria: empate de verdade.
+    let mut outro = movimentos[1].clone();
+    outro.movimento = "de-outro".into();
+    let mut com_outro = movimentos.clone();
+    com_outro.push(outro);
+    let mut h = historico.clone();
+    h.push(Paga {
+        ocorrencia: id("faxina", 9),
+        vencimento: data(9, 10),
+        movimento: "de-outro".into(),
+        valor: Centavos(2_000),
+        data: data(9, 9),
+    });
+    assert_eq!(testar(&[], &h, &com_outro).empates, 1);
+
+    // Outro compromisso procura a mesma pessoa na mesma faixa: nenhum dos dois é certeiro.
+    let gemeos = [self::vigias("faxina", vigias.clone())];
+    assert!(!testar(&gemeos, &historico, &movimentos).certeiro());
 }

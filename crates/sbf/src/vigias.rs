@@ -207,9 +207,21 @@ fn texto_da_rodada(s: &mut PlanejamentoSqlite, hoje: Data) -> Result<String, Str
 fn texto_dos_rascunhos(s: &mut PlanejamentoSqlite, hoje: Data) -> Result<String, String> {
     let novos = s.propor_vigias(hoje).map_err(|e| e.to_string())?;
     let nomes = nomes(s)?;
-    let perguntas = s.perguntas(hoje).map_err(|e| e.to_string())?;
-    let mut t = format!("Rascunhos novos: {}\n", novos.len());
+    let mut linhas = String::new();
+    let mut certeiros = 0;
     for n in &novos {
+        let teste = s
+            .pre_teste_do_compromisso(&n.recorrente, hoje)
+            .map_err(|e| e.to_string())?;
+        certeiros += usize::from(teste.certeiro());
+        linhas += &format!(
+            "  {}: achou {} de {} meses, {} empate(s){}\n",
+            nomes.get(&n.recorrente).unwrap_or(&n.recorrente),
+            teste.achados,
+            teste.meses,
+            teste.empates,
+            if teste.certeiro() { " · certeiro" } else { "" }
+        );
         for v in &n.vigias {
             let quem = v.procura.quem();
             let procura = quem
@@ -220,23 +232,13 @@ fn texto_dos_rascunhos(s: &mut PlanejamentoSqlite, hoje: Data) -> Result<String,
             let faixa = v.faixa.map_or_else(String::new, |f| {
                 format!(" · de {} a {}", reais(Some(f.de)), reais(Some(f.ate)))
             });
-            let teste = perguntas
-                .iter()
-                .find(|p| p.vigia.as_deref() == Some(&v.id))
-                .and_then(|p| p.pre_teste.as_ref())
-                .map_or_else(String::new, |p| {
-                    format!(
-                        " · achou {} de {} meses, {} empate(s)",
-                        p.achados, p.meses, p.empates
-                    )
-                });
-            t += &format!(
-                "  {}: {procura}{faixa}{teste}\n",
-                nomes.get(&n.recorrente).unwrap_or(&n.recorrente)
-            );
+            linhas += &format!("    {procura}{faixa}\n");
         }
     }
-    Ok(t)
+    Ok(format!(
+        "Compromissos com rascunho novo: {} · certeiros: {certeiros}\n{linhas}",
+        novos.len()
+    ))
 }
 
 fn texto_das_perguntas(s: &PlanejamentoSqlite, hoje: Data) -> Result<String, String> {
