@@ -5686,6 +5686,7 @@ dependencies = [
  "sbf-pdf",
  "sbf-planejamento",
  "sbf-planilha",
+ "sbf-pluggy",
  "sbf-pontos",
  "sbf-processo",
  "sbf-reconhecimento",
@@ -6088,6 +6089,27 @@ dependencies = [
  "sha2 0.10.9",
  "tempfile",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "sbf-pluggy"
+version = "0.1.0"
+dependencies = [
+ "bancada-segredos",
+ "chrono",
+ "regex",
+ "reqwest",
+ "rusqlite",
+ "sbf-chaveiro",
+ "sbf-inventario",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "unicode-normalization",
+ "zeroize",
 ]
 
 [[package]]

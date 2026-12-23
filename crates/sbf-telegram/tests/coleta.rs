@@ -27,6 +27,8 @@ struct Falsa {
     /// Quantas vezes pediram cada conversa, e o `depois_do_id` do último pedido.
     pedidos: Vec<Pedido>,
     nao_autorizada: bool,
+    /// Id de mensagem em que o prazo acaba.
+    prazo_em: Option<i64>,
 }
 
 impl FonteTelegram for Falsa {
@@ -57,6 +59,9 @@ impl FonteTelegram for Falsa {
             }
             if feitas == pedido.limite {
                 break;
+            }
+            if self.prazo_em == Some(*id) {
+                return Err(Erro::Prazo);
             }
             if self.falham.contains(id) {
                 return Err(Erro::Fonte("mídia expirada".into()));
@@ -425,4 +430,33 @@ fn cancelar_para_e_marca_interrompido() {
     .unwrap();
     assert!(rel.interrompido);
     assert_eq!(contar(&c, "SELECT count(*) FROM origem"), 0);
+}
+
+#[test]
+fn prazo_esgotado_para_tudo_e_guarda_o_que_ja_veio() {
+    let a = conversa("-1", "A");
+    let b = conversa("-2", "B");
+    let mut c = cenario(&[a, b]);
+    let mut f = Falsa {
+        prazo_em: Some(2),
+        ..Falsa::default()
+    };
+    f.midias.insert(
+        "-1".into(),
+        vec![
+            (1, 1_700_000_000, "a.pdf", PDF),
+            (2, 1_700_000_100, "b.pdf", PDF2),
+        ],
+    );
+    let mut r = Gravando::default();
+    let rel = rodar(&mut c, &mut f, &mut r, &Opcoes::default());
+    assert!(rel.estourou_prazo);
+    assert_eq!(rel.novos, 1);
+    assert_eq!(
+        c.estado.ultimo_id("-1"),
+        1,
+        "a próxima rodada continua daqui"
+    );
+    assert_eq!(f.pedidos.len(), 1, "a outra conversa nem começa");
+    assert_eq!(contar(&c, "SELECT count(*) FROM achado"), 1);
 }

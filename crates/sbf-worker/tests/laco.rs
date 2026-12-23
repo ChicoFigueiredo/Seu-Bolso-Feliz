@@ -12,10 +12,11 @@ use rusqlite::Connection;
 use sbf_worker::config::{Config, ConfigDaTriagem, PastaVigiada};
 use sbf_worker::estado::{EstadoDoWorker, agora};
 use sbf_worker::laco::{
-    Analista, ArquivoNovo, ColetorDeGmail, ColetorDeMensageiros, ColetorDeNuvem, ColetorDeTelegram,
-    Dados, Indexador, LeitorDeImagens, PassadaDePadroes, ReconhecedorDePastas, ResumoDaNuvem,
-    ResumoDaPassada, ResumoDaTriagem, ResumoDeMensageiros, ResumoDoGmail, ResumoDoIndice,
-    ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, Triador, Vinculos, Worker,
+    Analista, ArquivoNovo, ColetorDeGmail, ColetorDeMensageiros, ColetorDeNuvem, ColetorDePluggy,
+    ColetorDeTelegram, Dados, Indexador, LeitorDeImagens, PassadaDePadroes, ReconhecedorDePastas,
+    ResumoDaNuvem, ResumoDaPassada, ResumoDaPluggy, ResumoDaTriagem, ResumoDeMensageiros,
+    ResumoDoGmail, ResumoDoIndice, ResumoDoOcr, ResumoDoTelegram, ResumoDosPontos, Triador,
+    Vinculos, Worker,
 };
 use sbf_worker::registro::Falha;
 
@@ -415,8 +416,8 @@ impl ColetorDeGmail for GmailVencido {
             Err(Falha::Autorizacao)
         }
     }
-    fn pode_tentar_de_novo(&mut self) -> bool {
-        self.liberado.get()
+    fn marca_da_credencial(&mut self) -> String {
+        format!("token-{}", self.liberado.get())
     }
     fn contas_vencidas(&mut self) -> Vec<String> {
         if self.liberado.get() {
@@ -1213,4 +1214,186 @@ fn o_estado_da_ponte_chega_ao_arquivo_com_o_passo_preso_num_trabalho_longo() {
     );
     assert!(log.contains("hub evento=conectando"), "{log}");
     assert!(log.contains("hub evento=sem_conexao"), "{log}");
+}
+
+// -- Fontes: recuo, estado e "coletar agora" --------------------------------------------------
+
+/// Um Gmail que sempre recusa a autorização e **não** consegue marcar a conta como vencida (o
+/// chaveiro não grava): `contas_vencidas` vazio. Só a marca da credencial o segura.
+struct GmailSemMarca {
+    chamadas: Rc<Cell<u32>>,
+    token: Rc<Cell<u32>>,
+}
+impl ColetorDeGmail for GmailSemMarca {
+    fn coletar(&mut self, _: &AtomicBool) -> Result<ResumoDoGmail, Falha> {
+        self.chamadas.set(self.chamadas.get() + 1);
+        Err(Falha::Autorizacao)
+    }
+    fn marca_da_credencial(&mut self) -> String {
+        self.token.get().to_string()
+    }
+}
+
+#[test]
+fn autorizacao_recusada_registra_uma_linha_e_so_volta_quando_a_credencial_muda() {
+    let c = cenario();
+    let chamadas = Rc::new(Cell::new(0));
+    let token = Rc::new(Cell::new(1));
+    let mut w = Worker::novo(c.dados.clone(), Config::default(), None, None)
+        .unwrap()
+        .com_gmail(Box::new(GmailSemMarca {
+            chamadas: chamadas.clone(),
+            token: token.clone(),
+        }));
+    let nao = AtomicBool::new(false);
+    let t0 = agora();
+    for minuto in 0..120 {
+        w.passo(t0 + minuto * 60, Duration::from_millis(1), &nao);
+    }
+    assert_eq!(chamadas.get(), 1);
+    let log = std::fs::read_to_string(c.dados.log()).unwrap();
+    assert_eq!(log.matches("causa=autorizacao").count(), 1, "{log}");
+    let f = &w.fontes()["gmail"];
+    assert_eq!(f.falhas_seguidas, 1);
+    assert_eq!(f.ultimo_erro.as_deref(), Some("autorizacao"));
+    token.set(2);
+    w.passo(t0 + 121 * 60, Duration::from_millis(1), &nao);
+    assert_eq!(chamadas.get(), 2);
+}
+
+#[test]
+fn falha_passageira_recua_um_dois_quatro_intervalos_ate_seis_horas() {
+    let c = cenario();
+    std::fs::write(c.dados.nuvens(), r#"{"coleta_ligada": true}"#).unwrap();
+    let n = Rc::new(Cell::new(0));
+    let cfg = Config {
+        nuvem_minutos: 60,
+        ..Config::default()
+    };
+    let mut w = Worker::novo(
+        c.dados.clone(),
+        cfg,
+        Some(Box::new(NuvemFalsa(n.clone(), true))),
+        None,
+    )
+    .unwrap();
+    let nao = AtomicBool::new(false);
+    let t0 = agora();
+    let h = 3600;
+    // Tentativas em 0, +1 h, +2 h, +4 h, +6 h (teto), +6 h.
+    for (quando, esperadas) in [
+        (0, 1),
+        (h - 1, 1),
+        (h, 2),
+        (3 * h - 1, 2),
+        (3 * h, 3),
+        (7 * h - 1, 3),
+        (7 * h, 4),
+        (13 * h - 1, 4),
+        (13 * h, 5),
+        (19 * h, 6),
+    ] {
+        w.passo(t0 + quando, Duration::from_millis(1), &nao);
+        assert_eq!(n.get(), esperadas, "em +{quando} s");
+    }
+    assert_eq!(w.fontes()["nuvem"].falhas_seguidas, 6);
+    assert_eq!(w.fontes()["nuvem"].ultima_boa, None);
+}
+
+#[test]
+fn estado_das_fontes_vai_ao_arquivo_sobrevive_a_subida_e_coletar_agora_adianta() {
+    let c = cenario();
+    std::fs::write(c.dados.nuvens(), r#"{"coleta_ligada": true}"#).unwrap();
+    let n = Rc::new(Cell::new(0));
+    let t0 = agora();
+    let nao = AtomicBool::new(false);
+    let nova = |n: &Rc<Cell<u32>>| {
+        Worker::novo(
+            c.dados.clone(),
+            Config::default(),
+            Some(Box::new(NuvemFalsa(n.clone(), false))),
+            None,
+        )
+        .unwrap()
+    };
+    let mut w = nova(&n);
+    w.passo(t0, Duration::from_millis(1), &nao);
+    let lidas = sbf_worker::estado::fontes(&c.dados.pasta);
+    assert_eq!(lidas["nuvem"].ultima_boa, Some(t0 as i64));
+    assert_eq!(lidas["nuvem"].dado_ate, Some(t0 as i64));
+    w.passo(t0 + 60, Duration::from_millis(1), &nao);
+    assert_eq!(n.get(), 1);
+    sbf_worker::estado::pedir_coleta(&c.dados.pasta).unwrap();
+    w.passo(t0 + 61, Duration::from_millis(1), &nao);
+    assert_eq!(n.get(), 2, "o pedido adianta a coleta");
+    w.passo(t0 + 62, Duration::from_millis(1), &nao);
+    assert_eq!(n.get(), 2, "o pedido é consumido");
+    w.encerrar();
+    let de_novo = nova(&n);
+    assert_eq!(de_novo.fontes()["nuvem"].ultima_boa, Some(t0 as i64 + 61));
+}
+
+type RespostasDaPluggy = Rc<RefCell<Vec<Result<Option<ResumoDaPluggy>, Falha>>>>;
+
+struct PluggyFalsa {
+    respostas: RespostasDaPluggy,
+    chamadas: Rc<Cell<usize>>,
+}
+
+impl ColetorDePluggy for PluggyFalsa {
+    fn coletar(&mut self, _: &AtomicBool) -> Result<Option<ResumoDaPluggy>, Falha> {
+        self.chamadas.set(self.chamadas.get() + 1);
+        self.respostas.borrow_mut().remove(0)
+    }
+}
+
+#[test]
+fn pluggy_anota_cada_conta_com_o_dado_mais_velho_e_respeita_o_intervalo() {
+    let d = tempfile::tempdir().expect("pasta");
+    let dados = Dados::novos(&d.path().join("cofre"), &d.path().join("dados"));
+    let resumo = |parcial| {
+        Ok(Some(ResumoDaPluggy {
+            transacoes: 7,
+            novas: 2,
+            faturas: 1,
+            parcial,
+            contas: vec![("Banco A".into(), Some(50)), ("Banco B".into(), Some(20))],
+        }))
+    };
+    let respostas = Rc::new(RefCell::new(vec![
+        resumo(false),
+        resumo(true),
+        Err(Falha::Autorizacao),
+    ]));
+    let chamadas = Rc::new(Cell::new(0));
+    let mut w = Worker::novo(dados.clone(), Config::default(), None, None)
+        .expect("worker")
+        .com_pluggy(Box::new(PluggyFalsa {
+            respostas,
+            chamadas: Rc::clone(&chamadas),
+        }));
+    let t0 = 2_000_000_000;
+    let parar = AtomicBool::new(false);
+    w.passo(t0, Duration::ZERO, &parar);
+    assert_eq!(w.fontes()["pluggy"].dado_ate, Some(20));
+    assert_eq!(w.fontes()["pluggy:Banco A"].dado_ate, Some(50));
+    assert_eq!(w.estado.ultima_coleta.as_ref().map(|u| u.novos), Some(2));
+    // Antes de 180 minutos, nada.
+    w.passo(t0 + 179 * 60, Duration::ZERO, &parar);
+    assert_eq!(chamadas.get(), 1);
+    w.passo(t0 + 180 * 60, Duration::ZERO, &parar);
+    assert_eq!(w.fontes()["pluggy"].falhas_seguidas, 1, "parcial é falha");
+    assert_eq!(w.fontes()["pluggy"].dado_ate, Some(20), "o dado bom fica");
+    // "Coletar agora" não espera o intervalo.
+    w.coletar_tudo(t0 + 180 * 60 + 1, &parar);
+    assert_eq!(chamadas.get(), 3);
+    // Autorização recusada: nem "Coletar agora" insiste com a mesma credencial.
+    w.coletar_tudo(t0 + 180 * 60 + 2, &parar);
+    assert_eq!(chamadas.get(), 3);
+    let log = std::fs::read_to_string(dados.log()).expect("log");
+    assert!(
+        log.contains("pluggy transacoes=7 novas=2 faturas=1"),
+        "{log}"
+    );
+    assert!(!log.contains("Banco A"), "o log não leva nome de conta");
 }

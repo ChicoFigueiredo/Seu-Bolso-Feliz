@@ -39,6 +39,7 @@ sbf-worker = { path = "../sbf-worker" }
 sbf-hub = { path = "../sbf-hub" }
 sbf-mensageiros = { path = "../sbf-mensageiros" }
 sbf-gmail = { path = "../sbf-gmail" }
+sbf-pluggy = { path = "../sbf-pluggy" }
 sbf-telegram = { path = "../sbf-telegram" }
 sbf-roteiros = { path = "../sbf-roteiros" }
 sbf-indice = { path = "../sbf-indice" }

@@ -23,7 +23,7 @@ _Avoid_: receita, renda extra, reembolso
 **Livre após compromissos**:
 O disponível agora menos os compromissos já conhecidos e ainda não pagos. É uma
 estimativa e deve ser sinalizada como tal sempre que houver compromisso sem valor
-confirmado.
+confirmado. Só desconta o que venceu depois do início do acompanhamento.
 _Avoid_: saldo livre, sobra, disponível real
 
 **Resultado do mês**:
@@ -57,11 +57,21 @@ conferir. Com alguma ocorrência sem valor confirmado, é estimativa.
 _Avoid_: saldo em aberto, a pagar, contas em aberto, saldo devedor
 
 **Para resolver**:
-A lista da tela Hoje com o que pede atenção no livro-caixa: compromissos vencidos,
-movimentações sem categoria, não alocadas ou não confirmadas, documentos a revisar e as
-divergências entre o que o usuário informou e o que o banco provou ("não paguei" numa
-ocorrência que o banco diz que pagou).
-_Avoid_: pendências (reservado ao inventário), a revisar
+A fila única do que só o usuário decide, uma pergunta por vez: dois candidatos para o mesmo
+pagamento, valor fora da faixa, divergência entre o que o usuário informou e o que o banco
+provou, documento Sem dono e vigia em rascunho. O que os vigias resolveram sozinhos não entra,
+nem movimentação sem categoria, que é um filtro das movimentações.
+_Avoid_: pendências (reservado ao inventário), a revisar, exceções (exceção é de uma ocorrência)
+
+**Decidir**:
+O modo de tela cheia que mostra a fila Para resolver, uma pergunta por vez, com o documento de um
+lado e as respostas do outro, tudo pelo teclado. Deixar para depois põe a pergunta no fim da fila.
+_Avoid_: wizard, revisão, triagem
+
+**Oficina**:
+O lugar do que se ajusta e quase nunca se visita: vigias, padrões, conexões, roteiros e coletas.
+Fica fora dos três lugares do dia a dia (Ciclo, Sem dono, Dinheiro).
+_Avoid_: configurações, administração, ferramentas
 
 ## Contas
 
@@ -195,7 +205,7 @@ _Avoid_: pago declarado, quitado, baixado, baixa
 **Em atraso**:
 A ocorrência cujo vencimento passou sem pagamento conhecido, e que continua devida. Não
 some do mês seguinte nem vira dispensada: aparece junto do mês corrente até ser paga,
-renegociada ou conciliada.
+renegociada ou conciliada. Só conta a partir do início do acompanhamento.
 _Avoid_: inadimplente, vencida e esquecida, perdida
 
 **Conciliada** (ocorrência):
@@ -204,6 +214,45 @@ nos totais; pago informado sozinho, não. Quando três provas batem exatamente �
 (o contracheque), o crédito no banco e a conta —, a ocorrência é conciliada sozinha e pode
 ser desfeita; com qualquer diferença, a ligação é só sugerida.
 _Avoid_: pago confirmado, liquidada
+
+**Vigia**:
+A escuta ativa de um compromisso: diz onde e como achar o pagamento de cada ocorrência. Num
+recorrente faz parte da versão; num compromisso avulso, do próprio compromisso; e um
+compromisso pode ter vários. Todo documento e todo registro que chega é suspeito para todos
+os vigias. O **vigia do banco** (conta, descrição ou contraparte, faixa de valor) traz a prova
+que concilia; o **vigia de documento** (tipo, favorecido, faixa de valor) traz a prova que
+confere: confirma, aponta diferença ou dá o pago informado enquanto o banco não chega.
+Nasce **rascunho**, montado do histórico de pagamentos, e só age depois que o usuário o
+**ativa**.
+_Avoid_: gatilho, trigger, escuta, assinatura (assinatura é o serviço assinado), regra de
+conciliação, vigia de pastas (é a varredura)
+
+**Janela do vigia**:
+O tempo em que uma ocorrência é vigiada: do dia seguinte ao vencimento da anterior até ser
+conciliada, nunca antes do início do acompanhamento. Quem filtra é a identidade, não a data.
+Com duas ocorrências abertas, o achado vai para a mais antiga, salvo se o documento disser a
+competência. Pago em várias vezes, os débitos se somam até a faixa do previsto, e o que sobra
+vai para a próxima aberta. Dentro da faixa, vale o valor do banco e a diferença aparece no
+mês, sem mudar o previsto dos seguintes.
+_Avoid_: período de busca, tolerância de datas
+
+**Luz**:
+O sinal de cada tipo de prova numa ocorrência, um para o banco e um para o documento:
+**achou**, **procurando** ou **cega**, quando a fonte que o vigia lê está sem coleta recente.
+Uma luz cega não diz que falta pagar; diz que não dá para saber.
+_Avoid_: status, semáforo, bolinha
+
+**Linha do ciclo**:
+O ciclo desenhado dia a dia: o dinheiro na conta a partir do último saldo, mais as entradas
+previstas, menos cada compromisso no dia em que vence. É sempre estimativa, e mostra em que
+dia o dinheiro acabaria.
+_Avoid_: gráfico, fluxo de caixa, timeline
+
+**Início do acompanhamento**:
+A data a partir da qual o SBF responde pelos compromissos (hoje, 20/11/2026). O que venceu
+antes continua consultável e pode ser resolvido, mas não conta em atraso nem no livre após
+compromissos, e nenhum vigia liga um pagamento novo a ele.
+_Avoid_: marco zero, data de corte (corte é o dia do ciclo)
 
 **Desconto em folha**:
 O que o empregador retém do salário antes de depositar: consignação, previdência, plano
@@ -266,14 +315,16 @@ O arquivo de um documento ou achado mostrado dentro do app, como ele é: as pág
 imagem ou o texto, pequeno num canto ou grande na página do item. Nunca muda o original.
 _Avoid_: preview, thumbnail, visualizador
 
-**Caixa de entrada**:
-A fila única de documentos recebidos e ainda não resolvidos, independente de origem. Lista os
-que o reconhecimento **reconheceu** (Pronto, Precisa revisar, Possível duplicidade); é onde se
-decidem as sugestões de ligação ao planejamento; a de alta confiança já vem feita (**Vínculo
-automático**, com Desfazer). O que ele não reconheceu vai para A triar.
-_Avoid_: inbox de ingestão, fila de jobs, ingestion queue
+**Sem dono**:
+A única fila de documentos: os que chegaram e nenhum vigia reivindicou. Entram os financeiros
+reconhecidos de qualquer fonte e, dos canais já filtrados (Gmail, Telegram, arrastado), também
+os que nenhum padrão reconheceu. Para cada um o sbf propõe um compromisso novo, avulso ou
+recorrente, com o vigia de documento já montado; o usuário aceita, liga a um compromisso que
+já existe ou descarta. O que vem das fontes em massa sem padrão fica quieto no inventário.
+_Avoid_: caixa de entrada (nome antigo, até 2026-12-21), inbox de ingestão, fila de jobs,
+A triar
 
-**Canal** (da Caixa de entrada):
+**Canal** (do documento):
 Por onde o documento chegou **da primeira vez** (Telegram, Gmail, Celular, Pasta, Arrastado,
 linha de comando). Um só por documento, na lista "Chegou por". Não é a **Origem**: Origem é
 cada lugar onde o conteúdo foi achado, e um documento tem várias. **Celular** é o que chega
@@ -283,8 +334,8 @@ _Avoid_: origem (para este sentido), fonte, source
 
 **Sem padrão de reconhecimento**:
 O documento novo que nenhum padrão de reconhecimento nem leitor casou (estados Não reconhecido e Protegido por
-senha). Fica na seção de mesmo nome de A triar, onde se cria o padrão a partir do cartão e se
-reconhece de novo; se passar a casar, sai de A triar e entra na Caixa de entrada.
+senha). Se veio por um canal filtrado, fica em Sem dono com a ação de criar o padrão a partir
+do cartão e reconhecer de novo; se veio de uma fonte em massa, fica quieto no inventário.
 _Avoid_: não classificado, órfão, unmatched
 
 **Estados do documento** (os únicos que o usuário vê): Pronto, Precisa revisar,
@@ -353,30 +404,24 @@ _Avoid_: endToEndId, E2E, id da transação
 ## Reconhecimento
 
 **Padrão de reconhecimento**:
-Instrução versionada que diz como reconhecer um tipo de documento ou registro, quais
-campos tirar dele e o que propor. Muda sem recompilar o sbf e só vale depois que o
-usuário ativa a versão. Uma versão nova recomeça como **ativa** (só propõe); depois de 5
-propostas aceitas seguidas, sem correção, o sbf sugere torná-la **consolidada**, e só o
-usuário aprova. Um padrão consolidado concilia sozinho, mas apenas com as três provas
-exatas, e vincula sozinho o documento à ocorrência que ele propõe; sempre com Desfazer. Uma
-rejeição, um Desfazer ou uma versão nova o devolve ao estado ativo. Nasce de três jeitos: escrito no editor, rascunho montado a partir de uma correção
-na caixa de entrada, ou proposto pela IA ou pelo assistente — e nenhum desses o ativa.
+Instrução versionada que diz como reconhecer um tipo de documento ou registro e quais
+campos tirar dele (tipo, valor, favorecido, CNPJ, data, competência). Não liga nada ao
+planejamento: quem liga é o **vigia**. Muda sem recompilar o sbf e só vale depois que o
+usuário ativa a versão. Nasce de três jeitos: escrito no editor, rascunho montado a partir
+de uma correção em Sem dono, ou proposto pela IA ou pelo assistente — e nenhum desses o
+ativa.
 _Avoid_: regra de reconhecimento (nome antigo, até 2026-11-20), plugin, template, parser,
 alerta (alerta avisa; padrão de reconhecimento reconhece)
 
 **Vínculo automático**:
-O documento vai para o controle sem janela aberta e sem clique, quando a confiança é alta.
-Roda assim que o reconhecimento termina, qualquer que seja a rota por onde o documento chegou
-(Telegram, Gmail, pasta, celular), no worker; a janela aplica o mesmo no cartão que ainda
-não foi tocado. Só estas ligações são automáticas, sempre gravadas com autor "regra" e com
-Desfazer: (1) o **vínculo do contracheque**, quando o demonstrativo foi lido, a soma das
-rubricas bate com o líquido, há um só recorrente de salário e a ocorrência do mês do
-pagamento existe; (2) o **vínculo de um padrão consolidado** (proposta "vincular
-ocorrência"); (3) a **conciliação das três provas** (do salário, ou de um padrão
-consolidado). Nada mais é automático: usar as rubricas, criar compromissos de desconto em
-folha, dar baixa, e a conciliação com menos de três provas continuam esperando o clique, e
-um padrão só ativo só propõe. O que o usuário desfaz (documento desvinculado, par
-desconciliado) a regra nunca refaz. Aplicar duas vezes não duplica nada.
+O que um **vigia ativo** faz sozinho, no worker, depois de cada coleta, sempre com autor
+"vigia" e com Desfazer: conciliar a ocorrência quando o vigia do banco acha um único
+candidato dentro da faixa de valor, e ligar a ela o documento que o vigia de documento
+achou. O contracheque é o vigia de documento do recorrente de salário. Empate, valor fora da
+faixa ou vigia ainda em rascunho só propõem. Nada mais é automático: usar as rubricas, criar
+compromissos de desconto em folha e criar compromissos novos continuam esperando o clique. O
+que o usuário desfaz (documento desvinculado, par desconciliado) o vigia nunca refaz.
+Aplicar duas vezes não duplica nada.
 _Avoid_: ligação silenciosa, auto-aprovação
 
 **Script**:
@@ -426,13 +471,14 @@ O catálogo local de tudo que foi encontrado nas fontes em massa (discos, nuvens
 WhatsApp, o histórico do e-mail), com suas origens, feito **antes** de qualquer análise.
 Dessas fontes, nada entra na análise sem ter passado pelo inventário e sido promovido.
 Fontes já filtradas (e-mail por consulta financeira, Open Finance, documento mandado ao
-bot) entregam direto na caixa de entrada.
+bot) entregam direto aos vigias, e o que nenhum vigia reivindica fica Sem dono.
 _Avoid_: índice, varredura, backup
 
 **Triagem**:
 A decisão de que um achado é documento, descartado ou fica em dúvida, tomada por uma
 regra ou pelo usuário. A do usuário sempre prevalece: uma nova rodada de regras nunca a
-desfaz.
+desfaz. O usuário não é mais chamado a triar: um achado é reivindicado por um vigia, fica Sem
+dono ou fica quieto no inventário; as triagens já feitas continuam valendo.
 _Avoid_: classificação, veredito, filtro
 
 **Estados do achado** (como o usuário os vê): A triar, Documento, Descartado, Em dúvida

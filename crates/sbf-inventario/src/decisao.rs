@@ -104,6 +104,64 @@ pub fn ler_decisao(
         .optional()?)
 }
 
+/// Corrige o valor que um coletor extraiu errado: decisão com o autor dele (nunca
+/// `usuario`: o "desfazer" da janela não a alcança) mais a projeção, para sobreviver a um
+/// reprojetar e aparecer no Rastro. Não mexe em valor que o usuário corrigiu à mão, nem grava
+/// o que já está certo. Devolve se mudou.
+///
+/// # Errors
+/// Registro inexistente ou falha do SQLite.
+pub fn corrigir_valor_extraido(
+    tx: &Transaction<'_>,
+    registro: i64,
+    valor_centavos: i64,
+    autor: &str,
+    motivo: &str,
+) -> ResultadoDeComando<bool> {
+    let id = registro.to_string();
+    let do_usuario: bool = tx.query_row(
+        "SELECT count(*) > 0 FROM decisao
+          WHERE alvo_tipo = 'registro' AND alvo_id = ?1 AND campo = ?2 AND autor = ?3
+            AND json_extract(depois, '$.valor_centavos') IS NOT NULL",
+        params![id, campo::DATA_E_VALOR, AUTOR_USUARIO],
+        |l| l.get(0),
+    )?;
+    let depois = json!({"valor_centavos": valor_centavos});
+    let antes = projecao::ler(
+        tx,
+        AlvoTipo::Registro,
+        &id,
+        campo::DATA_E_VALOR,
+        Some(&depois),
+    )?;
+    if do_usuario || autor == AUTOR_USUARIO || antes.as_ref() == Some(&depois) {
+        return Ok(false);
+    }
+    let em = agora(tx)?;
+    tx.execute(
+        "INSERT INTO decisao (alvo_tipo, alvo_id, campo, antes, depois, autor, motivo, em)
+         VALUES ('registro', ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            id,
+            campo::DATA_E_VALOR,
+            json_para_texto(&antes),
+            depois.to_string(),
+            autor,
+            motivo,
+            em,
+        ],
+    )?;
+    projecao::aplicar(
+        tx,
+        AlvoTipo::Registro,
+        &id,
+        campo::DATA_E_VALOR,
+        Some(&depois),
+        &em,
+    )?;
+    Ok(true)
+}
+
 /// Grava a decisão e aplica a projeção. O `antes` é lido da projeção agora.
 pub(crate) fn gravar(
     tx: &Transaction<'_>,

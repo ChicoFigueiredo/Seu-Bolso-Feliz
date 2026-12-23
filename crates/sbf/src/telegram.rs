@@ -20,7 +20,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use sbf_chaveiro::Chaveiro;
 use sbf_mcp::telegram::PonteDoTelegram;
@@ -33,6 +33,7 @@ use sbf_telegram::config::{
 use sbf_telegram::credenciais::Credenciais;
 use sbf_telegram::datas::desde_iso;
 use sbf_telegram::estado::{ARQUIVO_DO_ESTADO, Estado};
+use sbf_telegram::limite::{Limite, PRAZO_PADRAO};
 use sbf_telegram::modelo::Conversa;
 use sbf_telegram::numero::{mascarar_numero, normalizar_numero};
 use sbf_telegram::painel::Painel;
@@ -61,14 +62,20 @@ fn chaveiro() -> Resultado<Chaveiro> {
     Chaveiro::abrir_na_pasta_padrao().map_err(|e| Erro::Chaveiro(e.to_string()))
 }
 
-/// Abre o cliente com a sessão guardada. Sem sessão guardada: precisa entrar (sem rede).
-fn cliente_com_sessao(chaveiro: &Chaveiro) -> Resultado<(ClienteReal, String)> {
+/// Abre o cliente com a sessão guardada. Sem sessão guardada: precisa entrar (sem rede). Tudo o
+/// que o cliente fizer cabe no prazo de uma coleta.
+fn cliente_com_sessao(
+    chaveiro: &Chaveiro,
+    cancelar: Arc<AtomicBool>,
+) -> Resultado<(ClienteReal, String)> {
     let Some(sessao) = sessao::ler(chaveiro)? else {
         return Err(Erro::PrecisaEntrar);
     };
     let antes = sessao.exportar()?;
     let credenciais = Credenciais::do_ambiente(Some(chaveiro))?;
-    Ok((ClienteReal::novo(&credenciais, Some(sessao))?, antes))
+    let cliente = ClienteReal::novo(&credenciais, Some(sessao))?
+        .com_limite(Limite::novo(PRAZO_PADRAO, cancelar));
+    Ok((cliente, antes))
 }
 
 /// Guarda a sessão de volta se o Telegram mexeu nela (chave nova de datacenter).
@@ -133,7 +140,8 @@ pub fn coletar_agora(
         Some(c) => c,
         None => self::chaveiro()?,
     };
-    let (mut cliente, antes) = cliente_com_sessao(&chaveiro)?;
+    let sinal = Arc::new(AtomicBool::new(false));
+    let (mut cliente, antes) = cliente_com_sessao(&chaveiro, Arc::clone(&sinal))?;
     let conexao = sbf_worker::banco::abrir(&cofre.join("inventario.sqlite"))
         .map_err(|e| Erro::Formato(e.to_string()))?;
     let segredos: sbf_reconhecimento::Segredos = Arc::new(chaveiro.clone());
@@ -145,16 +153,18 @@ pub fn coletar_agora(
     };
     let arquivo_do_estado = pasta.join(ARQUIVO_DO_ESTADO);
     let mut estado = Estado::carregar(&arquivo_do_estado);
-    let r = coletar(
-        &mut cliente,
-        &conexao,
-        cofre,
-        &config,
-        &mut estado,
-        opcoes,
-        &mut reconhecedor,
-        cancelar,
-    );
+    let r = com_vigia_do_cancelamento(cancelar, &sinal, || {
+        coletar(
+            &mut cliente,
+            &conexao,
+            cofre,
+            &config,
+            &mut estado,
+            opcoes,
+            &mut reconhecedor,
+            cancelar,
+        )
+    });
     // O estado e a sessão voltam para o disco mesmo que a coleta tenha parado no meio.
     let salvo = estado.salvar(&arquivo_do_estado);
     guardar_se_mudou(&chaveiro, &cliente, &antes);
@@ -163,9 +173,42 @@ pub fn coletar_agora(
     Ok(rel)
 }
 
+/// Roda `trabalho` espelhando `cancelar` em `sinal`, que o cliente do Telegram olha no meio de
+/// uma chamada de rede.
+fn com_vigia_do_cancelamento<T>(
+    cancelar: &AtomicBool,
+    sinal: &AtomicBool,
+    trabalho: impl FnOnce() -> T,
+) -> T {
+    let fim = AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !fim.load(Ordering::Relaxed) {
+                if cancelar.load(Ordering::Relaxed) {
+                    sinal.store(true, Ordering::Relaxed);
+                }
+                std::thread::park_timeout(std::time::Duration::from_millis(100));
+            }
+        });
+        let vigia = Desligar(&fim);
+        let r = trabalho();
+        drop(vigia);
+        r
+    })
+}
+
+/// Manda o vigia do cancelamento parar, mesmo que o trabalho entre em pânico.
+struct Desligar<'a>(&'a AtomicBool);
+
+impl Drop for Desligar<'_> {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Lista as conversas perguntando ao Telegram e guarda a lista para a janela.
 fn atualizar_conversas(pasta: &Path, chaveiro: &Chaveiro) -> Resultado<Vec<Conversa>> {
-    let (mut cliente, antes) = cliente_com_sessao(chaveiro)?;
+    let (mut cliente, antes) = cliente_com_sessao(chaveiro, Arc::default())?;
     let r = cliente.listar_conversas();
     guardar_se_mudou(chaveiro, &cliente, &antes);
     let conversas = r?;
@@ -248,6 +291,7 @@ fn json_do_relatorio(r: &Relatorio) -> Value {
         "falhas_de_reconhecimento": r.falhas_de_reconhecimento,
         "erros": r.erros,
         "interrompida": r.interrompido,
+        "passou_do_prazo": r.estourou_prazo,
         "precisa_entrar": r.precisa_entrar,
     })
 }
@@ -270,6 +314,9 @@ pub fn texto_do_relatorio(r: &Relatorio) -> String {
     }
     if r.erros > 0 {
         t.push_str(&format!(", {} conversa(s) com falha", r.erros));
+    }
+    if r.estourou_prazo {
+        t.push_str(", parou pelo prazo (a próxima coleta continua)");
     }
     t.push('.');
     t
@@ -360,6 +407,16 @@ pub struct TelegramReal {
 }
 
 impl ColetorDeTelegram for TelegramReal {
+    fn marca_da_credencial(&mut self) -> String {
+        // A sessão guardada é a credencial: um login novo grava outra. Só a impressão sai.
+        chaveiro()
+            .ok()
+            .and_then(|c| sessao::ler(&c).ok().flatten())
+            .and_then(|s| s.exportar().ok())
+            .map(|s| sbf_gmail::credenciais::impressao(&s))
+            .unwrap_or_default()
+    }
+
     fn coletar(&mut self, cancelar: &AtomicBool) -> Result<ResumoDoTelegram, Falha> {
         let Ok(config) = Config::carregar(&self.dados.pasta.join(ARQUIVO_DA_CONFIG)) else {
             return Err(Falha::Disco);
@@ -375,7 +432,9 @@ impl ColetorDeTelegram for TelegramReal {
             return Ok(ResumoDoTelegram::default());
         }
         match coletar_agora(&self.dados.cofre, Some(ch), &Opcoes::default(), cancelar) {
-            Ok(r) if r.precisa_entrar => Err(Falha::Externo),
+            Ok(r) if r.precisa_entrar => Err(Falha::Autorizacao),
+            // Estourou o prazo: o que veio fica, e o worker registra causa=externo.
+            Ok(r) if r.estourou_prazo => Err(Falha::Externo),
             Ok(r) => {
                 if r.erros > 0 && r.novos == 0 {
                     return Err(Falha::Externo);
@@ -387,6 +446,7 @@ impl ColetorDeTelegram for TelegramReal {
             }
             Err(Erro::Banco(_)) => Err(Falha::Banco),
             Err(Erro::Io(_)) => Err(Falha::Disco),
+            Err(Erro::PrecisaEntrar) => Err(Falha::Autorizacao),
             Err(_) => Err(Falha::Externo),
         }
     }

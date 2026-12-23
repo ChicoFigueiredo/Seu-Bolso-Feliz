@@ -1,0 +1,29 @@
+[package]
+name = "sbf-pluggy"
+description = "A coleta da Pluggy no desktop (spec 19, F1): lê a API só para leitura, guarda o bruto no cofre e grava registros, parcelas, faturas e varredura no inventário."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+sbf-chaveiro = { path = "../sbf-chaveiro" }
+sbf-inventario = { workspace = true }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+regex = { workspace = true }
+sha2 = { workspace = true }
+zeroize = { workspace = true }
+unicode-normalization = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["std", "clock"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls-native-roots", "json"] }
+tokio = { version = "1", features = ["rt", "time"] }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+bancada-segredos = { workspace = true, features = ["testes"] }
+
+[lints]
+workspace = true
