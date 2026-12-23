@@ -68,7 +68,8 @@ struct Tela {
 #[derive(Debug, Clone, Default)]
 pub struct EstadoDoDecidir {
     fila: Fila,
-    cursor: usize,
+    /// A resposta marcada por quem anda de seta; só aparece depois da primeira.
+    cursor: Option<usize>,
     feitos: Vec<Feito>,
     aviso: Option<(String, Instant)>,
     erro: Option<String>,
@@ -361,7 +362,7 @@ fn pergunta(
                 }
                 ui.add_space(20.0);
                 for (n, o) in tela.cartao.opcoes.iter().enumerate() {
-                    if resposta(ui, n, o, n == estado.cursor, p).clicked() {
+                    if resposta(ui, n, o, estado.cursor == Some(n), p).clicked() {
                         *comando = Some(Comando::Escolher(n));
                     }
                     ui.add_space(10.0);
@@ -467,8 +468,8 @@ fn folha(ui: &mut Ui, d: &Papel) {
         r.left_bottom(),
     ];
     pintor.add(egui::Shape::convex_polygon(
-        cantos.iter().map(|q| girar(*q) + vec2(0.0, 6.0)).collect(),
-        com_alfa(Color32::BLACK, 30),
+        cantos.iter().map(|q| girar(*q) + vec2(0.0, 3.0)).collect(),
+        com_alfa(Color32::BLACK, 20),
         Stroke::NONE,
     ));
     pintor.add(egui::Shape::convex_polygon(
@@ -654,7 +655,7 @@ fn escrever(
         return;
     }
     if estado.tela.as_ref().is_none_or(|t| t.chave.0 != chave.0) {
-        estado.cursor = 0;
+        estado.cursor = None;
         estado.erro = None;
     }
     let (cartao, papeis) = match item {
@@ -788,13 +789,18 @@ fn executar(
         }
         Comando::Cursor(d) => {
             if quantas > 0 {
-                let novo = estado.cursor as i64 + i64::from(d);
-                estado.cursor = novo.rem_euclid(quantas as i64) as usize;
+                let n = quantas as i64;
+                let novo = match estado.cursor {
+                    Some(c) => (c as i64 + i64::from(d)).rem_euclid(n),
+                    None if d > 0 => 0,
+                    None => n - 1,
+                };
+                estado.cursor = Some(novo as usize);
             }
             return None;
         }
         Comando::Confirmar if item.is_none() => return Some(Saida::VoltarAoCiclo),
-        Comando::Confirmar => escolha(estado, estado.cursor),
+        Comando::Confirmar => estado.cursor.and_then(|c| escolha(estado, c)),
         Comando::Escolher(n) => escolha(estado, n),
     };
     let (rotulo, escolha) = escolhida?;

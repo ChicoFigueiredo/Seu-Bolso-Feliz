@@ -1,6 +1,7 @@
 //! Capturas da tela Ciclo com o ciclo fictício da demonstração.
 //!
-//! `SBF_CENA=ciclo|provada|cego|provadas|flutuante|seguinte SBF_TEMA=salvia-claro SBF_TAM=1440x900
+//! `SBF_CENA=ciclo|provada|cego|provadas|flutuante|seguinte|ajustar-vigia|sem-dono|
+//!  decidir-faixa|decidir-empate|decidir-certeiros|decidir-fim SBF_TEMA=salvia-claro SBF_TAM=1440x900
 //!  SBF_CAPTURA=/caminho/x.png xvfb-run -a -s "-screen 0 2000x1200x24" \
 //!  cargo run -p sbf-janela --example captura_ciclo`
 
@@ -14,7 +15,9 @@ use bancada_casca::eframe;
 use bancada_casca::egui;
 use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
 use sbf_janela::{AppSbf, EstadoDaBarra, Janela, RondaFicticia};
-use sbf_planejamento::{Competencia, Data, IdOcorrencia};
+use sbf_planejamento::{
+    Alteracao, Autor, Competencia, Data, EstadoDoVigia, IdOcorrencia, Motivo, Planejamento,
+};
 
 use crate::png::salvar_png;
 
@@ -24,6 +27,31 @@ struct App {
     saida: PathBuf,
     quadros: u32,
     pedida: bool,
+    /// A pergunta de empate, para a cena que começa por ela.
+    empate: Option<String>,
+}
+
+/// Três vigias voltam a rascunho: é a estreia, com os certeiros em pacote.
+fn voltar_a_rascunho(plan: &mut PlanejamentoFicticio) {
+    for r in ["rec_agua", "rec_internet", "rec_celular"] {
+        let Ok(listas) = plan.vigias(r) else {
+            continue;
+        };
+        for mut lista in listas {
+            for v in &mut lista.vigias {
+                v.estado = EstadoDoVigia::Rascunho;
+            }
+            lista.vigias.truncate(1);
+            let alteracao = Alteracao::DefinirVigias {
+                recorrente: r.into(),
+                desde: lista.desde,
+                vigias: Some(lista.vigias),
+            };
+            if let Err(e) = plan.aplicar(alteracao, Autor::Usuario) {
+                eprintln!("não deu para preparar a cena: {e}");
+            }
+        }
+    }
 }
 
 fn id(recorrente: &str, mes: u8) -> IdOcorrencia {
@@ -55,19 +83,51 @@ impl App {
             (2, "seguinte") => {
                 c.navegador.proximo();
             }
+            (2, "ajustar-vigia") => {
+                c.selecionada = Some(id("rec_energia", 12));
+                c.ciclo.ajustar_vigia = Some("rec_energia".into());
+            }
+            (2, "decidir-faixa" | "decidir-certeiros" | "decidir-fim") => {
+                janela.abrir_decidir(None);
+            }
+            (2, "decidir-empate") => janela.abrir_decidir(self.empate.clone()),
             _ => {}
         }
     }
 }
 
 impl eframe::App for App {
+    /// A cena do fim responde tudo pelo teclado, como o usuário faria.
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, entrada: &mut egui::RawInput) {
+        if self.cena != "decidir-fim" {
+            return;
+        }
+        let tecla = match self.quadros {
+            5 | 9 | 21 => egui::Key::Num1,
+            13 | 17 => egui::Key::Num4,
+            _ => return,
+        };
+        for pressed in [true, false] {
+            entrada.events.push(egui::Event::Key {
+                key: tecla,
+                physical_key: None,
+                pressed,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         self.casca.desenhar(ui);
         self.quadros += 1;
+        if self.quadros == 2 && self.cena == "sem-dono" {
+            bancada_casca::abrir(ui.ctx(), "sem-dono");
+        }
         let ctx = ui.ctx().clone();
         ctx.request_repaint();
         self.arrumar();
-        if self.quadros >= 16 && !self.pedida {
+        if self.quadros >= 36 && !self.pedida {
             self.pedida = true;
             ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
         }
@@ -102,7 +162,16 @@ fn main() -> std::process::ExitCode {
     let mut janela = Janela::nova();
     let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
     janela.hoje_do_ciclo = Some(hoje);
-    janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+    let mut plan = PlanejamentoFicticio::do_ciclo(hoje);
+    if cena == "decidir-certeiros" {
+        voltar_a_rascunho(&mut plan);
+    }
+    let empate = plan.perguntas(hoje).ok().and_then(|v| {
+        v.into_iter()
+            .find(|p| p.motivo == Motivo::Empate)
+            .map(|p| p.id)
+    });
+    janela.ligar_planejamento(Box::new(plan));
     janela.ligar_ronda(Box::new(RondaFicticia::de_demonstracao(hoje)));
     let barra = EstadoDaBarra {
         inventario: "Modo demonstração · dados fictícios".to_owned(),
@@ -125,6 +194,7 @@ fn main() -> std::process::ExitCode {
         saida,
         quadros: 0,
         pedida: false,
+        empate,
     };
     let opcoes = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

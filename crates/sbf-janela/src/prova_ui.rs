@@ -266,8 +266,8 @@ fn frase_do_vigia(
                 let r = ui.add(egui::TextEdit::singleline(t).desired_width(largura));
                 r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, nome));
             };
+            ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
                 palavra(
                     ui,
                     if f.entrada {
@@ -283,11 +283,15 @@ fn frase_do_vigia(
                             ui.selectable_value(&mut f.tipo, t, t.rotulo());
                         }
                     });
-                campo(ui, &mut f.quem, 170.0, "Quem o vigia procura");
+            });
+            campo(ui, &mut f.quem, f32::INFINITY, "Quem o vigia procura");
+            ui.horizontal(|ui| {
                 palavra(ui, "entre R$");
                 campo(ui, &mut f.minimo, 80.0, "Valor mínimo");
                 palavra(ui, "e R$");
                 campo(ui, &mut f.maximo, 80.0, "Valor máximo");
+            });
+            ui.horizontal_wrapped(|ui| {
                 palavra(ui, "em");
                 egui::ComboBox::from_id_salt("vigia-conta")
                     .selected_text(nome_da_conta(contas, f.conta.as_deref()))
