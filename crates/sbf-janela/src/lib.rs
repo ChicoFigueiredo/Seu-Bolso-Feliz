@@ -18,6 +18,7 @@ pub mod caixa_de_entrada;
 pub mod caixa_de_entrada_ui;
 pub mod caixa_ui;
 pub mod chaves_ia;
+pub mod ciclo;
 pub mod componentes;
 pub mod composta;
 pub mod compromisso;
