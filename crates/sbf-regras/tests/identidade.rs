@@ -285,10 +285,12 @@ fn a_migracao_3_a_partir_da_2_preserva_os_dados() {
         // Volta o arquivo ao esquema 2: sem a tabela nova, como estava antes desta mudança.
         c.sql_cru_para_testes("DROP TABLE identidade_da_entrada")
             .unwrap();
+        c.sql_cru_para_testes("DROP TABLE campos_da_entrada")
+            .unwrap();
         c.sql_cru_para_testes("PRAGMA user_version = 2").unwrap();
     }
     let c = Catalogo::abrir(&caminho).unwrap();
-    assert_eq!(c.versao_do_esquema().unwrap(), 3);
+    assert_eq!(c.versao_do_esquema().unwrap(), 4);
     assert_eq!(c.total_de_execucoes().unwrap(), 1);
     assert_eq!(c.versoes("invoice").unwrap().len(), 1);
     assert_eq!(c.total_de_identidades().unwrap(), 0);
