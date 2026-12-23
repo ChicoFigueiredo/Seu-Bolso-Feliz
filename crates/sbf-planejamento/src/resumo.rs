@@ -31,10 +31,14 @@ fn plural(n: u32, singular: &str, plural: &str) -> String {
 ///
 /// Só `Natureza::Saida` é saída de caixa; desconto em folha fica à parte e dinheiro de
 /// passagem fora de receita e despesa. Dispensada não conta.
+///
+/// Corte do passado (spec 19 §3.5): o que venceu antes do `inicio` do acompanhamento não fica
+/// em atraso nem a pagar, e, sem pagamento algum, não entra em total nenhum.
 pub(crate) fn calcular(
     linhas: &[Ocorrencia],
     atrasadas: &[Ocorrencia],
     saldos: &[Saldo],
+    inicio: Option<Data>,
     hoje: Data,
 ) -> Resumo {
     let zero = Centavos(0);
@@ -51,10 +55,16 @@ pub(crate) fn calcular(
 
     let contam = linhas
         .iter()
-        .filter(|o| !o.suprimida() && o.estado != EstadoDaOcorrencia::Dispensada);
+        .filter(|o| !o.suprimida() && o.estado != EstadoDaOcorrencia::Dispensada)
+        .filter(|o| !o.cortada(inicio) || o.pago().is_some());
     for o in contam {
         let previsto = o.previsto.unwrap_or(zero);
-        let falta = o.falta().unwrap_or(zero);
+        let cortada = o.cortada(inicio);
+        let falta = if cortada {
+            zero
+        } else {
+            o.falta().unwrap_or(zero)
+        };
         if o.previsto.is_none() || o.a_conferir().0 > 0 {
             r.a_conferir += 1;
         }
@@ -69,7 +79,7 @@ pub(crate) fn calcular(
             }
             Natureza::Saida => {
                 r.saidas_de_caixa_previstas += previsto;
-                if o.devida_vencida(hoje) {
+                if !cortada && o.devida_vencida(hoje) {
                     r.em_atraso += falta;
                 } else {
                     saidas_nao_pagas += falta;
@@ -84,6 +94,7 @@ pub(crate) fn calcular(
         }
         // O desconto em folha não entra no livre; as demais entram até serem pagas.
         if !paga
+            && !cortada
             && !matches!(
                 o.natureza,
                 Natureza::DescontoEmFolha | Natureza::DentroDaFatura
@@ -99,7 +110,7 @@ pub(crate) fn calcular(
 
     for o in atrasadas
         .iter()
-        .filter(|o| matches!(o.natureza, Natureza::Saida))
+        .filter(|o| matches!(o.natureza, Natureza::Saida) && !o.cortada(inicio))
     {
         r.em_atraso += o.falta().unwrap_or(zero);
         if o.previsto.is_none() {
@@ -174,7 +185,7 @@ mod testes {
     #[test]
     fn sem_linhas_e_sem_saldo_o_livre_e_zero_e_estimativa() {
         let hoje = Data::nova(2026, 11, 16).expect("data");
-        let r = calcular(&[], &[], &[], hoje);
+        let r = calcular(&[], &[], &[], None, hoje);
         assert_eq!(r.livre_apos_compromissos, Centavos(0));
         assert!(r.livre_e_estimativa);
         assert_eq!(r.lacunas.len(), 1);

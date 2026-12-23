@@ -136,7 +136,7 @@ impl PlanejamentoSqlite {
 // Leitura: ajudantes
 // ---------------------------------------------------------------------------------------
 
-fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, hoje: Data) -> bool {
+fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, inicio: Option<Data>, hoje: Data) -> bool {
     use EstadoDaOcorrencia::*;
     if filtro == Filtro::PausadosECancelados {
         return o.suprimida();
@@ -146,8 +146,11 @@ fn passa_no_filtro(o: &Ocorrencia, filtro: Filtro, hoje: Data) -> bool {
     }
     match filtro {
         Filtro::Todos => true,
-        Filtro::APagar => matches!(o.estado, Prevista | Adiada | Parcial | EmAtraso),
-        Filtro::EmAtraso => o.devida_vencida(hoje),
+        // O corte do passado (spec 19 §3.5) tira o que venceu antes do acompanhamento.
+        Filtro::APagar => {
+            !o.cortada(inicio) && matches!(o.estado, Prevista | Adiada | Parcial | EmAtraso)
+        }
+        Filtro::EmAtraso => !o.cortada(inicio) && o.devida_vencida(hoje),
         Filtro::Pagos => matches!(o.estado, PagoInformado | Conciliada),
         // Informado e ainda sem o banco cobrir (D7: o que está a conferir).
         Filtro::SemComprovante => o.a_conferir().0 > 0,
@@ -572,17 +575,25 @@ impl PlanejamentoSqlite {
                         && !o.suprimida()
                         && matches!(o.natureza, Natureza::Saida)
                         && o.devida_vencida(hoje)
+                        && !o.cortada(dados.inicio)
                 }),
             );
         }
 
         // O resumo é do período inteiro, não do que o filtro ou a busca deixam ver.
         let visiveis: Vec<Ocorrencia> = linhas.iter().filter(|o| !o.suprimida()).cloned().collect();
-        let resumo = resumo::calcular(&visiveis, &atrasadas, &self.saldos.saldos(), hoje);
+        let resumo = resumo::calcular(
+            &visiveis,
+            &atrasadas,
+            &self.saldos.saldos(),
+            dados.inicio,
+            hoje,
+        );
 
         let busca = busca.map(normalizar).filter(|b| !b.trim().is_empty());
         let procura = |o: &Ocorrencia| {
-            (com_suprimidas && filtro == Filtro::Todos || passa_no_filtro(o, filtro, hoje))
+            (com_suprimidas && filtro == Filtro::Todos
+                || passa_no_filtro(o, filtro, dados.inicio, hoje))
                 && busca
                     .as_deref()
                     .is_none_or(|b| normalizar(&o.nome).contains(b.trim()))
@@ -706,7 +717,10 @@ impl Planejamento for PlanejamentoSqlite {
                 dados.inicio,
                 dados.apoio_de(&rec.id, &calculados),
             ) {
-                if o.suprimida() || o.estado == EstadoDaOcorrencia::Dispensada {
+                if o.suprimida()
+                    || o.estado == EstadoDaOcorrencia::Dispensada
+                    || (o.cortada(dados.inicio) && o.pago().is_none())
+                {
                     continue;
                 }
                 let Ok(indice) =
