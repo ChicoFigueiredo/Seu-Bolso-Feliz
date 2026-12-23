@@ -4,6 +4,8 @@
 //! ```text
 //! sbf pluggy credencial                        lê o client id e o secret da entrada padrão
 //! sbf pluggy coletar --inventario <cofre> [--desde AAAA-MM-DD] [--simular]
+//! sbf pluggy converter --inventario <cofre> [--simular]   sem rede: corrige pelos brutos o
+//!                                              que foi gravado em moeda estrangeira
 //! sbf pluggy estado [--inventario <cofre>]     conexões, credencial e última coleta
 //! ```
 //!
@@ -16,14 +18,14 @@ use std::sync::atomic::AtomicBool;
 
 use sbf_chaveiro::Chaveiro;
 use sbf_pluggy::api::{ApiHttp, BASE};
-use sbf_pluggy::coleta::{Opcoes, Resumo, coletar};
+use sbf_pluggy::coleta::{Opcoes, Resumo, coletar, converter_pelos_brutos};
 use sbf_pluggy::config::Config;
 use sbf_pluggy::credenciais::Credenciais;
 use sbf_pluggy::{Erro, Resultado, gravar};
 use sbf_worker::laco::{ColetorDePluggy, Dados, ResumoDaPluggy};
 use sbf_worker::registro::Falha;
 
-const USO: &str = "uso: sbf pluggy credencial | coletar --inventario <pasta-do-cofre> [--desde AAAA-MM-DD] [--simular] | estado [--inventario <pasta-do-cofre>]";
+const USO: &str = "uso: sbf pluggy credencial | coletar --inventario <pasta-do-cofre> [--desde AAAA-MM-DD] [--simular] | converter --inventario <pasta-do-cofre> [--simular] | estado [--inventario <pasta-do-cofre>]";
 
 fn pasta_de_dados(cofre: Option<&Path>) -> Resultado<PathBuf> {
     let pasta =
@@ -147,6 +149,15 @@ fn texto_do_resumo(r: &Resumo) -> String {
         r.contagem.classificados,
         r.erros,
     );
+    if r.contagem.convertidos > 0 {
+        t.push_str(&format!(
+            ", {} convertidas para a moeda da conta",
+            r.contagem.convertidos
+        ));
+    }
+    if r.a_espera > 0 {
+        t.push_str(&format!("; {} à espera da conversão", r.a_espera));
+    }
     if r.conexoes_com_erro > 0 {
         t.push_str(&format!("; {} conexão(ões) com erro", r.conexoes_com_erro));
     }
@@ -154,6 +165,17 @@ fn texto_do_resumo(r: &Resumo) -> String {
         t.push_str("\n--simular: nada gravado");
     }
     t
+}
+
+fn converter(args: &[String]) -> Result<(), String> {
+    let cofre = valor(args, "--inventario").ok_or(USO)?;
+    let simular = args.iter().any(|a| a == "--simular");
+    let n = converter_pelos_brutos(Path::new(cofre), simular).map_err(|e| e.to_string())?;
+    println!("{n} registros passam a valer na moeda da conta");
+    if simular {
+        println!("--simular: nada gravado");
+    }
+    Ok(())
 }
 
 fn estado(args: &[String]) -> Result<(), String> {
@@ -205,6 +227,7 @@ pub fn rodar(args: &[String]) -> ExitCode {
     let r = match args.first().map(String::as_str) {
         Some("credencial") => guardar_credencial().map_err(|e| e.to_string()),
         Some("coletar") => coletar_na_linha_de_comando(resto),
+        Some("converter") => converter(resto),
         Some("estado") => estado(resto),
         _ => {
             eprintln!("{USO}");

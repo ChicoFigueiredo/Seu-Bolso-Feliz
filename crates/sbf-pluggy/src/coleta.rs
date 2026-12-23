@@ -62,6 +62,8 @@ pub struct Resumo {
     pub contagem: Contagem,
     /// Transações sem data ou valor.
     pub erros: u64,
+    /// Em moeda estrangeira e ainda sem conversão: ficaram de fora.
+    pub a_espera: u64,
     /// Conexões que falharam (ou ficaram pela metade).
     pub conexoes_com_erro: u64,
     pub simulado: bool,
@@ -212,6 +214,23 @@ fn janela(opcoes: &Opcoes, ultima_boa: Option<&str>, hoje: &str) -> Resultado<St
         .ok_or_else(|| Erro::Configuracao("data de hoje inválida".to_owned()))
 }
 
+/// Sem rede: relê os brutos do cofre e corrige o que foi gravado em moeda estrangeira.
+/// Devolve quantos registros mudaram (ou mudariam, com `simular`).
+///
+/// # Errors
+/// Banco.
+pub fn converter_pelos_brutos(cofre: &Path, simular: bool) -> Resultado<u64> {
+    let registros: Vec<mapa::Registro> = bruto::transacoes_guardadas(cofre)
+        .iter()
+        .filter_map(|t| {
+            // Cada linha do bruto traz a conta junto.
+            let conta = Conta::deserialize(&t["_conta"]).ok()?;
+            mapa::registro_da_transacao(t, &conta)
+        })
+        .collect();
+    gravar::corrigir_moeda(&mut gravar::abrir(cofre)?, &registros, simular)
+}
+
 /// Coleta todas as conexões de `pluggy.json` (em `pasta`) para o `cofre`. `hoje` é a data
 /// local, `AAAA-MM-DD`.
 ///
@@ -270,9 +289,11 @@ pub fn coletar(
 
     let mut registros = Vec::new();
     let mut erros = 0_u64;
+    let mut a_espera = 0_u64;
     for (i, t) in &v.transacoes {
         match mapa::registro_da_transacao(t, &v.contas[*i].0) {
             Some(r) => registros.push(r),
+            None if mapa::espera_conversao(t, &v.contas[*i].0) => a_espera += 1,
             None => erros += 1,
         }
     }
@@ -319,6 +340,7 @@ pub fn coletar(
         transacoes: v.transacoes.len() as u64,
         contagem,
         erros,
+        a_espera,
         conexoes_com_erro: falhas,
         simulado: opcoes.simular,
     })

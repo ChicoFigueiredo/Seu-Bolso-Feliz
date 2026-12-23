@@ -61,6 +61,8 @@ pub struct Contagem {
     pub contrapartes: u64,
     /// Linhas cujo tipo ou fornecedor a classificação mudou.
     pub classificados: u64,
+    /// Valores gravados na moeda estrangeira que passaram à da conta.
+    pub convertidos: u64,
 }
 
 /// O que gravar.
@@ -138,6 +140,65 @@ fn gravar_registro(t: &Transaction<'_>, r: &Registro, usuario: &str) -> Resultad
         params![r.categoria, id],
     )?;
     Ok((id, false))
+}
+
+/// O registro guardado com o número da moeda estrangeira passa a valer o convertido. Só
+/// quando o guardado é exatamente o original: outro número é correção de alguém.
+fn converter(t: &Transaction<'_>, id: i64, r: &Registro) -> Resultado<bool> {
+    let Some(o) = &r.original else {
+        return Ok(false);
+    };
+    let guardado: Option<i64> = t.query_row(
+        "SELECT valor_centavos FROM registro WHERE id = ?1",
+        [id],
+        |l| l.get(0),
+    )?;
+    if guardado != Some(o.valor_centavos) {
+        return Ok(false);
+    }
+    let motivo = format!(
+        "valor na moeda da conta; a fonte dizia {} {}.{:02}",
+        o.moeda,
+        o.valor_centavos.abs() / 100,
+        o.valor_centavos.abs() % 100
+    );
+    sbf_inventario::decisao::corrigir_valor_extraido(t, id, r.valor_centavos, RESPONSAVEL, &motivo)
+        .map_err(|e| Erro::Configuracao(e.to_string()))
+}
+
+/// Corrige, pelos registros relidos do bruto, os valores já gravados em moeda estrangeira,
+/// com as parcelas. Não cria registro. Com `simular`, desfaz no fim.
+///
+/// # Errors
+/// SQLite.
+pub fn corrigir_moeda(
+    conexao: &mut Connection,
+    registros: &[Registro],
+    simular: bool,
+) -> Resultado<u64> {
+    let t = conexao.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let mut convertidos = 0;
+    for r in registros.iter().filter(|r| r.original.is_some()) {
+        let id: Option<i64> = t
+            .query_row(
+                "SELECT id FROM registro WHERE external_ref = ?1",
+                [&r.external_ref],
+                |l| l.get(0),
+            )
+            .optional()?;
+        if let Some(id) = id
+            && converter(&t, id, r)?
+        {
+            convertidos += 1;
+            gravar_parcela(&t, id, r)?;
+        }
+    }
+    if simular {
+        t.rollback()?;
+    } else {
+        t.commit()?;
+    }
+    Ok(convertidos)
 }
 
 /// Troca a parcela do registro, se mudou.
@@ -290,6 +351,7 @@ pub fn gravar(
             c.novos += 1;
         } else {
             c.repetidos += 1;
+            c.convertidos += u64::from(converter(&t, id, r)?);
         }
         // Quem pagou, parcela e CNPJ valem para o registro novo e para o antigo.
         t.execute(
@@ -340,6 +402,7 @@ pub fn gravar(
         "parcelas": c.parcelas,
         "faturas": c.faturas,
         "alterados": c.classificados,
+        "convertidos": c.convertidos,
         "pasta": lote.pasta,
     });
     let numero = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);

@@ -18,6 +18,8 @@ pub struct Conta {
     pub number: Option<String>,
     /// O titular, quando o banco informa.
     pub owner: Option<String>,
+    /// A moeda da conta; sem ela, real.
+    pub currency_code: Option<String>,
 }
 
 impl Conta {
@@ -101,6 +103,10 @@ struct Transacao {
     #[serde(rename = "type")]
     tipo: Option<String>,
     amount: Option<f64>,
+    /// A moeda de `amount`, que numa compra internacional não é a da conta.
+    currency_code: Option<String>,
+    /// O valor na moeda da conta, quando há conversão.
+    amount_in_account_currency: Option<f64>,
     date: Option<String>,
     description: Option<String>,
     description_raw: Option<String>,
@@ -119,6 +125,14 @@ pub struct Parcela {
     pub valor_centavos: i64,
 }
 
+/// O que a fonte disse em outra moeda, antes da conversão.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Original {
+    pub moeda: String,
+    /// Com o mesmo sinal de [`Registro::valor_centavos`].
+    pub valor_centavos: i64,
+}
+
 /// Uma transação pronta para o inventário.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Registro {
@@ -128,8 +142,10 @@ pub struct Registro {
     pub data: String,
     pub data_tipo: &'static str,
     pub ciclo: String,
-    /// Positivo entrou, negativo saiu.
+    /// Positivo entrou, negativo saiu. Sempre na moeda da conta.
     pub valor_centavos: i64,
+    /// Só quando a transação veio noutra moeda e o valor convertido é diferente.
+    pub original: Option<Original>,
     pub descricao: Option<String>,
     pub fornecedor: Option<String>,
     pub categoria: Option<String>,
@@ -164,11 +180,39 @@ fn dia(texto: Option<&str>) -> Option<String> {
     forma.then(|| d.to_owned())
 }
 
-/// A transação bruta como registro. `None` sem id, data ou valor.
+impl Transacao {
+    /// A moeda de `amount`, se não é a da conta.
+    fn moeda_estrangeira(&self, conta: &Conta) -> Option<&str> {
+        let da_conta = conta.currency_code.as_deref().unwrap_or("BRL");
+        self.currency_code
+            .as_deref()
+            .filter(|m| !m.eq_ignore_ascii_case(da_conta))
+    }
+
+    /// O valor na moeda da conta. `None` sem valor, ou em moeda estrangeira sem conversão.
+    fn valor_na_conta(&self, conta: &Conta) -> Option<f64> {
+        let convertido = self.amount_in_account_currency.filter(|v| v.is_finite());
+        match self.moeda_estrangeira(conta) {
+            Some(_) => convertido,
+            None => convertido.or(self.amount.filter(|v| v.is_finite())),
+        }
+    }
+}
+
+/// A transação está noutra moeda e a fonte ainda não a converteu: fica para a próxima coleta.
+#[must_use]
+pub fn espera_conversao(bruta: &Value, conta: &Conta) -> bool {
+    Transacao::deserialize(bruta)
+        .is_ok_and(|t| t.moeda_estrangeira(conta).is_some() && t.valor_na_conta(conta).is_none())
+}
+
+/// A transação bruta como registro. `None` sem id, data ou valor na moeda da conta.
 #[must_use]
 pub fn registro_da_transacao(bruta: &Value, conta: &Conta) -> Option<Registro> {
     let t = Transacao::deserialize(bruta).ok()?;
-    let valor = t.amount.filter(|v| v.is_finite())?;
+    let valor = t.valor_na_conta(conta)?;
+    let estrangeira = t.moeda_estrangeira(conta).map(str::to_owned);
+    let bruto = t.amount.filter(|v| v.is_finite());
     let data = dia(t.date.as_deref())?;
     let ciclo = sbf_inventario::visao_geral::ciclo_da_data(&data)?;
     if t.id.is_empty() {
@@ -194,9 +238,10 @@ pub fn registro_da_transacao(bruta: &Value, conta: &Conta) -> Option<Registro> {
     let comerciante = t.merchant.unwrap_or_default();
     let parcela = match (cartao.installment_number, cartao.total_installments) {
         (Some(numero), Some(total)) if total > 1 && numero > 0 => {
+            // O total da compra vem na moeda dela: em moeda estrangeira, não se escreve.
             let compra = cartao
                 .total_amount
-                .filter(|v| v.is_finite())
+                .filter(|v| v.is_finite() && estrangeira.is_none())
                 .map(centavos)
                 .map(|c| format!(" de {}.{:02}", c / 100, c % 100))
                 .unwrap_or_default();
@@ -209,16 +254,20 @@ pub fn registro_da_transacao(bruta: &Value, conta: &Conta) -> Option<Registro> {
         }
         _ => None,
     };
+    let com_sinal = |v: f64| if entrou { centavos(v) } else { -centavos(v) };
+    let original = estrangeira.zip(bruto).and_then(|(moeda, b)| {
+        (com_sinal(b) != com_sinal(valor)).then(|| Original {
+            moeda,
+            valor_centavos: com_sinal(b),
+        })
+    });
     Some(Registro {
         external_ref: format!("pluggy:txn_{}", t.id),
         tipo,
         data_tipo,
         ciclo,
-        valor_centavos: if entrou {
-            centavos(valor)
-        } else {
-            -centavos(valor)
-        },
+        valor_centavos: com_sinal(valor),
+        original,
         descricao: t
             .description
             .filter(|d| !d.is_empty())
@@ -290,6 +339,47 @@ mod testes {
             number: None,
             ..banco()
         }
+    }
+
+    #[test]
+    fn moeda_estrangeira_vale_o_convertido_e_sem_conversao_fica_de_fora() {
+        let compra = |extra: Value| {
+            let mut t = json!({"id": "i", "type": "DEBIT", "amount": 10, "date": "2026-03-10",
+                "currencyCode": "USD",
+                "creditCardMetadata": {"installmentNumber": 1, "totalInstallments": 2,
+                    "totalAmount": 20}});
+            t.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            t
+        };
+        let com = compra(json!({"amountInAccountCurrency": 54.3}));
+        let r = registro_da_transacao(&com, &cartao()).unwrap();
+        assert_eq!(r.valor_centavos, -5_430);
+        assert_eq!(
+            r.original,
+            Some(Original {
+                moeda: "USD".into(),
+                valor_centavos: -1_000
+            })
+        );
+        let p = r.parcela.unwrap();
+        assert_eq!(
+            (p.valor_centavos, p.descricao.as_str()),
+            (-5_430, "parcela 1/2")
+        );
+        assert!(!espera_conversao(&com, &cartao()));
+
+        let sem = compra(json!({}));
+        assert!(registro_da_transacao(&sem, &cartao()).is_none());
+        assert!(espera_conversao(&sem, &cartao()));
+        // Numa conta na mesma moeda, `amount` já vale.
+        let dolar = Conta {
+            currency_code: Some("USD".into()),
+            ..cartao()
+        };
+        let r = registro_da_transacao(&sem, &dolar).unwrap();
+        assert_eq!((r.valor_centavos, r.original), (-1_000, None));
     }
 
     #[test]

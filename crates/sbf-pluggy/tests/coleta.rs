@@ -10,7 +10,7 @@ use std::sync::atomic::AtomicBool;
 use rusqlite::Connection;
 use sbf_inventario::banco::Inventario;
 use sbf_pluggy::api::Api;
-use sbf_pluggy::coleta::{Opcoes, Resumo, coletar};
+use sbf_pluggy::coleta::{Opcoes, Resumo, coletar, converter_pelos_brutos};
 use sbf_pluggy::{Erro, Resultado};
 use serde_json::{Value, json};
 
@@ -335,4 +335,132 @@ fn apelido_aprendido_vale_para_o_novo_e_o_que_era_interno_nao_regride() {
     let r = c.rodar(&f, "2026-03-21", &Opcoes::default()).unwrap();
     assert_eq!((r.contagem.novos, r.contagem.classificados), (0, 0));
     assert_eq!(c.linhas(), antes);
+}
+
+#[test]
+fn o_valor_estrangeiro_gravado_se_corrige_uma_vez_e_sobrevive_ao_reprojetar() {
+    let cen = cenario();
+    let cofre = cen.cofre.as_path();
+    let pasta = cofre.join("entrada/pluggy/bruto-2026-03-20");
+    std::fs::create_dir_all(&pasta).unwrap();
+    let linha = |id: &str, convertido: Option<f64>| {
+        json!({"id": id, "type": "DEBIT", "amount": 10, "currencyCode": "USD",
+            "amountInAccountCurrency": convertido, "date": "2026-03-10",
+            "_conta": {"id": "cart", "name": "CARTAO EXEMPLO", "type": "CREDIT",
+                       "currencyCode": "BRL"}})
+        .to_string()
+    };
+    let brutos = [
+        linha("errado", Some(54.3)),
+        linha("corrigido-a-mao", Some(54.3)),
+        linha("outro-numero", Some(54.3)),
+        linha("sem-conversao", None),
+    ];
+    std::fs::write(pasta.join("transacoes.jsonl"), brutos.join("\n")).unwrap();
+    let c = Connection::open(cofre.join("inventario.sqlite")).unwrap();
+    c.execute_batch(
+        "INSERT INTO fonte (id, tipo, descricao) VALUES ('f', 'conexao', 'x');
+         INSERT INTO ciclo (id, inicio, fim) VALUES ('2026-02', '2026-02-20', '2026-03-19');",
+    )
+    .unwrap();
+    for (id, valor) in [
+        ("errado", -1_000),
+        ("corrigido-a-mao", -1_000),
+        ("outro-numero", -777),
+        ("sem-conversao", -1_000),
+    ] {
+        c.execute(
+            "INSERT INTO registro (external_ref, fonte_id, tipo, data, data_tipo, ciclo_id,
+               valor_centavos, extraido_por, estado)
+             VALUES ('pluggy:txn_' || ?1, 'f', 'compra', '2026-03-10', 'compra', '2026-02',
+               ?2, 'pluggy-sync', 'extraido')",
+            rusqlite::params![id, valor],
+        )
+        .unwrap();
+    }
+    c.execute_batch(
+        "INSERT INTO decisao (alvo_tipo, alvo_id, campo, depois, autor)
+         SELECT 'registro', id, 'data_e_valor', '{\"valor_centavos\":-1000}', 'usuario'
+           FROM registro WHERE external_ref = 'pluggy:txn_corrigido-a-mao';",
+    )
+    .unwrap();
+    let valores = |c: &Connection| -> Vec<i64> {
+        let mut q = c
+            .prepare("SELECT valor_centavos FROM registro ORDER BY id")
+            .unwrap();
+        q.query_map([], |l| l.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
+    };
+    let antes = vec![-1_000, -1_000, -777, -1_000];
+    let depois = vec![-5_430, -1_000, -777, -1_000];
+    assert_eq!(converter_pelos_brutos(cofre, true).unwrap(), 1);
+    assert_eq!(valores(&c), antes);
+    assert_eq!(converter_pelos_brutos(cofre, false).unwrap(), 1);
+    assert_eq!(valores(&c), depois);
+    assert_eq!(converter_pelos_brutos(cofre, false).unwrap(), 0);
+
+    // O log refaz a correção sobre o fato antigo.
+    c.execute_batch(
+        "UPDATE registro SET valor_centavos = -1000 WHERE external_ref = 'pluggy:txn_errado'",
+    )
+    .unwrap();
+    let mut c = c;
+    let t = c.transaction().unwrap();
+    sbf_inventario::projecao::reprojetar(&t).unwrap();
+    t.commit().unwrap();
+    assert_eq!(valores(&c), depois);
+}
+
+#[test]
+fn a_coleta_converte_o_que_ja_estava_e_deixa_de_fora_o_que_espera_conversao() {
+    let cen = cenario();
+    let api = |convertido: Option<f64>| {
+        let mut f = Falsa::default();
+        for (k, v) in [
+            (
+                "/items/i1",
+                json!({"lastUpdatedAt": "2026-03-20T12:00:00Z"}),
+            ),
+            (
+                "/accounts?i1",
+                json!({"results": [{"id": "cart", "name": "CARTAO EXEMPLO", "type": "CREDIT",
+                    "currencyCode": "BRL"}]}),
+            ),
+            (
+                "/v2/transactions?cart",
+                json!({"results": [
+                    {"id": "us", "type": "DEBIT", "amount": 10, "currencyCode": "USD",
+                     "amountInAccountCurrency": convertido, "date": "2026-03-10"}]}),
+            ),
+        ] {
+            f.respostas.insert(k.to_owned(), v);
+        }
+        f
+    };
+    let valor = "SELECT CAST(coalesce(sum(valor_centavos), 0) AS TEXT) FROM registro";
+    let r = cen
+        .rodar(&api(None), "2026-03-20", &Opcoes::default())
+        .unwrap();
+    assert_eq!((r.a_espera, r.erros, r.contagem.novos), (1, 0, 0));
+
+    let r = cen
+        .rodar(&api(Some(54.3)), "2026-03-21", &Opcoes::default())
+        .unwrap();
+    assert_eq!((r.contagem.novos, r.contagem.convertidos), (1, 0));
+    assert_eq!(cen.texto(valor), "-5430");
+
+    // Como a versão anterior gravava.
+    Connection::open(cen.cofre.join("inventario.sqlite"))
+        .unwrap()
+        .execute_batch("UPDATE registro SET valor_centavos = -1000")
+        .unwrap();
+    for esperados in [1, 0] {
+        let r = cen
+            .rodar(&api(Some(54.3)), "2026-03-22", &Opcoes::default())
+            .unwrap();
+        assert_eq!(r.contagem.convertidos, esperados);
+        assert_eq!(cen.texto(valor), "-5430");
+    }
 }

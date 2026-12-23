@@ -111,6 +111,23 @@ pub fn guardar(cofre: &Path, hoje: &str, bruto: &Bruto) -> Resultado<String> {
     Ok(relativa)
 }
 
+/// As transações de todos os brutos do cofre, cada id uma vez, na versão mais recente.
+#[must_use]
+pub fn transacoes_guardadas(cofre: &Path) -> Vec<Value> {
+    let Ok(entradas) = std::fs::read_dir(cofre.join("entrada/pluggy")) else {
+        return Vec::new();
+    };
+    let mut pastas: Vec<PathBuf> = entradas
+        .filter_map(Result::ok)
+        .filter(|e| e.file_name().to_string_lossy().starts_with("bruto-"))
+        .map(|e| e.path())
+        .collect();
+    pastas.sort();
+    pastas.iter().fold(Vec::new(), |todas, p| {
+        juntar(todas, &ler_linhas(&p.join("transacoes.jsonl")))
+    })
+}
+
 /// As linhas do `contas.jsonl` mais recente do cofre.
 #[must_use]
 pub fn contas_mais_recentes(cofre: &Path) -> Option<Vec<Value>> {
