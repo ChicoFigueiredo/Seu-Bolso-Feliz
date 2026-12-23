@@ -54,7 +54,8 @@ pub fn desenhar(ui: &mut Ui, g: &Grafico<'_>) -> Option<IdOcorrencia> {
     let dias = g.inicio.dias_ate(g.fim).max(1);
     let dia_de = |l: &LinhaDoCiclo| g.inicio.dias_ate(l.dia).clamp(0, dias);
     let mut no_dia = std::collections::BTreeMap::<i64, Vec<&LinhaDoCiclo>>::new();
-    for l in g.linhas {
+    // O atraso de ciclos anteriores não tem dia neste ciclo: fica só na lista.
+    for l in g.linhas.iter().filter(|l| !l.de_antes) {
         no_dia.entry(dia_de(l)).or_default().push(l);
     }
     // O dia mais cheio dita a altura, até o limite de pontos (e o "+N").
