@@ -44,8 +44,10 @@ pub use projecao::{
 pub use rotulo::Rotulador;
 pub use servico::PlanejamentoSqlite;
 pub use servico::hub::{
-    EntradasDoCiclo, LimitesDosCiclos, MotivoDaRecusa, OcorrenciaDoHub, PagamentoDoHub,
-    PausadaDoHub, ProvaDoHub, ResultadoDoHub, VisaoDoCicloDoPlano, VisaoDoPlano,
+    AchadoDoVigiaNoHub, EntradasDoCiclo, EscolhaNoHub, JA_RESOLVIDO, LigavelNoHub,
+    LimitesDosCiclos, MAXIMO_DE_LIGAVEIS, MAXIMO_DE_RESPONDIDAS, MotivoDaRecusa, OcorrenciaDoHub,
+    PagamentoDoHub, PausadaDoHub, PerguntaDoVigiaNoHub, ProvaDoHub, RespondidaNoHub,
+    ResultadoDoHub, VisaoDoCicloDoPlano, VisaoDoPlano, chave_do_achado_no_hub,
     revisao_da_ocorrencia,
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
