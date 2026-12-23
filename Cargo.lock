@@ -5999,6 +5999,7 @@ dependencies = [
  "sbf-ia",
  "sbf-indice",
  "sbf-inventario",
+ "sbf-mascara",
  "sbf-planejamento",
  "sbf-regras",
  "sbf-roteiros",
