@@ -163,6 +163,9 @@ impl AppSbf {
                 }
                 egui::ScrollArea::vertical()
                     .max_height(tela.height() * 0.52)
+                    // Sem isto a lista não volta a crescer depois de encolher: a altura
+                    // disponível da janelinha é a do quadro anterior.
+                    .min_scrolled_height(tela.height() * 0.52)
                     .show(ui, |ui| {
                         for (n, item) in lista.iter().enumerate() {
                             if linha(ui, item, n == barra.selecionado) {
