@@ -6,7 +6,10 @@
 //! motor pequeno, só o bastante para a janela mostrar e editar o controle mensal. Não é o
 //! motor do serviço real: não use fora da demonstração.
 
+mod ciclo_de_demonstracao;
 mod extrato;
+
+pub use ciclo_de_demonstracao::HOJE_DO_CICLO;
 
 pub use extrato::{
     CONTA_DO_NUBANK, CONTA_DO_SALARIO, CONTA_SEM_PAR, LIQUIDO_DO_SALARIO, TEXTO_DO_SALARIO,
@@ -54,8 +57,17 @@ pub struct PlanejamentoFicticio {
     assinaturas: Vec<(String, Assinatura)>,
     /// Recorrentes cujo valor "disponível" antecede o crédito (feriado bancário), em dias.
     antecipa_dias: Vec<(String, i64)>,
+    /// Como desfazer cada alteração do histórico que sabe ser desfeita (id → inverso).
+    inversos: Vec<(String, Inverso)>,
     contador: u64,
     hoje: Data,
+}
+
+/// O que o [`Planejamento::desfazer`] fictício sabe inverter.
+#[derive(Debug, Clone)]
+enum Inverso {
+    Aplicar(Box<Alteracao>),
+    ReativarPagamento(String),
 }
 
 fn versao(
@@ -83,6 +95,32 @@ fn versao(
 }
 
 impl PlanejamentoFicticio {
+    /// Sem compromisso nenhum: a base dos conjuntos de demonstração.
+    fn vazio(hoje: Data) -> Self {
+        PlanejamentoFicticio {
+            recorrentes: Vec::new(),
+            grupos: Vec::new(),
+            excecoes: Vec::new(),
+            conciliacoes: Vec::new(),
+            pagamentos: Vec::new(),
+            desfeitas: Vec::new(),
+            automaticas: Vec::new(),
+            propostas: Vec::new(),
+            historico: Vec::new(),
+            composicoes: Vec::new(),
+            documentos: Vec::new(),
+            saldos: Vec::new(),
+            extrato: Vec::new(),
+            mapa_contas: Vec::new(),
+            apelidos_das_contas: Vec::new(),
+            assinaturas: Vec::new(),
+            antecipa_dias: Vec::new(),
+            inversos: Vec::new(),
+            contador: 0,
+            hoje,
+        }
+    }
+
     /// Os dados da demonstração, relativos a `hoje`.
     pub fn novo(hoje: Data) -> Self {
         let h = Competencia::de_data(hoje);
@@ -105,27 +143,9 @@ impl PlanejamentoFicticio {
             posicao: (i as i64) * 10,
         })
         .collect();
-        let mut s = PlanejamentoFicticio {
-            recorrentes: Vec::new(),
-            grupos,
-            excecoes: Vec::new(),
-            conciliacoes: Vec::new(),
-            pagamentos: Vec::new(),
-            desfeitas: Vec::new(),
-            automaticas: Vec::new(),
-            propostas: Vec::new(),
-            historico: Vec::new(),
-            composicoes: Vec::new(),
-            documentos: Vec::new(),
-            saldos: Vec::new(),
-            extrato: Vec::new(),
-            mapa_contas: Vec::new(),
-            apelidos_das_contas: Vec::new(),
-            assinaturas: Vec::new(),
-            antecipa_dias: vec![("rec_salario".into(), 2)],
-            contador: 0,
-            hoje,
-        };
+        let mut s = PlanejamentoFicticio::vazio(hoje);
+        s.grupos = grupos;
+        s.antecipa_dias = vec![("rec_salario".into(), 2)];
         let mensal = |dia| Frequencia::Mensal { dia };
         let cx = "CX-0001";
         let nu = "Nubank";
@@ -1369,7 +1389,71 @@ impl Planejamento for PlanejamentoFicticio {
     }
 
     fn aplicar(&mut self, alteracao: Alteracao, autor: Autor) -> Resultado<Recibo> {
-        self.aplicar_interno(alteracao, autor)
+        // O que é preciso saber antes, para poder desfazer depois.
+        let antes = match &alteracao {
+            Alteracao::Desconciliar {
+                ocorrencia,
+                movimento,
+            } => self
+                .conciliacoes
+                .iter()
+                .find(|c| &c.ocorrencia == ocorrencia && &c.movimento == movimento)
+                .map(|c| {
+                    Inverso::Aplicar(Box::new(Alteracao::Conciliar {
+                        conciliacao: c.clone(),
+                    }))
+                }),
+            Alteracao::Conciliar { conciliacao } => {
+                Some(Inverso::Aplicar(Box::new(Alteracao::Desconciliar {
+                    ocorrencia: conciliacao.ocorrencia.clone(),
+                    movimento: conciliacao.movimento.clone(),
+                })))
+            }
+            Alteracao::DesfazerPagamento { pagamento } => {
+                Some(Inverso::ReativarPagamento(pagamento.clone()))
+            }
+            _ => None,
+        };
+        let informa = matches!(alteracao, Alteracao::InformarPagamento { .. });
+        let recibo = self.aplicar_interno(alteracao, autor)?;
+        let inverso = if informa && !recibo.alteracao_id.is_empty() {
+            self.pagamentos.last().map(|p| {
+                Inverso::Aplicar(Box::new(Alteracao::DesfazerPagamento {
+                    pagamento: p.id.clone(),
+                }))
+            })
+        } else {
+            antes
+        };
+        if let Some(i) = inverso {
+            self.inversos.push((recibo.alteracao_id.clone(), i));
+        }
+        Ok(recibo)
+    }
+
+    fn desfazer(&mut self, alteracao_id: &str, autor: Autor) -> Resultado<Recibo> {
+        let i = self
+            .inversos
+            .iter()
+            .position(|(id, _)| id == alteracao_id)
+            .ok_or_else(|| {
+                ErroDoPlanejamento::Invalida("essa alteração não pode mais ser desfeita".into())
+            })?;
+        let (_, inverso) = self.inversos.remove(i);
+        match inverso {
+            Inverso::Aplicar(a) => self.aplicar_interno(*a, autor),
+            Inverso::ReativarPagamento(pagamento) => {
+                let p = self
+                    .pagamentos
+                    .iter_mut()
+                    .find(|p| p.id == pagamento)
+                    .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(pagamento.clone()))?;
+                p.desfeito = false;
+                let rec = p.ocorrencia.recorrente.clone();
+                let alt = Alteracao::DesfazerPagamento { pagamento };
+                Ok(self.registrar(autor, &rec, "Refez um pagamento desfeito.".into(), &alt))
+            }
+        }
     }
 
     fn propor(&mut self, alteracao: Alteracao, origem: &str, chave: &str) -> Resultado<Proposta> {
@@ -2306,6 +2390,33 @@ mod testes {
             .filter_map(|o| o.previsto)
             .sum();
         assert_eq!(c.resumo.saidas_de_caixa_previstas, saidas);
+    }
+
+    #[test]
+    fn desfazer_volta_o_pagamento_informado() {
+        let mut s = servico();
+        let c = s
+            .controle(&periodo_atual(), Filtro::APagar, None, hoje())
+            .expect("controle");
+        let o = c.linhas[0].clone();
+        let recibo = s
+            .aplicar(
+                Alteracao::InformarPagamento {
+                    ocorrencia: o.id.clone(),
+                    valor: Centavos(100),
+                    data: hoje(),
+                    prova: None,
+                    ordem: None,
+                    origem: OrigemDoPagamento::Manual,
+                },
+                Autor::Usuario,
+            )
+            .expect("informar");
+        assert_eq!(s.pagamentos_informados(&o.id).expect("lista").len(), 1);
+        s.desfazer(&recibo.alteracao_id, Autor::Usuario)
+            .expect("desfazer");
+        assert!(s.pagamentos_informados(&o.id).expect("lista").is_empty());
+        assert!(s.desfazer(&recibo.alteracao_id, Autor::Usuario).is_err());
     }
 
     #[test]
