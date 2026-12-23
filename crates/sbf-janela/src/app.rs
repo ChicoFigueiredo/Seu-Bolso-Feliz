@@ -71,10 +71,12 @@ pub fn config_da_casca() -> ConfigCasca {
 
 /// O app do SBF dentro da casca.
 pub struct AppSbf {
-    janela: RefCell<Janela>,
+    pub(crate) janela: RefCell<Janela>,
     consulta: Box<dyn Consulta>,
     comandos: Box<dyn Comandos>,
     pub barra: EstadoDaBarra,
+    /// A barra "Procurar ou mandar" (Ctrl+K).
+    pub barra_unica: crate::barra_unica::BarraUnica,
     vistas_flutuantes: HashMap<u64, Vista>,
     paineis_visiveis: BTreeMap<String, bool>,
     tema_atual: String,
@@ -186,6 +188,7 @@ impl AppSbf {
             consulta,
             comandos,
             barra,
+            barra_unica: crate::barra_unica::BarraUnica::default(),
             vistas_flutuantes: HashMap::new(),
             paineis_visiveis,
             tema_atual: tema::TEMA_PADRAO.to_owned(),
@@ -403,11 +406,22 @@ impl AppSbf {
         }
     }
 
+    /// O que a janela faz antes de a casca ler o teclado: a barra única fica com o Ctrl+K e,
+    /// aberta, com as setas, o Enter e o Esc.
+    pub fn antes_da_casca(&mut self, ctx: &egui::Context) {
+        self.barra_unica.teclado(ctx);
+    }
+
+    /// O que se desenha por cima da casca.
+    pub fn depois_da_casca(&mut self, ctx: &egui::Context) {
+        self.barra_unica_ui(ctx);
+    }
+
     pub fn consulta(&self) -> &dyn Consulta {
         self.consulta.as_ref()
     }
 
-    fn processar(&mut self, ctx: &egui::Context) {
+    pub(crate) fn processar(&mut self, ctx: &egui::Context) {
         let AppSbf {
             janela,
             consulta,

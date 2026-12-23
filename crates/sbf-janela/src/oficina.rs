@@ -261,6 +261,11 @@ impl std::fmt::Debug for Oficina {
 const RELEITURA: Duration = Duration::from_secs(3);
 
 impl Oficina {
+    /// Há quem colete?
+    pub fn ligada(&self) -> bool {
+        self.porta.is_some()
+    }
+
     pub fn ligar(&mut self, porta: Box<dyn FontesDaOficina>) {
         self.porta = Some(porta);
         self.lidas = None;

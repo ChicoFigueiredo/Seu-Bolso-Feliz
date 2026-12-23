@@ -115,12 +115,15 @@ pub fn arrumar(casca: &mut Casca<AppSbf>) {
 
 /// Um quadro inteiro: o teclado da barra única, a casca, a barra verde e a barra única.
 pub fn quadro(casca: &mut Casca<AppSbf>, ui: &mut Ui) {
+    let ctx = ui.ctx().clone();
+    casca.app.antes_da_casca(&ctx);
     if casca.estado.modo_foco {
         enxuto(casca, ui);
     } else {
         casca.app.janela().enxuta = false;
         casca.desenhar(ui);
     }
+    casca.app.depois_da_casca(&ctx);
 }
 
 /// O botão flutuante "Sair do Foco" da casca ficaria em cima da barra: vai para fora da tela
@@ -202,7 +205,7 @@ fn barra_do_alto(casca: &mut Casca<AppSbf>, ui: &mut Ui, rect: Rect) {
     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
         let largura = (rect.width() * 0.24).clamp(150.0, 330.0);
         if procurar(ui, largura).clicked() {
-            casca.estado.paleta.abrir();
+            casca.app.barra_unica.abrir();
         }
         egui::containers::menu::MenuButton::from_button(
             egui::Button::new(crate::icones::icone_cor("more_vert", 22.0, p.hero_texto))

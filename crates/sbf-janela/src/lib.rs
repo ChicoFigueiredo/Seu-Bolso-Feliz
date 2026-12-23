@@ -13,6 +13,8 @@ pub mod analise;
 pub mod analise_ficticia;
 pub mod app;
 pub mod areas;
+pub mod barra_unica;
+mod barra_unica_ui;
 pub mod caixa;
 pub mod caixa_de_entrada;
 pub mod caixa_de_entrada_ui;
