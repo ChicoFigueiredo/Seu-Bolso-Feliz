@@ -1073,3 +1073,68 @@ fn iof_que_serve_a_duas_compras_nao_se_casa() {
         [("luz:2026-11".to_owned(), "a".to_owned(), 10_000)]
     );
 }
+
+#[test]
+fn rascunho_junta_o_mesmo_lugar_sem_cidade_pais_nem_numero() {
+    let compra = |n: u8, descricao: &str, conta: &str, valor: i64| {
+        let mut m = cartao(&format!("c{n}"), 9, valor, descricao);
+        m.data = data(n, 9);
+        m.conta_do_extrato = conta.into();
+        let paga = Paga {
+            ocorrencia: id("assinaturas", n),
+            vencimento: data(n, 10),
+            movimento: m.movimento.clone(),
+            valor: Centavos(valor),
+            data: m.data,
+        };
+        (paga, m)
+    };
+    let (mut historico, mut movimentos): (Vec<_>, Vec<_>) = [
+        compra(
+            7,
+            "PAYPAL *LOJA INC     4029357733    USA",
+            "CARTAO 1",
+            10_000,
+        ),
+        compra(8, "Paypal *Loja Inc", "CARTAO 2", 10_200),
+        compra(9, "LOJA.COM   AMSTERDAM   NLD", "CARTAO 1", 40_000),
+        compra(10, "LOJA.COM   AMSTERDAM   NLD", "CARTAO 1", 40_000),
+        compra(11, "PADARIA EXEMPLO", "CARTAO 1", 900),
+    ]
+    .into_iter()
+    .unzip();
+    // O IOF conciliado à parte não é um pagamento: soma na compra dele.
+    let mut iof = cartao("iof", 9, 1_400, "IOF de compra internacional");
+    iof.data = data(10, 9);
+    iof.conta_do_extrato = "CARTAO 1".into();
+    historico.push(Paga {
+        ocorrencia: id("assinaturas", 10),
+        vencimento: data(10, 10),
+        movimento: "iof".into(),
+        valor: Centavos(1_400),
+        data: iof.data,
+    });
+    movimentos.push(iof);
+    let vigias = rascunhos_do_historico(&historico, &movimentos);
+    let lidos: Vec<(Option<String>, Option<String>, Option<Faixa>)> = vigias
+        .iter()
+        .map(|v| {
+            let Procura::Banco { conta, quem } = &v.procura else {
+                panic!("é do banco");
+            };
+            (quem.texto.clone(), conta.clone(), v.faixa)
+        })
+        .collect();
+    assert_eq!(
+        lidos,
+        [
+            (
+                Some("loja com".into()),
+                Some("CARTAO 1".into()),
+                faixa(36_000, 45_540)
+            ),
+            (Some("paypal loja inc".into()), None, faixa(9_000, 11_220)),
+        ]
+    );
+    assert_eq!(vigias, rascunhos_do_historico(&historico, &movimentos));
+}

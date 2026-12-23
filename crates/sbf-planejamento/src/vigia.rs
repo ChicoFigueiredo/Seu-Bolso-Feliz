@@ -1851,104 +1851,180 @@ const PALAVRAS_GENERICAS: &[&str] = &[
     "em",
 ];
 
-fn valor_comum<T: PartialEq + Clone>(mut itens: impl Iterator<Item = Option<T>>) -> Option<T> {
-    let primeiro = itens.next()??;
-    itens
-        .all(|x| x.as_ref() == Some(&primeiro))
-        .then_some(primeiro)
-}
+/// Siglas de país no fim do descritor do cartão.
+const PAISES: &[&str] = &[
+    "bra", "usa", "nld", "gbr", "irl", "prt", "esp", "fra", "deu", "lux", "can", "che", "sgp",
+    "arg", "chn", "hkg", "est", "swe", "isr",
+];
 
-/// A maior sequência de palavras presente em todas as descrições, com ao menos uma que diga
-/// quem é.
-fn texto_comum(descricoes: &[Vec<String>]) -> Option<String> {
-    let primeira = descricoes.first()?;
-    for tamanho in (1..=primeira.len()).rev() {
-        for janela in primeira.windows(tamanho) {
-            let diz_quem = janela.iter().any(|p| {
-                !PALAVRAS_GENERICAS.contains(&p.as_str())
-                    && p.len() > 2
-                    && p.chars().any(char::is_alphabetic)
-            });
-            if diz_quem
-                && descricoes
-                    .iter()
-                    .all(|d| d.windows(tamanho).any(|j| j == janela))
-            {
-                return Some(janela.join(" "));
-            }
-        }
-    }
-    None
-}
-
-/// O rascunho do vigia do banco de um compromisso, das conciliações passadas dele: exige ao
-/// menos 2 pagamentos provados, prefere o documento ao nome e o nome ao texto, e dá à faixa
-/// uma folga de 10% ou R$ 5, o que for maior. `historico` é de um compromisso só.
-pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtrato]) -> Vec<Vigia> {
-    let pares: Vec<(&Paga, &MovimentoDoExtrato)> = historico
-        .iter()
-        .filter_map(|p| Some((p, movimentos.iter().find(|m| m.movimento == p.movimento)?)))
+/// Quem a descrição diz que é, sem cidade, país nem número: o primeiro bloco do descritor (o
+/// cartão separa nome, cidade e país por colunas), até o primeiro número. Continua sendo uma
+/// sequência de palavras da descrição, que é o que o vigia compara. `None` se só há palavras
+/// genéricas.
+fn texto_da_descricao(descricao: &str) -> Option<String> {
+    let bloco = descricao.trim().split("  ").next().unwrap_or_default();
+    let tem_numero = |p: &String| p.chars().any(|c| c.is_ascii_digit());
+    let mut quem: Vec<String> = palavras(bloco)
+        .into_iter()
+        .skip_while(tem_numero)
+        .take_while(|p| !tem_numero(p))
         .collect();
-    let distintos: HashSet<&str> = pares.iter().map(|(p, _)| p.movimento.as_str()).collect();
-    if distintos.len() < 2 {
-        return Vec::new();
+    while quem.len() > 1 && quem.last().is_some_and(|p| PAISES.contains(&p.as_str())) {
+        quem.pop();
     }
+    quem.iter()
+        .any(|p| p.len() > 2 && !PALAVRAS_GENERICAS.contains(&p.as_str()))
+        .then(|| quem.join(" "))
+}
+
+fn comeca_com(texto: &str, inicio: &str) -> bool {
+    texto
+        .strip_prefix(inicio)
+        .is_some_and(|resto| resto.is_empty() || resto.starts_with(' '))
+}
+
+/// Por quem se reconhece um pagamento: documento, senão nome, senão o texto.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum Identidade {
+    Documento(String),
+    Nome(String),
+    Texto(String),
+}
+
+fn identidade_do_pagamento(m: &MovimentoDoExtrato) -> Option<Identidade> {
     let digitos = |t: &Option<String>| {
         t.as_deref()
             .map(padrao_do_documento)
-            .filter(|p| !p.is_empty())
             .and_then(|p| p.into_iter().collect::<Option<String>>())
+            .filter(|d| !d.is_empty())
     };
-    let doc = valor_comum(pares.iter().map(|(_, m)| digitos(&m.contraparte_doc)))
-        .or_else(|| valor_comum(pares.iter().map(|(_, m)| digitos(&m.cnpj_do_comerciante))));
-    let mut quem = Quem {
-        doc,
-        ..Quem::default()
+    let nome = || {
+        m.contraparte
+            .as_deref()
+            .map(|c| palavras(c).join(" "))
+            .filter(|c| !c.is_empty())
     };
-    if quem.doc.is_none() {
-        quem.nome = valor_comum(pares.iter().map(|(_, m)| {
-            m.contraparte
-                .as_deref()
-                .map(|c| palavras(c).join(" "))
-                .filter(|c| !c.is_empty())
-        }));
+    digitos(&m.contraparte_doc)
+        .or_else(|| digitos(&m.cnpj_do_comerciante))
+        .map(Identidade::Documento)
+        .or_else(|| nome().map(Identidade::Nome))
+        .or_else(|| texto_da_descricao(&m.descricao).map(Identidade::Texto))
+}
+
+/// Um pagamento provado, já com o IOF dele.
+struct Provado<'a> {
+    paga: &'a Paga,
+    movimento: &'a MovimentoDoExtrato,
+    valor: i64,
+}
+
+/// Junta os pagamentos por identidade. Quem só tem texto entra no grupo que mostra o mesmo
+/// texto com documento ou nome; textos em que um é o começo do outro são o mesmo.
+fn agrupar<'a>(provados: Vec<Provado<'a>>) -> BTreeMap<Identidade, Vec<Provado<'a>>> {
+    let com_identidade: Vec<(Identidade, Option<String>, Provado<'a>)> = provados
+        .into_iter()
+        .filter_map(|p| {
+            let quem = identidade_do_pagamento(p.movimento)?;
+            Some((quem, texto_da_descricao(&p.movimento.descricao), p))
+        })
+        .collect();
+    let de_texto: BTreeMap<String, Identidade> = com_identidade
+        .iter()
+        .filter(|(quem, ..)| !matches!(quem, Identidade::Texto(_)))
+        .filter_map(|(quem, texto, _)| Some((texto.clone()?, quem.clone())))
+        .collect();
+    let textos: BTreeSet<String> = com_identidade
+        .iter()
+        .filter_map(|(quem, ..)| match quem {
+            Identidade::Texto(t) => Some(t.clone()),
+            _ => None,
+        })
+        .collect();
+    let mut grupos: BTreeMap<Identidade, Vec<Provado<'a>>> = BTreeMap::new();
+    for (quem, _, provado) in com_identidade {
+        let quem = match quem {
+            Identidade::Texto(t) => de_texto.get(&t).cloned().unwrap_or_else(|| {
+                let curto = textos.iter().find(|c| comeca_com(&t, c)).cloned();
+                Identidade::Texto(curto.unwrap_or(t))
+            }),
+            outra => outra,
+        };
+        grupos.entry(quem).or_default().push(provado);
     }
-    if quem.doc.is_none() && quem.nome.is_none() {
-        let descricoes: Vec<Vec<String>> =
-            pares.iter().map(|(_, m)| palavras(&m.descricao)).collect();
-        quem.texto = texto_comum(&descricoes);
-        if quem.texto.is_none() {
-            return Vec::new();
-        }
+    grupos
+}
+
+/// Os rascunhos de vigia do banco de um compromisso, das conciliações passadas dele: um por
+/// quem recebeu em 2 meses ou mais (ou o único, com 2 pagamentos), com a faixa de 10% ou R$ 5
+/// de folga, o que for maior. `historico` é de um compromisso só.
+pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtrato]) -> Vec<Vigia> {
+    let iofs: HashMap<usize, usize> = pares_de_iof(movimentos).into_iter().collect();
+    let sao_iof: HashSet<usize> = iofs.values().copied().collect();
+    let mut vistos = HashSet::new();
+    let provados: Vec<Provado<'_>> = historico
+        .iter()
+        .filter_map(|paga| {
+            let n = movimentos
+                .iter()
+                .position(|m| m.movimento == paga.movimento)?;
+            if sao_iof.contains(&n) || !vistos.insert(n) {
+                return None;
+            }
+            let iof = iofs.get(&n).map_or(0, |&i| movimentos[i].valor.0.abs());
+            Some(Provado {
+                paga,
+                movimento: &movimentos[n],
+                valor: paga.valor.0.abs() + iof,
+            })
+        })
+        .collect();
+    let grupos = agrupar(provados);
+    let unico = grupos.len() == 1;
+    grupos
+        .into_iter()
+        .filter(|(_, pagos)| {
+            let meses: BTreeSet<Competencia> = pagos
+                .iter()
+                .map(|p| p.paga.ocorrencia.competencia)
+                .collect();
+            meses.len() >= 2 || (unico && pagos.len() >= 2)
+        })
+        .filter_map(|(identidade, pagos)| rascunho(identidade, &pagos))
+        .collect()
+}
+
+fn rascunho(identidade: Identidade, pagos: &[Provado<'_>]) -> Option<Vigia> {
+    let mut quem = Quem::default();
+    match identidade {
+        Identidade::Documento(d) => quem.doc = Some(d),
+        Identidade::Nome(n) => quem.nome = Some(n),
+        Identidade::Texto(t) => quem.texto = Some(t),
     }
-    let conta = valor_comum(
-        pares
-            .iter()
-            .map(|(_, m)| Some(m.conta_do_extrato.clone()).filter(|c| !c.trim().is_empty())),
-    );
-    let valores = || pares.iter().map(|(p, _)| p.valor.0.abs());
-    let (Some(menor), Some(maior)) = (valores().min(), valores().max()) else {
-        return Vec::new();
-    };
+    let conta = &pagos.first()?.movimento.conta_do_extrato;
+    let conta = (!conta.trim().is_empty()
+        && pagos.iter().all(|p| p.movimento.conta_do_extrato == *conta))
+    .then(|| conta.clone());
+    let menor = pagos.iter().map(|p| p.valor).min()?;
+    let maior = pagos.iter().map(|p| p.valor).max()?;
     let folga = |v: i64| (v / 10).max(500);
     let faixa = Faixa {
         de: Centavos((menor - folga(menor)).max(0)),
         ate: Centavos(maior + folga(maior)),
     };
-    let recorrente = &pares[0].0.ocorrencia.recorrente;
     let id = format!(
         "vig_{}",
         resumo_curto(&[
-            recorrente,
+            &pagos.first()?.paga.ocorrencia.recorrente,
             quem.doc.as_deref().unwrap_or_default(),
             quem.nome.as_deref().unwrap_or_default(),
             quem.texto.as_deref().unwrap_or_default(),
         ])
     );
-    vec![Vigia {
+    let vigia = Vigia {
         id,
         estado: EstadoDoVigia::Rascunho,
         procura: Procura::Banco { conta, quem },
         faixa: Some(faixa),
-    }]
+    };
+    vigia.motivo_de_invalidez().is_none().then_some(vigia)
 }
