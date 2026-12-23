@@ -1,0 +1,295 @@
+//! A coleta contra uma API falsa e um inventário temporário (nunca rede nem dados reais).
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+
+use rusqlite::Connection;
+use sbf_inventario::banco::Inventario;
+use sbf_pluggy::api::Api;
+use sbf_pluggy::coleta::{Opcoes, Resumo, coletar};
+use sbf_pluggy::{Erro, Resultado};
+use serde_json::{Value, json};
+
+/// Respostas por `caminho` (ou `caminho?valor-do-primeiro-parametro[&after=x]`).
+#[derive(Default)]
+struct Falsa {
+    respostas: BTreeMap<String, Value>,
+    recusa: bool,
+    pedidos: RefCell<Vec<String>>,
+}
+
+impl Api for Falsa {
+    fn pegar(&self, caminho: &str, parametros: &[(&str, &str)]) -> Resultado<Value> {
+        if self.recusa {
+            return Err(Erro::Autorizacao);
+        }
+        let mut chave = caminho.to_owned();
+        if let Some((_, v)) = parametros.first() {
+            chave.push('?');
+            chave.push_str(v);
+        }
+        if let Some((_, v)) = parametros.iter().find(|(k, _)| *k == "after") {
+            chave.push('&');
+            chave.push_str(v);
+        }
+        let completo: Vec<String> = parametros.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        self.pedidos
+            .borrow_mut()
+            .push(format!("{caminho} {}", completo.join(" ")));
+        self.respostas.get(&chave).cloned().ok_or(Erro::Api {
+            status: 404,
+            caminho: caminho.to_owned(),
+        })
+    }
+}
+
+fn api() -> Falsa {
+    let mut f = Falsa::default();
+    let mut por = |k: &str, v: Value| {
+        f.respostas.insert(k.to_owned(), v);
+    };
+    por(
+        "/items/i1",
+        json!({"lastUpdatedAt": "2026-03-20T12:00:00.000Z"}),
+    );
+    por(
+        "/accounts?i1",
+        json!({"results": [
+            {"id": "cc", "itemId": "i1", "name": "BANCO EXEMPLO", "type": "BANK", "number": "1",
+             "balance": 10.5, "owner": "Fulano Meio Sobrenome"},
+            {"id": "cart", "itemId": "i1", "name": "CARTAO EXEMPLO", "type": "CREDIT"},
+        ]}),
+    );
+    por(
+        "/v2/transactions?cc",
+        json!({"results": [
+            {"id": "a", "type": "DEBIT", "amount": -20, "date": "2026-03-10",
+             "description": "PIX ENVIADO", "category": "Cat",
+             "paymentData": {"receiver": {"name": "Loja Ficticia LTDA"}}}],
+         "next": "?accountId=cc&after=p2"}),
+    );
+    por(
+        "/v2/transactions?cc&p2",
+        json!({"results": [
+            {"id": "b", "type": "DEBIT", "amount": -30, "date": "2026-03-11",
+             "description": "Pix enviado para Fulano Sobrenome"},
+            {"id": "sem-data", "amount": 1}]}),
+    );
+    por(
+        "/v2/transactions?cart",
+        json!({"results": [
+            {"id": "c", "type": "DEBIT", "amount": 38.99, "date": "2026-03-12",
+             "description": "LOJA EXEMPLO 2/3",
+             "creditCardMetadata": {"installmentNumber": 2, "totalInstallments": 3,
+                                    "totalAmount": 116.97}}]}),
+    );
+    por(
+        "/bills?cart",
+        json!({"results": [{"id": "f1", "dueDate": "2026-04-05", "totalAmount": 100}]}),
+    );
+    por("/loans?i1", json!({"results": []}));
+    f
+}
+
+struct Cenario {
+    _d: tempfile::TempDir,
+    cofre: PathBuf,
+    pasta: PathBuf,
+}
+
+fn cenario() -> Cenario {
+    let d = tempfile::tempdir().unwrap();
+    let cofre = d.path().join("cofre");
+    let pasta = d.path().join("dados");
+    std::fs::create_dir_all(&cofre).unwrap();
+    std::fs::create_dir_all(&pasta).unwrap();
+    std::fs::write(pasta.join("pluggy.json"), r#"{"itens":["i1"]}"#).unwrap();
+    // O esquema de verdade, com as migrações do Rust.
+    Inventario::abrir(cofre.join("inventario.sqlite"))
+        .unwrap()
+        .migrar(d.path().join("copia.sqlite"))
+        .unwrap();
+    Cenario {
+        _d: d,
+        cofre,
+        pasta,
+    }
+}
+
+impl Cenario {
+    fn rodar(&self, api: &Falsa, hoje: &str, opcoes: &Opcoes) -> Resultado<Resumo> {
+        coletar(
+            api,
+            &self.cofre,
+            &self.pasta,
+            hoje,
+            opcoes,
+            &AtomicBool::new(false),
+        )
+    }
+
+    fn texto(&self, sql: &str) -> String {
+        Connection::open(self.cofre.join("inventario.sqlite"))
+            .unwrap()
+            .query_row(sql, [], |l| l.get::<_, Option<String>>(0))
+            .unwrap()
+            .unwrap_or_default()
+    }
+
+    fn executar(&self, sql: &str) {
+        Connection::open(self.cofre.join("inventario.sqlite"))
+            .unwrap()
+            .execute_batch(sql)
+            .unwrap();
+    }
+
+    fn linhas(&self) -> String {
+        self.texto(
+            "SELECT group_concat(external_ref || ' ' || tipo || ' ' || valor_centavos || ' ' ||
+                    ciclo_id || ' ' || coalesce(fornecedor_normalizado, '-'), x'0a')
+               FROM (SELECT * FROM registro ORDER BY external_ref)",
+        )
+    }
+}
+
+#[test]
+fn grava_registros_parcela_fatura_ciclo_varredura_e_bruto() {
+    let c = cenario();
+    let r = c.rodar(&api(), "2026-03-21", &Opcoes::default()).unwrap();
+    assert_eq!(r.desde, "2025-12-21", "a primeira vez vai 90 dias atrás");
+    assert_eq!((r.transacoes, r.erros), (4, 1));
+    assert_eq!(
+        (r.contagem.novos, r.contagem.faturas, r.contagem.parcelas),
+        (3, 1, 1)
+    );
+    assert_eq!(r.conexoes_com_erro, 0);
+    assert_eq!(r.contas[0].nome, "BANCO EXEMPLO · 1");
+    assert_eq!(r.contas[0].dado_ate, Some(1_774_008_000));
+    assert_eq!(
+        c.linhas(),
+        "pluggy:bill_f1 fatura_cartao -10000 2026-03 -\n\
+         pluggy:txn_a debito -2000 2026-02 LOJA FICTICIA\n\
+         pluggy:txn_b transferencia_interna -3000 2026-02 -\n\
+         pluggy:txn_c compra -3899 2026-02 LOJA EXEMPLO"
+    );
+    assert_eq!(
+        c.texto("SELECT tipo_original || ' ' || contraparte FROM registro WHERE external_ref = 'pluggy:txn_a'"),
+        "debito Loja Ficticia LTDA"
+    );
+    assert_eq!(
+        c.texto(
+            "SELECT descricao_original || ' ' || valor_centavos || ' ' || parcela_numero
+               FROM sub_registro"
+        ),
+        "parcela 2/3 de 116.97 -3899 2"
+    );
+    assert_eq!(
+        c.texto("SELECT inicio || ' ' || fim FROM ciclo WHERE id = '2026-02'"),
+        "2026-02-20 2026-03-19"
+    );
+    assert_eq!(
+        c.texto(
+            "SELECT etapa || ' ' || status || ' ' || vistos || ' ' || novos || ' ' || erros || ' ' ||
+                    responsavel || ' ' || escopo FROM varredura"
+        ),
+        "E2 concluida 4 3 1 sbf-pluggy@1 api bruto 2025-12-21 a 2026-03-21"
+    );
+    let pasta = c.cofre.join("entrada/pluggy/bruto-2026-03-21");
+    let contas = std::fs::read_to_string(pasta.join("contas.jsonl")).unwrap();
+    let primeira: Value = serde_json::from_str(contas.lines().next().unwrap()).unwrap();
+    assert_eq!(primeira["balance"], json!(10.5), "o saldo vai cru");
+    let transacoes = std::fs::read_to_string(pasta.join("transacoes.jsonl")).unwrap();
+    assert_eq!(transacoes.lines().count(), 4);
+    assert!(transacoes.contains(r#""_conta""#));
+    let extras = std::fs::read_to_string(pasta.join("emprestimos-investimentos.json")).unwrap();
+    assert!(
+        extras.contains(r#""investments:i1":"indisponível (404)""#),
+        "{extras}"
+    );
+}
+
+#[test]
+fn a_segunda_vez_repete_sem_duplicar_e_nao_mexe_no_que_o_usuario_decidiu() {
+    let c = cenario();
+    let f = api();
+    c.rodar(&f, "2026-03-21", &Opcoes::default()).unwrap();
+    c.executar(
+        "UPDATE registro SET tipo = 'outro', categoria_provavel = 'Minha', decidido_por = 'usuario'
+          WHERE external_ref IN ('pluggy:txn_a', 'pluggy:bill_f1');
+         UPDATE registro SET estado = 'conferido' WHERE external_ref = 'pluggy:txn_c';",
+    );
+    let antes = c.linhas();
+    let r = c.rodar(&f, "2026-03-22", &Opcoes::default()).unwrap();
+    assert_eq!((r.contagem.novos, r.contagem.repetidos), (0, 3));
+    // Dez dias antes da última coleta boa (a data dela é a de quando rodou).
+    assert!(r.desde.as_str() > "2026-03-01", "{}", r.desde);
+    assert_eq!(c.linhas(), antes);
+    assert_eq!(
+        c.texto("SELECT categoria_provavel FROM registro WHERE external_ref = 'pluggy:txn_a'"),
+        "Minha"
+    );
+    assert_eq!(
+        c.texto("SELECT estado FROM registro WHERE external_ref = 'pluggy:txn_c'"),
+        "conferido"
+    );
+    assert_eq!(
+        c.texto("SELECT CAST(count(*) AS TEXT) FROM sub_registro"),
+        "1"
+    );
+}
+
+#[test]
+fn simular_nao_grava_nada_e_conta_o_que_gravaria() {
+    let c = cenario();
+    let opcoes = Opcoes {
+        simular: true,
+        desde: Some("2026-01-01".into()),
+        ..Opcoes::default()
+    };
+    let r = c.rodar(&api(), "2026-03-21", &opcoes).unwrap();
+    assert!(r.simulado);
+    assert_eq!((r.contagem.novos, r.desde.as_str()), (3, "2026-01-01"));
+    assert_eq!(c.texto("SELECT CAST(count(*) AS TEXT) FROM registro"), "0");
+    assert_eq!(c.texto("SELECT CAST(count(*) AS TEXT) FROM varredura"), "0");
+    assert!(!c.cofre.join("entrada").exists());
+}
+
+#[test]
+fn conexao_pela_metade_guarda_o_que_veio_e_nao_conta_como_coleta_boa() {
+    let c = cenario();
+    let mut f = api();
+    f.respostas.remove("/v2/transactions?cart");
+    let r = c.rodar(&f, "2026-03-21", &Opcoes::default()).unwrap();
+    assert_eq!((r.conexoes_com_erro, r.contagem.novos), (1, 2));
+    assert_eq!(c.texto("SELECT status FROM varredura"), "interrompida");
+    let r = c.rodar(&api(), "2026-03-21", &Opcoes::default()).unwrap();
+    assert_eq!(r.desde, "2025-12-21", "a janela não andou");
+}
+
+#[test]
+fn credencial_recusada_e_prazo_nao_gravam() {
+    let c = cenario();
+    let f = Falsa {
+        recusa: true,
+        ..Falsa::default()
+    };
+    assert!(matches!(
+        c.rodar(&f, "2026-03-21", &Opcoes::default()),
+        Err(Erro::Autorizacao)
+    ));
+    let opcoes = Opcoes {
+        prazo: std::time::Duration::ZERO,
+        ..Opcoes::default()
+    };
+    let f = api();
+    assert!(matches!(
+        c.rodar(&f, "2026-03-21", &opcoes),
+        Err(Erro::Prazo)
+    ));
+    assert!(f.pedidos.borrow().is_empty());
+    assert_eq!(c.texto("SELECT CAST(count(*) AS TEXT) FROM varredura"), "0");
+}
