@@ -20,6 +20,7 @@ use zeroize::Zeroizing;
 
 use crate::credenciais::Credenciais;
 use crate::fonte::{FonteTelegram, vale_baixar};
+use crate::limite::{Limite, sob_limite};
 use crate::modelo::{Avanco, Conversa, Midia, Pedido, Tipo};
 use crate::numero::normalizar_numero;
 use crate::sessao::SessaoMtproto;
@@ -68,6 +69,7 @@ pub struct ClienteReal {
     sessao: Arc<SessaoMtproto>,
     credenciais: Credenciais,
     autorizado: Option<bool>,
+    limite: Option<Limite>,
 }
 
 impl std::fmt::Debug for ClienteReal {
@@ -104,7 +106,16 @@ impl ClienteReal {
             sessao,
             credenciais: credenciais.clone(),
             autorizado: None,
+            limite: None,
         })
+    }
+
+    /// Daqui em diante nenhuma chamada passa do `limite`. O login no terminal não usa (ele
+    /// espera a pessoa digitar).
+    #[must_use]
+    pub fn com_limite(mut self, limite: Limite) -> Self {
+        self.limite = Some(limite);
+        self
     }
 
     /// A sessão como está agora (chaves novas incluídas), para guardar no chaveiro.
@@ -114,8 +125,11 @@ impl ClienteReal {
     }
 
     fn executar<T>(&self, trabalho: impl Future<Output = Resultado<T>>) -> Resultado<T> {
-        std::panic::catch_unwind(AssertUnwindSafe(|| self.rt.block_on(trabalho)))
-            .unwrap_or_else(|_| Err(Erro::Fonte("falha interna do cliente do Telegram".into())))
+        std::panic::catch_unwind(AssertUnwindSafe(|| match &self.limite {
+            Some(l) => self.rt.block_on(sob_limite(trabalho, l)),
+            None => self.rt.block_on(trabalho),
+        }))
+        .unwrap_or_else(|_| Err(Erro::Fonte("falha interna do cliente do Telegram".into())))
     }
 
     /// A sessão guardada ainda vale no Telegram?
@@ -302,6 +316,15 @@ fn extensao_do_tipo(mime: Option<&str>) -> &'static str {
     }
 }
 
+/// Remove o arquivo quando sai de escopo (se ele já foi renomeado, não há o que remover).
+struct ApagarAoSair<'a>(&'a Path);
+
+impl Drop for ApagarAoSair<'_> {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(self.0);
+    }
+}
+
 async fn baixar(
     client: &Client,
     pedido: &Pedido,
@@ -347,11 +370,14 @@ async fn baixar(
         let limpo = sbf_mensageiros::mapeamento::nome_seguro(&nome);
         let caminho = pasta.join(format!("{mid}-{limpo}"));
         let parcial = pasta.join(format!("{mid}-{limpo}.parcial"));
-        client.download_media(&media, &parcial).await.map_err(|e| {
-            let _ = std::fs::remove_file(&parcial);
-            de_invocacao(&e)
-        })?;
+        // Apaga o pedaço se o download falhar ou for abandonado no meio (prazo).
+        let resto = ApagarAoSair(&parcial);
+        client
+            .download_media(&media, &parcial)
+            .await
+            .map_err(|e| de_invocacao(&e))?;
         std::fs::rename(&parcial, &caminho)?;
+        drop(resto);
         ao_baixar(Midia {
             mensagem: mid,
             quando,

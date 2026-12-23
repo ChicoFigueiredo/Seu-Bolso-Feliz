@@ -33,6 +33,9 @@ pub enum Erro {
     /// Mais de uma conversa com esse nome.
     #[error("mais de uma conversa casa com esse nome ({0}); use o id")]
     ConversaAmbigua(usize),
+    /// A operação passou do prazo (a rede ou o Telegram pararam de responder).
+    #[error("o Telegram passou do prazo")]
+    Prazo,
     /// A coleta foi cancelada.
     #[error("cancelado")]
     Cancelado,
