@@ -235,6 +235,58 @@ fn barra_do_alto(casca: &mut Casca<AppSbf>, ui: &mut Ui, rect: Rect) {
     });
 }
 
+/// O alto das telas do Dinheiro: as três abas e, em Movimentações, o caminho para Centros,
+/// Fornecedores e Relatórios. Fora do Dinheiro não desenha nada.
+pub(crate) fn abas(ui: &mut Ui, area: Area) {
+    let Some(acesa) = aba_do_dinheiro(area) else {
+        return;
+    };
+    let p = tema::paleta(ui.ctx());
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 4.0;
+        for (aba, nome) in ABAS_DO_DINHEIRO {
+            if aba_de_texto(ui, nome, aba == acesa, &p) {
+                bancada_casca::abrir(ui.ctx(), Destino::Area(aba).rota());
+            }
+        }
+        if acesa != Area::Movimentacoes {
+            return;
+        }
+        ui.add_space(16.0);
+        ui.label(RichText::new("Ver também").color(p.tinta_suave));
+        for a in DE_MOVIMENTACOES {
+            if aba_de_texto(ui, areas::rotulo_da_area(a), a == area, &p) {
+                bancada_casca::abrir(ui.ctx(), Destino::Area(a).rota());
+            }
+        }
+    });
+    ui.add_space(6.0);
+}
+
+fn aba_de_texto(ui: &mut Ui, nome: &str, acesa: bool, p: &tema::Paleta) -> bool {
+    let cor = if acesa {
+        p.destaque_tinta
+    } else {
+        p.tinta_suave
+    };
+    ui.add(
+        egui::Button::new(
+            RichText::new(nome)
+                .family(tema::familia_forte())
+                .size(15.0)
+                .color(cor),
+        )
+        .fill(if acesa {
+            p.destaque_sutil
+        } else {
+            Color32::TRANSPARENT
+        })
+        .corner_radius(CornerRadius::same(10))
+        .min_size(vec2(0.0, 36.0)),
+    )
+    .clicked()
+}
+
 /// A marca: uma moeda sobre uma bolsa sorridente, só formas.
 fn logo(ui: &mut Ui, claro: Color32, ouro: Color32, fundo: Color32) {
     let (r, _) = ui.allocate_exact_size(vec2(30.0, 34.0), Sense::hover());

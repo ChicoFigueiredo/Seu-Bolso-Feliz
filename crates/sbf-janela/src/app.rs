@@ -1048,6 +1048,9 @@ impl AppCasca for AppSbf {
         match local {
             Local::Centro => {
                 *desenhou = true;
+                if let Destino::Area(a) = destino {
+                    crate::lugares::abas(ui, a);
+                }
                 janela.desenhar_destino(ui, consulta.as_ref(), &destino, None);
                 janela.dialogos_ui(&ctx, consulta.as_ref());
                 janela.ferramentas_ui(&ctx);
