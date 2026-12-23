@@ -1471,11 +1471,24 @@ fn sem_dono(e: &EntradaDaRodada, provas: &HashSet<String>, perguntas: &mut Vec<P
             .data
             .or(d.chegou)
             .is_none_or(|data| e.inicio.is_some_and(|i| data < i));
-        let reivindicado = e
-            .vigias
-            .iter()
-            .flat_map(|v| v.vigias.iter())
-            .any(|v| identidade_do_documento(v, d));
+        // Só reivindica o vigia que vai agir: o ativo, e não num par recusado. O rascunho só
+        // cobre o documento enquanto a pergunta dele está na tela.
+        let reivindicado = e.vigias.iter().any(|lista| {
+            let recusado = e
+                .recusas
+                .iter()
+                .any(|r| r.recorrente == lista.recorrente && r.achado == d.sha256);
+            !recusado
+                && lista.vigias.iter().any(|v| {
+                    let vale = v.estado == EstadoDoVigia::Ativo
+                        || perguntas.iter().any(|p| {
+                            p.motivo == Motivo::Rascunho
+                                && p.vigia.as_deref() == Some(&v.id)
+                                && !e.respondidas.contains(&p.id)
+                        });
+                    vale && identidade_do_documento(v, d)
+                })
+        });
         if interessa
             && !fora
             && !reivindicado

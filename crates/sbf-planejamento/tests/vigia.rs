@@ -980,3 +980,29 @@ fn sem_dono_corta_pela_data_de_origem_e_ignora_o_que_nao_e_pdf_nem_imagem() {
     ];
     assert_eq!(chaves(so(&avaliar(&e), Motivo::SemDono)), ["novo"]);
 }
+
+#[test]
+fn rascunho_so_cobre_o_documento_enquanto_pergunta_e_par_recusado_nao_cobre() {
+    let mut e = caso_da_luz();
+    let mut d = documento("conta", "boleto", 10_000, 11, 3);
+    d.vencimento = Some(data(11, 10));
+    e.documentos = vec![d];
+    let mut vigia = de_documento("d1", "boleto", "energia exemplo", None);
+    vigia.estado = EstadoDoVigia::Rascunho;
+    e.vigias = vec![vigias("luz", vec![vigia])];
+    // Com a pergunta do rascunho na tela, o documento não é perguntado à parte.
+    let r = avaliar(&e);
+    assert_eq!(motivos(&r), [Motivo::Rascunho]);
+    // Sem ocorrência no ciclo não há pergunta: o documento não pode sumir.
+    let ocorrencias = std::mem::take(&mut e.ocorrencias);
+    assert_eq!(chaves(so(&avaliar(&e), Motivo::SemDono)), ["conta"]);
+    // O par que o usuário desfez não é de ninguém.
+    e.ocorrencias = ocorrencias;
+    e.vigias[0].vigias[0].estado = EstadoDoVigia::Ativo;
+    e.recusas = vec![Recusa {
+        recorrente: "luz".into(),
+        ocorrencia: Some(id("luz", 11)),
+        achado: "conta".into(),
+    }];
+    assert_eq!(chaves(so(&avaliar(&e), Motivo::SemDono)), ["conta"]);
+}
