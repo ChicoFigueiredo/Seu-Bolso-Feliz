@@ -363,6 +363,7 @@ impl PlanejamentoFicticio {
                     tipo: if it.entrada { "credito" } else { "debito" }.into(),
                     contraparte: Some(it.fornecedor.into()),
                     contraparte_doc: None,
+                    cnpj_do_comerciante: None,
                 });
                 self.conciliacoes.push(Conciliacao {
                     ocorrencia: oc.id,
