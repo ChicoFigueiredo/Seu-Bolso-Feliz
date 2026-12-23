@@ -1,6 +1,6 @@
 //! Capturas dos quatro lugares e da barra única, com os dados fictícios da demonstração.
 //!
-//! `SBF_CENA=inicio|dinheiro|movimentacoes|oficina|barra-vazia|barra-paguei|barra-rita SBF_TEMA=salvia-claro SBF_TAM=1440x900
+//! `SBF_CENA=inicio|dinheiro|movimentacoes|oficina|barra-vazia|barra-paguei|barra-rita|sem-dono|decidir-faixa SBF_TEMA=salvia-claro SBF_TAM=1440x900
 //!  SBF_CAPTURA=/caminho/x.png xvfb-run -a -s "-screen 0 2000x1200x24" \
 //!  cargo run -p sbf-janela --example captura_lugares`
 
@@ -36,6 +36,10 @@ impl App {
                 sbf_janela::Destino::Area(sbf_inventario::consulta::Area::Movimentacoes).rota(),
             ),
             (2, "oficina") => bancada_casca::abrir(ctx, Lugar::Oficina.rota()),
+            (2, "sem-dono") => bancada_casca::abrir(ctx, Lugar::SemDono.rota()),
+            (2, "decidir-faixa") => self.casca.app.janela().pedir(sbf_janela::Pedido::Controle(
+                sbf_janela::controle_ui::PedidoDoControle::Decidir,
+            )),
             (2, "barra-vazia" | "barra-paguei" | "barra-rita") => {
                 self.casca.app.barra_unica.abrir();
                 self.casca.app.barra_unica.texto = match self.cena.as_str() {
