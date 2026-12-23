@@ -1719,6 +1719,7 @@ fn a_proposta_de_um_registro_usa_valor_data_e_conta_da_origem() {
             data: "2026-11-12".into(),
             janela_dias: 3,
             compromisso: Some("Diarista".into()),
+            data_pagamento: None,
         }]
     );
     // Os campos continuam só os extraídos: a dica não vira campo.
@@ -2006,6 +2007,77 @@ fn sem_momento_o_campo_fica_sem_valor_e_o_motivo_diz_por_que() {
     let m = r.motivos.join(" | ");
     assert!(m.contains("sem ano"), "{m}");
     assert!(m.contains("`momento`"), "{m}");
+}
+
+#[test]
+fn proposta_de_conciliar_sem_data_de_pagamento_serializa_como_antes() {
+    let sem = Proposta::ConciliarOcorrencia {
+        valor_centavos: 18_750,
+        data: "2026-11-27".into(),
+        janela_dias: 10,
+        compromisso: Some("Serviço Exemplo".into()),
+        data_pagamento: None,
+    };
+    assert_eq!(
+        serde_json::to_value(&sem).unwrap(),
+        json!({
+            "proposta": "conciliar_ocorrencia",
+            "valor_centavos": 18_750,
+            "data": "2026-11-27",
+            "janela_dias": 10,
+            "compromisso": "Serviço Exemplo",
+        })
+    );
+    // Uma proposta já gravada, sem o campo, volta igual.
+    let gravada = serde_json::to_string(&sem).unwrap();
+    assert_eq!(serde_json::from_str::<Proposta>(&gravada).unwrap(), sem);
+    // Com o campo, ele aparece.
+    let com = Proposta::ConciliarOcorrencia {
+        valor_centavos: 18_750,
+        data: "2026-11-27".into(),
+        janela_dias: 10,
+        compromisso: Some("Serviço Exemplo".into()),
+        data_pagamento: Some("2026-12-15".into()),
+    };
+    assert_eq!(
+        serde_json::to_value(&com).unwrap()["data_pagamento"],
+        json!("2026-12-15")
+    );
+}
+
+#[test]
+fn o_modelo_de_conciliar_preenche_a_data_de_pagamento_extraida() {
+    let campo = |valor| Campo {
+        valor,
+        de_onde: DeOnde::Leitor {
+            leitor: "teste".into(),
+        },
+    };
+    let mut campos = BTreeMap::new();
+    campos.insert("valor_centavos".to_owned(), campo(Valor::Centavos(18_750)));
+    campos.insert("data".to_owned(), campo(Valor::Data("2026-11-27".into())));
+    let modelo = ModeloDeProposta::ConciliarOcorrencia {
+        janela_dias: 10,
+        compromisso: None,
+    };
+    let Ok(Proposta::ConciliarOcorrencia { data_pagamento, .. }) = modelo.gerar(&campos) else {
+        panic!("devia gerar");
+    };
+    assert_eq!(data_pagamento, None);
+    campos.insert(
+        "data_pagamento".to_owned(),
+        campo(Valor::Data("2026-12-15".into())),
+    );
+    let Ok(Proposta::ConciliarOcorrencia {
+        data,
+        data_pagamento,
+        ..
+    }) = modelo.gerar(&campos)
+    else {
+        panic!("devia gerar");
+    };
+    assert_eq!(data, "2026-11-27");
+    assert_eq!(data_pagamento.as_deref(), Some("2026-12-15"));
 }
 
 #[test]

@@ -1521,3 +1521,172 @@ fn identidade_repetida_chega_ao_estado_da_caixa_sem_depender_do_sha() {
         sbf_inventario::caixa_de_entrada::Estado::PossivelDuplicidade
     );
 }
+
+// ------------------------------------------------- pagamento atrasado (data_pagamento)
+
+/// Vence em 27/11 e foi pago em 15/12: 18 dias depois, fora da janela do vencimento.
+const BOLETO_PAGO_EM_ATRASO: &str = "BOLETO SERVICO EXEMPLO S.A.\nVencimento 27/11/2026\nPago em 15/12/2026\nValor R$ 187,50\nConta de origem: Banco Exemplo 000000-1\n";
+const BOLETO_SEM_DATA_DE_PAGAMENTO: &str = "BOLETO SERVICO EXEMPLO S.A.\nVencimento 27/11/2026\nValor R$ 187,50\nConta de origem: Banco Exemplo 000000-1\n";
+
+fn regra_do_servico_atrasado() -> NovaVersao {
+    let mut d = Definicao::simples("boleto", "boleto servico exemplo");
+    d.extrair.insert(
+        "valor_centavos".into(),
+        extracao(r"Valor R\$\s*([\d.,]+)", Formato::Centavos),
+    );
+    d.extrair.insert(
+        "data".into(),
+        extracao(r"Vencimento (\d{2}/\d{2}/\d{4})", Formato::Data),
+    );
+    d.extrair.insert(
+        "data_pagamento".into(),
+        extracao(r"Pago em (\d{2}/\d{2}/\d{4})", Formato::Data),
+    );
+    d.propor = vec![ModeloDeProposta::ConciliarOcorrencia {
+        janela_dias: 10,
+        compromisso: Some("Serviço Exemplo".into()),
+    }];
+    nova("boleto-servico-exemplo", d)
+}
+
+#[test]
+fn pagamento_atrasado_acha_o_debito_pela_data_de_pagamento() {
+    let c = cenario();
+    c.criar(
+        "Serviço Exemplo",
+        Natureza::Saida,
+        18_750,
+        27,
+        Some("CX-0001"),
+    );
+    c.mapear_conta();
+    c.movimento(
+        "pluggy:txn_certo",
+        "debito",
+        "2026-12-15",
+        -18_750,
+        "PAGTO SERVICO EXEMPLO",
+    );
+    // Outro débito de mesmo valor, fora da janela da data de pagamento: não entra.
+    c.movimento(
+        "pluggy:txn_longe",
+        "debito",
+        "2026-12-10",
+        -18_750,
+        "PAGTO SERVICO EXEMPLO",
+    );
+    c.instalar(regra_do_servico_atrasado());
+
+    let r = c.rodar(&c.com_regras(), &c.solto("b.txt", BOLETO_PAGO_EM_ATRASO));
+
+    let s = de_regra(&r);
+    let Sugestao::ConciliarOcorrencia { conciliacao, .. } = s else {
+        panic!("{s:?}");
+    };
+    assert_eq!(conciliacao.movimento, "pluggy:txn_certo");
+    assert_eq!(conciliacao.valor, Centavos(18_750));
+    assert_eq!(conciliacao.ocorrencia.competencia, comp(2026, 11));
+    assert_eq!(provas(s), 3, "documento, valor e conta");
+    assert!(s.rotulo().contains("pago em atraso"), "{}", s.rotulo());
+}
+
+#[test]
+fn sem_data_de_pagamento_o_pagamento_atrasado_continua_sem_achar() {
+    let c = cenario();
+    c.criar(
+        "Serviço Exemplo",
+        Natureza::Saida,
+        18_750,
+        27,
+        Some("CX-0001"),
+    );
+    c.mapear_conta();
+    c.movimento(
+        "pluggy:txn_certo",
+        "debito",
+        "2026-12-15",
+        -18_750,
+        "PAGTO SERVICO EXEMPLO",
+    );
+    c.instalar(regra_do_servico_atrasado());
+
+    let r = c.rodar(
+        &c.com_regras(),
+        &c.solto("b.txt", BOLETO_SEM_DATA_DE_PAGAMENTO),
+    );
+
+    assert!(r.sugestoes.is_empty(), "{:?}", r.sugestoes);
+    assert!(
+        r.avisos.iter().any(|a| a.contains("único débito")),
+        "{:?}",
+        r.avisos
+    );
+}
+
+#[test]
+fn pagamento_atrasado_com_dois_debitos_iguais_perto_nao_sugere() {
+    let c = cenario();
+    c.criar(
+        "Serviço Exemplo",
+        Natureza::Saida,
+        18_750,
+        27,
+        Some("CX-0001"),
+    );
+    c.mapear_conta();
+    c.movimento("pluggy:txn_a", "debito", "2026-12-14", -18_750, "A");
+    c.movimento("pluggy:txn_b", "debito", "2026-12-16", -18_750, "B");
+    c.instalar(regra_do_servico_atrasado());
+
+    let r = c.rodar(&c.com_regras(), &c.solto("b.txt", BOLETO_PAGO_EM_ATRASO));
+
+    assert!(r.sugestoes.is_empty(), "{:?}", r.sugestoes);
+    assert!(
+        r.avisos.iter().any(|a| a.contains("único débito")),
+        "{:?}",
+        r.avisos
+    );
+}
+
+#[test]
+fn pagamento_atrasado_nao_pega_debito_ja_conciliado_a_outra_ocorrencia() {
+    let c = cenario();
+    c.criar(
+        "Serviço Exemplo",
+        Natureza::Saida,
+        18_750,
+        27,
+        Some("CX-0001"),
+    );
+    let outro = c.criar("Internet Exemplo", Natureza::Saida, 18_750, 15, None);
+    c.mapear_conta();
+    c.movimento(
+        "pluggy:txn_dela",
+        "debito",
+        "2026-12-15",
+        -18_750,
+        "PAGTO INTERNET EXEMPLO",
+    );
+    let AlvoDoDocumento::Ocorrencia { id: ocorrencia } = ocorrencia_de(outro, 2026, 12) else {
+        unreachable!()
+    };
+    c.plan()
+        .aplicar(
+            Alteracao::Conciliar {
+                conciliacao: sbf_planejamento::Conciliacao {
+                    ocorrencia,
+                    movimento: "pluggy:txn_dela".into(),
+                    valor: Centavos(18_750),
+                    data: sbf_planejamento::Data::nova(2026, 12, 15).unwrap(),
+                    confirmada: true,
+                },
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+    c.instalar(regra_do_servico_atrasado());
+
+    let r = c.rodar(&c.com_regras(), &c.solto("b.txt", BOLETO_PAGO_EM_ATRASO));
+
+    assert!(r.sugestoes.is_empty(), "{:?}", r.sugestoes);
+}

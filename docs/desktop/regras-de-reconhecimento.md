@@ -149,6 +149,8 @@ Essas propostas usam os campos `valor_centavos`, `data` (ou `vencimento`, na fat
 e `cartao`; `vincular_ocorrencia` só pede `data` (ou `vencimento`). Os formatos `data` e
 `competencia` leem também datas em inglês (`November 20, 2026`, `Nov 20, 2026`, `20 November 2026`). Sem o campo necessário, a proposta não sai e a regra diz o que falta.
 
+`conciliar_ocorrencia` usa também o campo opcional `data_pagamento` (se extraído) para achar o débito de um pagamento feito depois da janela do vencimento: sem débito de valor exato perto do vencimento, procura o débito (nunca crédito) até 3 dias em volta da `data_pagamento`, desde que nenhuma outra ocorrência o segure; a `data` continua sendo a que acha a ocorrência.
+
 ### 2.4 Exemplo completo: Comprovante Pix · Banco Exemplo (fictício)
 
 Arquivo `comprovante-pix-banco-exemplo.json`:
