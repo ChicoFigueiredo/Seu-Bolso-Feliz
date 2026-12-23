@@ -18,6 +18,7 @@
 //! `worker.json`. O segredo nunca vai a argv, log nem saída: `credencial` o lê sem eco. Quem liga
 //! a ponte é `hub.ativo` em `worker.json`; o `sbf worker` a sobe numa thread própria.
 
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -37,6 +38,7 @@ use sbf_hub::{
     AcaoDeDecidir, AcaoDeDesfazerDecisao, AchadoDoHub, BancoCego, DecisaoDoHub, DecisoesDoHub,
     LigavelDoHub, MotivoDaDecisao, PreTesteDoHub, RespondidaDoHub, RespostaDoHub,
 };
+use sbf_janela::mudancas::{Banco as BancoVigiado, Sonda};
 use sbf_livro::{Ciclo, Data};
 use sbf_planejamento::{
     Autor, Centavos, ErroDoPlanejamento, EstadoDaOcorrencia, IdOcorrencia,
@@ -45,7 +47,7 @@ use sbf_planejamento::{
     ResultadoDoHub, TipoDeDocumento,
 };
 use sbf_planejamento::{
-    ColetaDaFonte, EscolhaNoHub, FonteDeColetas, LuzDaProva, Motivo, PerguntaDoVigiaNoHub, Periodo,
+    ColetaDaFonte, EscolhaNoHub, LuzDaProva, Motivo, PerguntaDoVigiaNoHub, Periodo,
 };
 use sbf_rita::ordens::NaturezaDaProposta;
 use sbf_worker::config::Config;
@@ -100,8 +102,8 @@ pub struct PlanoDoHubSqlite {
     /// Onde está `planejamento.sqlite`: o próprio cofre, salvo no ensaio (que lê uma cópia).
     pasta_do_banco: PathBuf,
     hoje: Box<dyn Fn() -> Data + Send>,
-    /// A pasta de dados do worker, de onde vem o estado das coletas; sem ela, nenhuma luz cega.
-    pasta_de_dados: Option<PathBuf>,
+    /// As últimas perguntas calculadas; valem enquanto os bancos, as coletas e o dia não mudam.
+    guardadas: RefCell<Guardadas>,
 }
 
 impl PlanoDoHubSqlite {
@@ -111,7 +113,7 @@ impl PlanoDoHubSqlite {
             pasta_do_banco: cofre.clone(),
             cofre,
             hoje: Box::new(hoje),
-            pasta_de_dados: None,
+            guardadas: RefCell::default(),
         }
     }
 
@@ -123,42 +125,46 @@ impl PlanoDoHubSqlite {
         self
     }
 
-    /// Lê dali o estado das coletas do worker (a luz cega).
-    #[must_use]
-    fn com_dados_em(mut self, pasta: Option<PathBuf>) -> Self {
-        self.pasta_de_dados = pasta;
-        self
-    }
-
     fn abrir(&self) -> Result<PlanejamentoSqlite, ErroDoPlano> {
         let banco = sbf_planejamento::Banco::abrir(self.pasta_do_banco.join("planejamento.sqlite"))
             .map_err(erro_do_plano)?;
-        let mut plano = PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&self.cofre))
-            .com_movimentos(crate::mcp::movimentos_do_cofre(&self.cofre));
-        if let Some(pasta) = &self.pasta_de_dados {
-            plano = plano.com_coletas(Box::new(ColetasDoWorker(pasta.clone())));
-        }
+        let plano = PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&self.cofre));
+        let plano = crate::vigias::ligar_fontes(plano, &self.cofre);
         Ok(crate::script::com_calculo(plano))
+    }
+
+    fn calcular_decisoes(&self, hoje: Data) -> Result<DecisoesDoHub, ErroDoPlano> {
+        let p = self.abrir()?;
+        Ok(DecisoesDoHub {
+            perguntas: p
+                .perguntas_para_o_hub(hoje)
+                .map_err(erro_do_plano)?
+                .into_iter()
+                .map(decisao_do_hub)
+                .collect(),
+            respondidas: p
+                .respondidas_no_hub()
+                .map_err(erro_do_plano)?
+                .into_iter()
+                .map(|r| RespondidaDoHub {
+                    pergunta: r.pergunta,
+                    alteracao: r.alteracao,
+                    resumo: r.resumo,
+                })
+                .collect(),
+        })
     }
 }
 
-/// As coletas do banco como o worker as anotou em `worker-estado.json` (`pluggy` e
-/// `pluggy:<conta>`).
-struct ColetasDoWorker(PathBuf);
-
-impl FonteDeColetas for ColetasDoWorker {
-    fn coletas(&self) -> Vec<ColetaDaFonte> {
-        sbf_worker::estado::fontes(&self.0)
-            .into_iter()
-            .filter(|(id, _)| id == "pluggy" || id.starts_with("pluggy:"))
-            .map(|(id, f)| ColetaDaFonte {
-                conta_do_extrato: id.strip_prefix("pluggy:").map(str::to_owned),
-                fonte: id,
-                dado_ate: f.dado_ate,
-                erro: f.ultimo_erro,
-            })
-            .collect()
-    }
+/// As perguntas guardadas e o que diz se ainda valem.
+#[derive(Default)]
+struct Guardadas {
+    /// `data_version` do planejamento e do inventário.
+    sondas: Vec<Sonda>,
+    chave: Option<(Data, Vec<ColetaDaFonte>)>,
+    decisoes: DecisoesDoHub,
+    #[cfg(test)]
+    calculos: usize,
 }
 
 /// Marca nas linhas vencidas e em aberto do ciclo que o banco está cego para elas. Ciclo que não
@@ -480,25 +486,33 @@ impl PlanoDoHub for PlanoDoHubSqlite {
     }
 
     fn decisoes(&self, hoje: Data) -> Result<DecisoesDoHub, ErroDoPlano> {
-        let p = self.abrir()?;
-        Ok(DecisoesDoHub {
-            perguntas: p
-                .perguntas_para_o_hub(hoje)
-                .map_err(erro_do_plano)?
-                .into_iter()
-                .map(decisao_do_hub)
-                .collect(),
-            respondidas: p
-                .respondidas_no_hub()
-                .map_err(erro_do_plano)?
-                .into_iter()
-                .map(|r| RespondidaDoHub {
-                    pergunta: r.pergunta,
-                    alteracao: r.alteracao,
-                    resumo: r.resumo,
-                })
-                .collect(),
-        })
+        let mut g = self.guardadas.borrow_mut();
+        if g.sondas.is_empty() {
+            g.sondas = vec![
+                Sonda::nova(
+                    self.pasta_do_banco
+                        .join(BancoVigiado::Planejamento.arquivo()),
+                ),
+                Sonda::nova(self.cofre.join(BancoVigiado::Inventario.arquivo())),
+            ];
+        }
+        // Todas as sondas olham sempre (sem curto-circuito), e antes do cálculo: o que for
+        // escrito durante ele aparece na passada seguinte.
+        let mut mudou = false;
+        for sonda in &mut g.sondas {
+            mudou |= sonda.mudou();
+        }
+        let chave = Some((hoje, crate::vigias::coletas_do_cofre(&self.cofre)));
+        if mudou || g.chave != chave {
+            g.chave = None;
+            g.decisoes = self.calcular_decisoes(hoje)?;
+            g.chave = chave;
+            #[cfg(test)]
+            {
+                g.calculos += 1;
+            }
+        }
+        Ok(g.decisoes.clone())
     }
 
     fn decidir(&mut self, a: AcaoDeDecidir) -> Result<ResultadoDaAcao, ErroDoPlano> {
@@ -894,10 +908,10 @@ impl RitaDoHub for PlanoDoHubSqlite {
 #[must_use]
 pub fn plano_do_hub(cofre: &Path) -> Option<Box<dyn PlanoDoHub>> {
     cofre.is_dir().then(|| {
-        Box::new(
-            PlanoDoHubSqlite::novo(cofre.to_path_buf(), Data::hoje_em_sao_paulo)
-                .com_dados_em(pasta_de_dados().ok()),
-        ) as Box<dyn PlanoDoHub>
+        Box::new(PlanoDoHubSqlite::novo(
+            cofre.to_path_buf(),
+            Data::hoje_em_sao_paulo,
+        )) as Box<dyn PlanoDoHub>
     })
 }
 
@@ -2041,7 +2055,8 @@ mod testes {
         use sbf_planejamento::{EstadoDoVigia, Procura, Quem, Vigia};
 
         let (cofre, id) = cofre_com_diarista();
-        let dados = tempfile::tempdir().unwrap();
+        let dados = cofre.path().join("dados-de-teste");
+        std::fs::create_dir(&dados).unwrap();
         // Dado de 2026-11-20 12:00 UTC: cinco dias antes de HOJE.
         let estado = sbf_worker::estado::EstadoDoWorker {
             fontes: std::collections::BTreeMap::from([(
@@ -2054,11 +2069,11 @@ mod testes {
             ..Default::default()
         };
         std::fs::write(
-            dados.path().join("worker-estado.json"),
+            dados.join("worker-estado.json"),
             serde_json::to_string(&estado).unwrap(),
         )
         .unwrap();
-        let p = plano(cofre.path()).com_dados_em(Some(dados.path().to_path_buf()));
+        let p = plano(cofre.path());
         // A de outubro (dia 28) está em atraso no ciclo anterior.
         let anterior = ciclo_de_hoje().anterior();
         let sem = p.visao_do_ciclo(anterior, HOJE).unwrap();
@@ -2096,5 +2111,87 @@ mod testes {
         // A que ainda vai vencer (28/11) não insinua atraso nem precisa da frase.
         let atual = p.visao_do_ciclo(ciclo_de_hoje(), HOJE).unwrap();
         assert_eq!(atual.linhas[0].banco_cego, None);
+    }
+
+    #[test]
+    fn as_perguntas_tem_o_mesmo_id_no_pc_e_no_hub_e_so_se_recalculam_quando_muda() {
+        use sbf_inventario::caixa_de_entrada::{self as caixa, Canal, Chegada, Estado, Leitura};
+        use sbf_planejamento::{EstadoDoVigia, Procura, Quem, Vigia};
+
+        let (cofre, id) = cofre_com_diarista();
+        let caminho = cofre.path().join("inventario.sqlite");
+        let mut inventario = sbf_inventario::banco::Inventario::abrir(&caminho).unwrap();
+        inventario
+            .migrar(cofre.path().join("antes.sqlite"))
+            .unwrap();
+        let chegou = |hash: &str| {
+            caixa::registrar(
+                &rusqlite::Connection::open(&caminho).unwrap(),
+                &Leitura {
+                    content_hash: hash.repeat(64),
+                    nome: format!("documento-ficticio-{hash}.pdf"),
+                    tipo: None,
+                    resumo: None,
+                    estado: Estado::NaoReconhecido,
+                },
+                &Chegada {
+                    canal: Canal::Telegram,
+                    reabrir: false,
+                },
+            )
+            .unwrap();
+        };
+        chegou("a");
+        let arquivo = cofre.path().join("planejamento.sqlite");
+        let mut s = PlanejamentoSqlite::novo(Banco::abrir(&arquivo).unwrap(), Box::new(SemSaldos));
+        s.aplicar(
+            Alteracao::DefinirVigias {
+                recorrente: id,
+                desde: Competencia { ano: 2026, mes: 10 },
+                vigias: Some(vec![Vigia {
+                    id: "v1".into(),
+                    estado: EstadoDoVigia::Rascunho,
+                    procura: Procura::Banco {
+                        conta: None,
+                        quem: Quem {
+                            texto: Some("diarista exemplo".into()),
+                            ..Quem::default()
+                        },
+                    },
+                    faixa: None,
+                }]),
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        drop(s);
+
+        let p = plano(cofre.path());
+        let ids_do_hub = |p: &PlanoDoHubSqlite| -> std::collections::BTreeSet<String> {
+            let d = p.decisoes(HOJE).unwrap();
+            d.perguntas.into_iter().map(|q| q.id).collect()
+        };
+        let ids_do_pc = || -> std::collections::BTreeSet<String> {
+            crate::vigias::abrir(&arquivo, cofre.path())
+                .unwrap()
+                .perguntas(HOJE)
+                .unwrap()
+                .into_iter()
+                .map(|q| q.id)
+                .collect()
+        };
+        let primeiras = ids_do_hub(&p);
+        assert_eq!(primeiras, ids_do_pc());
+        assert_eq!(primeiras.len(), 2, "o rascunho e o documento sem dono");
+        for _ in 0..3 {
+            assert_eq!(ids_do_hub(&p), primeiras);
+        }
+        assert_eq!(p.guardadas.borrow().calculos, 1);
+
+        chegou("b");
+        let depois = ids_do_hub(&p);
+        assert_eq!(depois, ids_do_pc());
+        assert_eq!(depois.len(), 3);
+        assert_eq!(p.guardadas.borrow().calculos, 2);
     }
 }
