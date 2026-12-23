@@ -28,6 +28,8 @@ pub mod conexoes_ui;
 pub mod contas_ui;
 pub mod controle;
 pub mod controle_ui;
+pub mod decidir;
+pub mod decidir_ui;
 pub mod demonstracao;
 pub mod dinheiro;
 pub mod dock;

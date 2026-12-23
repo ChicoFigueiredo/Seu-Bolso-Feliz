@@ -250,7 +250,7 @@ impl NovoDialogo {
             .map(|(_, s)| s)
     }
 
-    pub fn atualizar_previa(&mut self, plan: &dyn Planejamento, hoje: Data) {
+    pub(crate) fn atualizar_previa(&mut self, plan: &dyn Planejamento, hoje: Data) {
         let Ok(alt) = self.alteracao() else {
             return;
         };
@@ -261,7 +261,7 @@ impl NovoDialogo {
         self.simulada = Some((alt, r));
     }
 
-    pub fn pode_criar(&self) -> bool {
+    pub(crate) fn pode_criar(&self) -> bool {
         matches!(self.previa(), Some(Ok(_)))
     }
 
@@ -493,6 +493,19 @@ impl EstadoDoControle {
         if achada.is_some() {
             self.selecionada = achada;
         }
+    }
+
+    /// O período que a tela mostra.
+    pub(crate) fn periodo_atual(&self) -> sbf_planejamento::Periodo {
+        self.navegador.periodo()
+    }
+
+    /// As perguntas lidas por [`Self::garantir_perguntas`].
+    pub(crate) fn perguntas(&self) -> std::rc::Rc<Vec<Pergunta>> {
+        self.perguntas
+            .as_ref()
+            .map(|(_, _, v)| v.clone())
+            .unwrap_or_default()
     }
 
     /// Lê as perguntas dos vigias, uma vez por geração e dia.
@@ -885,7 +898,7 @@ impl DialogoDoControle {
     }
 
     /// Simula a alteração atual se ela mudou desde a última prévia.
-    pub fn atualizar_previa(&mut self, plan: &dyn Planejamento, hoje: Data) {
+    pub(crate) fn atualizar_previa(&mut self, plan: &dyn Planejamento, hoje: Data) {
         let Ok(alt) = self.alteracao() else {
             return;
         };
@@ -2543,7 +2556,7 @@ fn desenhar_novo_compromisso(
     }
 }
 
-fn formulario_do_compromisso(ui: &mut Ui, d: &mut NovoDialogo) {
+pub(crate) fn formulario_do_compromisso(ui: &mut Ui, d: &mut NovoDialogo) {
     let grupos = d.grupos.clone();
     let f = &mut d.formulario;
     egui::Grid::new("controle-form-novo")
@@ -2649,7 +2662,7 @@ fn formulario_do_compromisso(ui: &mut Ui, d: &mut NovoDialogo) {
     texto_pequeno(ui, f.natureza.dica());
 }
 
-fn previa_do_novo(ui: &mut Ui, d: &NovoDialogo) {
+pub(crate) fn previa_do_novo(ui: &mut Ui, d: &NovoDialogo) {
     let p = tema::paleta(ui.ctx());
     ui.label(RichText::new("Prévia").strong().size(13.5));
     texto_pequeno(

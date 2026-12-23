@@ -195,6 +195,8 @@ pub struct Janela {
     /// O planejamento do controle mensal (spec 11). `None`: a área mostra o selo da fatia e
     /// a janela abre onde sempre abriu.
     pub planejamento: Option<crate::controle_ui::PlanejamentoLigado>,
+    /// O Decidir aberto, por cima de tudo.
+    pub decidir: Option<crate::decidir_ui::EstadoDoDecidir>,
     /// Quem coleta as fontes e guarda o resumo da última rodada dos vigias.
     ronda: Option<Box<dyn crate::ronda::RondaDosVigias>>,
     /// O último resumo lido e quando: a porta lê um arquivo, não a cada quadro.
@@ -336,6 +338,7 @@ impl Janela {
             perguntar: crate::analise::EstadoDePerguntar::default(),
             pontos: crate::analise::EstadoDePontos::default(),
             planejamento: None,
+            decidir: None,
             ronda: None,
             ronda_lida: None,
             reconhecimento: crate::reconhecimento::Reconhecimento::default(),
@@ -432,6 +435,68 @@ impl Janela {
         self.rotulos_geracao = None;
         self.atualizar_rotulos();
         self.navegacao = Navegacao::nova(Destino::AreaFutura("controle"));
+    }
+
+    /// Abre o Decidir; `foco` é a pergunta por onde começar.
+    pub fn abrir_decidir(&mut self, foco: Option<String>) {
+        if self.planejamento.is_some() {
+            self.decidir = Some(crate::decidir_ui::EstadoDoDecidir::novo(foco));
+            self.controle.ciclo.decidir_aberto = true;
+        }
+    }
+
+    fn decidir_ui(&mut self, ctx: &Context, consulta: &dyn Consulta) {
+        let Some(mut estado) = self.decidir.take() else {
+            self.controle.ciclo.decidir_aberto = false;
+            return;
+        };
+        let hoje = self.hoje_do_controle();
+        let Some(pl) = self.planejamento.as_mut() else {
+            return;
+        };
+        let (previas, cache, pedidos) = (&mut self.previas, &mut self.cache, &mut self.pedidos);
+        let mut previa = |ui: &mut Ui, sha: &str, altura: f32| {
+            let alvo = crate::rubricas::ref_do_documento(sha);
+            let mut leitor = Leitor::novo(consulta, cache);
+            if previas.resolver(&mut leitor, &alvo).is_err() {
+                return false;
+            }
+            previas.painel_ui(ui, &mut leitor, Some(&alvo), altura, pedidos);
+            true
+        };
+        let saida = crate::decidir_ui::desenhar(
+            ctx,
+            &mut estado,
+            pl.0.as_mut(),
+            &mut self.controle,
+            hoje,
+            &mut previa,
+        );
+        use crate::decidir_ui::Saida;
+        match saida {
+            None => self.decidir = Some(estado),
+            Some(saida) => {
+                self.controle.ciclo.decidir_aberto = false;
+                match saida {
+                    Saida::Fechar => {}
+                    Saida::VoltarAoCiclo => {
+                        self.pedidos
+                            .push(Pedido::Abrir(Destino::AreaFutura("controle")));
+                    }
+                    Saida::IrAProva {
+                        ocorrencia,
+                        ajustar,
+                    } => {
+                        self.controle.ciclo.ajustar_vigia =
+                            ajustar.then(|| ocorrencia.recorrente.clone());
+                        self.controle.ciclo.prova_aberta = true;
+                        self.controle.selecionada = Some(ocorrencia);
+                        self.pedidos
+                            .push(Pedido::Abrir(Destino::AreaFutura("controle")));
+                    }
+                }
+            }
+        }
     }
 
     /// Liga quem coleta as fontes: aparece o "Coletar agora" e a frase da última rodada.
@@ -1615,6 +1680,8 @@ impl Janela {
 
     /// Os diálogos das Ações que pedem dados (corrigir, rejeitar, sinalizar, novo lote).
     pub fn dialogos_ui(&mut self, ctx: &Context, consulta: &dyn Consulta) {
+        // Antes dos diálogos: o que abrir por cima do Decidir fica por cima.
+        self.decidir_ui(ctx, consulta);
         if let Some(pl) = self.planejamento.as_ref() {
             let hoje = self.hoje_do_controle();
             crate::controle_ui::desenhar_dialogo(
@@ -1847,7 +1914,7 @@ impl Janela {
 
     /// Lê os atalhos da lista única e os botões laterais do mouse.
     pub fn atalhos(&mut self, ctx: &Context) {
-        if self.dialogo.is_some() {
+        if self.dialogo.is_some() || self.decidir.is_some() {
             return;
         }
         if let Some(id) = acoes::atalho_apertado(ctx)
@@ -2442,9 +2509,9 @@ impl Janela {
                 controle.ciclo.ajustar_vigia = Some(recorrente);
                 controle.ciclo.prova_aberta = true;
             }
-            // Só chega com o botão ligado pela integração.
             P::Decidir => {
-                controle.mensagem = Some(("Isto ainda não está ligado.".to_owned(), true));
+                self.decidir = Some(crate::decidir_ui::EstadoDoDecidir::novo(None));
+                controle.ciclo.decidir_aberto = true;
             }
             P::FecharDialogo => controle.dialogo = None,
             P::Acao(A::Propostas) => controle.abrir_lateral(AbaLateral::Propostas),

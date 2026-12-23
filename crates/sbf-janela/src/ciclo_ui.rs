@@ -41,6 +41,8 @@ pub struct EstadoDoCiclo {
     pub vigia_disponivel: bool,
     /// Em tela estreita, o painel Prova está aberto.
     pub prova_aberta: bool,
+    /// O Decidir está por cima: as teclas são dele.
+    pub(crate) decidir_aberto: bool,
     /// O vigia em edição na Prova.
     pub edicao: Option<FormularioDoVigia>,
     /// Pediram para ajustar o vigia deste compromisso: a Prova abre a edição assim que
@@ -230,7 +232,10 @@ fn escolher_a_primeira(estado: &mut EstadoDoControle) {
 
 /// Setas sobem e descem na planilha; Enter abre a Prova. Só quando ninguém está digitando.
 fn teclado(ui: &mut Ui, estado: &mut EstadoDoControle) {
-    if ui.ctx().egui_wants_keyboard_input() || estado.dialogo.is_some() {
+    if ui.ctx().egui_wants_keyboard_input()
+        || estado.dialogo.is_some()
+        || estado.ciclo.decidir_aberto
+    {
         return;
     }
     let (baixo, cima, enter, esc) = ui.input(|i| {
