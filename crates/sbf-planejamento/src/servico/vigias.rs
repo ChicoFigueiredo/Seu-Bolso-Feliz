@@ -184,6 +184,21 @@ fn ligados_e_recusados(c: &Connection) -> Resultado<(Vec<Vinculo>, Vec<Recusa>, 
     Ok((vinculados, recusas, respondidas))
 }
 
+/// Os pares (ocorrência, movimento ou documento) que o usuário recusou aos vigias.
+pub(super) fn recusados(c: &Connection) -> Resultado<HashSet<(IdOcorrencia, String)>> {
+    let mut st = c.prepare(
+        "SELECT ocorrencia, achado FROM vigia_recusas
+         WHERE desfeita = 0 AND achado <> '' AND ocorrencia IS NOT NULL",
+    )?;
+    let linhas = st
+        .query_map([], |l| Ok((l.get::<_, String>(0)?, l.get::<_, String>(1)?)))?
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(linhas
+        .into_iter()
+        .filter_map(|(o, achado)| Some((IdOcorrencia::de_texto(&o)?, achado)))
+        .collect())
+}
+
 /// Tudo o que uma rodada olha, do jeito que está agora.
 fn montar(s: &PlanejamentoSqlite, hoje: Data) -> Resultado<EntradaDaRodada> {
     let c = s.banco.conexao();
