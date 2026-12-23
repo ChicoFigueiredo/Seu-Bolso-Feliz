@@ -437,6 +437,47 @@ impl Janela {
         self.navegacao = Navegacao::nova(Destino::AreaFutura("controle"));
     }
 
+    /// Os documentos à espera de um dono (o contador do menu).
+    pub fn sem_dono(&self) -> u64 {
+        crate::sem_dono_ui::quantos(&self.controle.perguntas()) as u64
+    }
+
+    /// Mantém as perguntas lidas: o menu as conta antes de alguém abrir o ciclo.
+    fn ler_perguntas(&mut self) {
+        let hoje = self.hoje_do_controle();
+        if let Some(pl) = self.planejamento.as_ref() {
+            self.controle.garantir_perguntas(pl.0.as_ref(), hoje);
+        }
+    }
+
+    fn sem_dono_ui(&mut self, ui: &mut Ui) {
+        use crate::sem_dono_ui::PedidoDoSemDono as P;
+        if self.planejamento.is_none() {
+            ui.label("Abra um inventário: os documentos sem dono aparecem aqui.");
+            return;
+        }
+        let caixa = &self.caixa_de_entrada;
+        let da_caixa = crate::sem_dono_ui::DaCaixa {
+            ligada: caixa.ligada(),
+            selecionada: caixa.selecionada.clone(),
+            reconhecendo: caixa.reconhecendo_algum(),
+            sem_padrao: caixa.contagens.sem_padrao,
+            erro: caixa.erro.clone(),
+        };
+        for p in crate::sem_dono_ui::area(ui, &self.controle.perguntas(), &da_caixa) {
+            match p {
+                P::Decidir(id) => self.abrir_decidir(Some(id)),
+                P::Caixa(q) => self.caixa_de_entrada.pendentes.push(q),
+                P::VerTudoQueChegou => self
+                    .pedidos
+                    .push(Pedido::Abrir(Destino::AreaFutura("caixa"))),
+                P::IrParaATriar => self
+                    .pedidos
+                    .push(Pedido::Abrir(Destino::Area(Area::ATriar))),
+            }
+        }
+    }
+
     /// Abre o Decidir; `foco` é a pergunta por onde começar.
     pub fn abrir_decidir(&mut self, foco: Option<String>) {
         if self.planejamento.is_some() {
@@ -1016,6 +1057,7 @@ impl Janela {
         self.sondar_triagem(ui.ctx());
         self.sincronizar_marcacao(ui.ctx());
         self.atualizar_a_ronda();
+        self.ler_perguntas();
         match vista {
             Some(v) => self.desenhar_destino_em(ui, consulta, destino, v),
             None => {
@@ -1308,6 +1350,7 @@ impl Janela {
                     Err(e) => componentes::aviso(ui, "error", &e, Tom::Perigo),
                 }
             }
+            Destino::AreaFutura(crate::sem_dono_ui::ROTA) => self.sem_dono_ui(ui),
             // A Caixa de entrada do reconhecimento local; os rascunhos do servidor (spec 08)
             // só aparecem quando ela não está ligada.
             Destino::AreaFutura("caixa") if self.caixa_de_entrada.ligada() => {

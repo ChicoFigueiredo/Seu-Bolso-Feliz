@@ -33,6 +33,13 @@ pub const AREAS_FUTURAS: &[AreaFutura] = &[
         motivo: "A fila dos documentos recebidos e reconhecidos; abra um inventário para ligá-la",
     },
     AreaFutura {
+        id: crate::sem_dono_ui::ROTA,
+        rotulo: "Sem dono",
+        icone: "help",
+        fatia: 3,
+        motivo: "Os documentos que nenhum vigia reivindicou; abra um inventário para ligá-la",
+    },
+    AreaFutura {
         id: "controle",
         rotulo: "Controle mensal",
         icone: "calendar_month",
@@ -348,7 +355,7 @@ fn grupo_do_destino(destino: &Destino) -> &'static str {
         Destino::Area(_) => "Inventário",
         Destino::AreaFutura(id) => match *id {
             "controle" | crate::contas_ui::ROTA => "Controle",
-            "caixa" | crate::regras_ui::ROTA => "Documentos",
+            "caixa" | crate::sem_dono_ui::ROTA | crate::regras_ui::ROTA => "Documentos",
             "conexoes" | "alertas" | "roteiros" => "Fontes",
             "sincronizacao" => "Estação",
             "perguntar" | "pontos" | "destinatarios" => "Análise",
@@ -368,6 +375,7 @@ pub fn assunto_do_destino(destino: &Destino) -> &'static str {
         Destino::Area(_) | Destino::Item(_) | Destino::Total { .. } => "Inventário",
         Destino::AreaFutura(id) => match *id {
             "caixa" => "Caixa",
+            crate::sem_dono_ui::ROTA => "Sem dono",
             "controle" | crate::contas_ui::ROTA => "Controle",
             crate::regras_ui::ROTA => "Regras",
             "conexoes" => "Conexões",
@@ -511,7 +519,7 @@ pub fn painel_de_navegacao(
             real(ui, Area::Relatorios, pedidos);
 
             cabecalho(ui, "Documentos", None);
-            futuras(ui, &["caixa"], pedidos);
+            futuras(ui, &[crate::sem_dono_ui::ROTA], pedidos);
 
             cabecalho(ui, "Inventário", Some(1));
             for area in AREAS_DO_INVENTARIO {

@@ -70,6 +70,7 @@ pub mod roteiros;
 pub mod roteiros_escritos;
 pub mod rotulos;
 pub mod rubricas;
+pub mod sem_dono_ui;
 pub mod tabela;
 pub mod tema;
 pub mod triagem;
