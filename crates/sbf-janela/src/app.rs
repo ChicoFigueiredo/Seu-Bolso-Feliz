@@ -83,6 +83,12 @@ pub struct AppSbf {
     casca_a_aplicar: Option<Preferencias>,
     /// Já passou um quadro (antes disso a casca ainda lê os painéis para as preferências).
     desenhou: bool,
+    /// Onde a casca foi desenhada no arranjo enxuto, e a que altura dela a página começa:
+    /// com isso a faixa verde do Ciclo encosta na barra de cima.
+    pub(crate) topo_da_casca: f32,
+    pub(crate) topo_da_pagina: Option<f32>,
+    /// A contagem de Sem dono, lida uma vez por geração do planejamento.
+    sem_dono: Option<(u64, usize)>,
 }
 
 impl std::fmt::Debug for AppSbf {
@@ -186,6 +192,9 @@ impl AppSbf {
             textos: Textos::pt_br(),
             casca_a_aplicar: None,
             desenhou: false,
+            topo_da_casca: 0.0,
+            topo_da_pagina: None,
+            sem_dono: None,
         }
     }
 
@@ -323,6 +332,31 @@ impl AppSbf {
     /// A janela (estado da interface), para testes e para o integrador.
     pub fn janela(&self) -> std::cell::RefMut<'_, Janela> {
         self.janela.borrow_mut()
+    }
+
+    /// Quantas perguntas Sem dono esperam (a etiqueta da barra). `None` sem planejamento.
+    pub fn contagem_sem_dono(&mut self) -> Option<usize> {
+        let j = self.janela.get_mut();
+        let hoje = j.hoje_do_controle();
+        let geracao = j.controle.geracao();
+        if let Some((g, n)) = self.sem_dono
+            && g == geracao
+        {
+            return Some(n);
+        }
+        let n = j
+            .planejamento
+            .as_ref()?
+            .0
+            .perguntas(hoje)
+            .map(|p| {
+                p.iter()
+                    .filter(|p| p.motivo == sbf_planejamento::Motivo::SemDono)
+                    .count()
+            })
+            .unwrap_or(0);
+        self.sem_dono = Some((geracao, n));
+        Some(n)
     }
 
     pub fn consulta(&self) -> &dyn Consulta {
@@ -749,8 +783,12 @@ impl AppCasca for AppSbf {
                 areas::icone_da_area(a),
             )
         };
-        let mut dinheiro: Vec<ItemNavegacao> =
-            areas::AREAS_DE_DINHEIRO.iter().map(|a| real(*a)).collect();
+        // Hoje e Recorrentes saíram do menu: o Ciclo os absorve (spec 19, §6).
+        let mut dinheiro: Vec<ItemNavegacao> = areas::AREAS_DE_DINHEIRO
+            .iter()
+            .filter(|a| !matches!(a, Area::Hoje | Area::Recorrentes))
+            .map(|a| real(*a))
+            .collect();
         dinheiro.push(real(Area::Relatorios));
         let estacao = {
             let mut item = real(Area::Sincronizacao);
@@ -852,6 +890,14 @@ impl AppCasca for AppSbf {
             })
             .recolhivel(),
         ];
+        grupos.push(GrupoNavegacao::novo(
+            "Oficina",
+            vec![ItemNavegacao::novo(
+                crate::lugares::ROTA_DA_OFICINA,
+                "Oficina",
+                "tune",
+            )],
+        ));
         // O Controle mensal é o primeiro grupo quando o planejamento está ligado.
         if self.janela.borrow().planejamento.is_some() {
             grupos.insert(
@@ -947,6 +993,15 @@ impl AppCasca for AppSbf {
             self.processar(&ctx);
         }
         let Some(destino) = Destino::da_rota(rota.como_texto()) else {
+            if rota.como_texto() == crate::lugares::ROTA_SEM_DONO {
+                componentes::aviso(
+                    ui,
+                    "inbox",
+                    "A lista Sem dono ainda não está nesta versão.",
+                    Tom::Info,
+                );
+                return;
+            }
             componentes::aviso(
                 ui,
                 "help",
@@ -956,6 +1011,11 @@ impl AppCasca for AppSbf {
             return;
         };
         if local == Local::Centro {
+            let topo = ui.cursor().top() - self.topo_da_casca;
+            if self.topo_da_pagina != Some(topo) {
+                self.topo_da_pagina = Some(topo);
+                ctx.request_repaint();
+            }
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
             self.despachar_mensagens(&ctx, &destino);
@@ -968,6 +1028,23 @@ impl AppCasca for AppSbf {
             ..
         } = self;
         let janela = janela.get_mut();
+        // No Ciclo sem o menu clássico, a página vai de borda a borda, como no protótipo.
+        let mut borda_a_borda;
+        let ui = if local == Local::Centro
+            && janela.enxuta
+            && destino == Destino::AreaFutura(crate::lugares::ROTA_DO_CICLO)
+        {
+            let livre = ui.available_rect_before_wrap();
+            let cheia = egui::Rect::from_min_max(
+                livre.min - egui::vec2(12.0, 0.0),
+                livre.max + egui::vec2(12.0, 6.0),
+            );
+            borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(cheia));
+            borda_a_borda.set_clip_rect(cheia);
+            &mut borda_a_borda
+        } else {
+            ui
+        };
         match local {
             Local::Centro => {
                 *desenhou = true;

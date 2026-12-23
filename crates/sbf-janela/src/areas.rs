@@ -26,6 +26,13 @@ pub struct AreaFutura {
 /// As áreas das fatias futuras, na ordem do painel.
 pub const AREAS_FUTURAS: &[AreaFutura] = &[
     AreaFutura {
+        id: crate::lugares::ROTA_DA_OFICINA,
+        rotulo: "Oficina",
+        icone: "tune",
+        fatia: 5,
+        motivo: "As fontes, os vigias e o que só se abre quando algo muda.",
+    },
+    AreaFutura {
         id: "caixa",
         rotulo: "Caixa de entrada",
         icone: "inbox",

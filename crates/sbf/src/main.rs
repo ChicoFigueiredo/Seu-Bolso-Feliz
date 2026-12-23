@@ -90,7 +90,8 @@ impl App {
         if let Ok(t) = std::env::var("SBF_TEMA") {
             config.tema_inicial = t;
         }
-        let casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        let mut casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
+        sbf_janela::lugares::arrumar(&mut casca);
         Ok(Self {
             casca,
             estacao: None,
@@ -136,7 +137,7 @@ impl eframe::App for App {
             ui.ctx()
                 .request_repaint_after(std::time::Duration::from_secs(3));
         }
-        self.casca.desenhar(ui);
+        sbf_janela::lugares::quadro(&mut self.casca, ui);
         if let Some(p) = self.casca.app.tomar_preferencias_da_casca() {
             self.casca.aplicar_preferencias(&p);
         }

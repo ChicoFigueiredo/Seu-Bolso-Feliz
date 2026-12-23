@@ -152,6 +152,8 @@ pub struct Janela {
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
+    /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
+    pub enxuta: bool,
     /// As Ferramentas do inventário real (PDF protegido, estante, cópia, chaveiro).
     /// `None` no modo demonstração.
     pub ferramentas: Option<crate::ferramentas::Ferramentas>,
@@ -317,6 +319,7 @@ impl Janela {
             hoje: hoje_em_sao_paulo(),
             hoje_do_ciclo: None,
             na_casca: false,
+            enxuta: false,
             ferramentas: None,
             previas: crate::previa::Previas::nova(),
             chaveiro_trancado: false,
@@ -387,6 +390,7 @@ impl Janela {
                 aba: self.conexoes.aba_guardada().to_owned(),
             },
             padroes: self.regras.preferencias(),
+            arranjo: crate::preferencias_da_janela::ARRANJO_ATUAL,
         }
     }
 
