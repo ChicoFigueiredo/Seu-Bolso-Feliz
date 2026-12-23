@@ -42,6 +42,8 @@ mod ocr;
 mod padroes;
 mod planejamento;
 mod pluggy;
+#[cfg(test)]
+mod ponta_a_ponta;
 mod rag;
 mod reconhecer;
 mod regras;
