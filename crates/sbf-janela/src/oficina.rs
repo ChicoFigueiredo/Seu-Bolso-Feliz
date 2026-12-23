@@ -203,10 +203,11 @@ pub struct LinhaDeVigia {
     pub banco: Luz,
 }
 
-/// Um compromisso por linha, na ordem do Ciclo.
+/// Um compromisso por linha: primeiro os que têm vigia, e dentro de cada parte na ordem do
+/// Ciclo.
 pub fn linhas_dos_vigias(plan: &dyn Planejamento, linhas: &[LinhaDoCiclo]) -> Vec<LinhaDeVigia> {
     let mut vistos = std::collections::HashSet::new();
-    linhas
+    let mut saida: Vec<LinhaDeVigia> = linhas
         .iter()
         .filter(|l| !l.suprimida && vistos.insert(l.id.recorrente.clone()))
         .map(|l| {
@@ -225,7 +226,9 @@ pub fn linhas_dos_vigias(plan: &dyn Planejamento, linhas: &[LinhaDoCiclo]) -> Ve
                 banco: l.banco,
             }
         })
-        .collect()
+        .collect();
+    saida.sort_by_key(|l| l.frases.is_empty());
+    saida
 }
 
 /// O que a Oficina guarda entre quadros.
