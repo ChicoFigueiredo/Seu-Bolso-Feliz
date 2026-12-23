@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use sbf_planejamento::{ColetaDaFonte, FonteDeColetas, PlanejamentoSqlite};
+use sbf_reconhecimento::documentos_achados::DocumentosDoCofre;
 
 /// Até quando cada fonte trouxe dado, do `worker-estado.json` da pasta de dados. A conta da
 /// Pluggy (`pluggy:<nome>`) é a conta do extrato, com o mesmo nome do `conta_provavel`.
@@ -24,10 +25,12 @@ impl FonteDeColetas for Coletas {
     }
 }
 
-/// O planejamento do cofre com o que os vigias e as luzes olham: o extrato e, fora do cofre,
-/// o estado das coletas.
+/// O planejamento do cofre com o que os vigias e as luzes olham: o extrato, os documentos e,
+/// fora do cofre, o estado das coletas.
 pub fn ligar_fontes(s: PlanejamentoSqlite, cofre: &Path) -> PlanejamentoSqlite {
-    let s = s.com_movimentos(crate::mcp::movimentos_do_cofre(cofre));
+    let s = s
+        .com_movimentos(crate::mcp::movimentos_do_cofre(cofre))
+        .com_documentos(Box::new(DocumentosDoCofre::novo(cofre)));
     match crate::worker::pasta_de_dados(cofre) {
         Ok(pasta) => s.com_coletas(Box::new(Coletas { pasta })),
         Err(_) => s,

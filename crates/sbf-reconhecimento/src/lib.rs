@@ -30,6 +30,7 @@ pub mod automaticas;
 pub mod caixa_de_entrada;
 pub mod cofre;
 pub mod descontos;
+pub mod documentos_achados;
 pub mod favorecido;
 pub mod para_tras;
 pub mod pix;
