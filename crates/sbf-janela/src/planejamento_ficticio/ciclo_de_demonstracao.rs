@@ -378,6 +378,7 @@ impl PlanejamentoFicticio {
             favorecido: Some(quem.into()),
             doc: None,
             valor: Some(Centavos(valor)),
+            chegou: None,
             data: Some(hoje.somar_dias(-2)),
             vencimento: None,
             competencia: None,
