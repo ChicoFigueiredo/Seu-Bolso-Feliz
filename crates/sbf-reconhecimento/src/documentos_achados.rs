@@ -127,11 +127,9 @@ fn caixa(conn: &Connection) -> rusqlite::Result<Vec<Linha>> {
     }
     conn.prepare(
         "SELECT c.content_hash, c.nome, c.canal, c.tipo,
-                substr(coalesce(o.data, c.chegou_em), 1, 10)
+                substr(coalesce((SELECT min(coalesce(o.local_mtime, o.gmail_date)) FROM origem o
+                                 WHERE o.content_hash = c.content_hash), c.chegou_em), 1, 10)
          FROM caixa_entrada c
-         LEFT JOIN (SELECT content_hash, min(coalesce(local_mtime, gmail_date)) AS data
-                    FROM origem WHERE content_hash IS NOT NULL GROUP BY content_hash) o
-                ON o.content_hash = c.content_hash
          WHERE c.situacao = 'aberta' AND c.estado <> 'processando'
          ORDER BY c.chegou_em, c.content_hash",
     )?

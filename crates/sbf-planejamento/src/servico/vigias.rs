@@ -1039,26 +1039,26 @@ pub(super) fn luzes(
         .collect()
 }
 
-/// O pré-teste, sobre o histórico, dos vigias mais novos do compromisso (o conjunto deles).
-pub(super) fn pre_teste(
+/// O pré-teste, sobre o histórico, dos vigias mais novos de cada compromisso (o conjunto
+/// deles), na ordem pedida.
+pub(super) fn pre_testes(
     s: &PlanejamentoSqlite,
-    recorrente: &str,
+    recorrentes: &[String],
     hoje: Data,
-) -> Resultado<PreTeste> {
+) -> Resultado<Vec<PreTeste>> {
     let e = montar(s, hoje)?;
-    let vigias = e
-        .vigias
+    Ok(recorrentes
         .iter()
-        .filter(|v| v.recorrente == recorrente)
-        .max_by_key(|v| v.desde)
-        .map_or(&[][..], |v| &v.vigias);
-    Ok(pre_testar(
-        recorrente,
-        vigias,
-        &e.vigias,
-        &e.historico,
-        &e.movimentos,
-    ))
+        .map(|recorrente| {
+            let vigias = e
+                .vigias
+                .iter()
+                .filter(|v| v.recorrente == *recorrente)
+                .max_by_key(|v| v.desde)
+                .map_or(&[][..], |v| &v.vigias);
+            pre_testar(recorrente, vigias, &e.vigias, &e.historico, &e.movimentos)
+        })
+        .collect())
 }
 
 /// Cria, como rascunho, o vigia do banco de cada compromisso que nunca teve vigia e já tem

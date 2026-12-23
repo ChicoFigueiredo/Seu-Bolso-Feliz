@@ -209,10 +209,11 @@ fn texto_dos_rascunhos(s: &mut PlanejamentoSqlite, hoje: Data) -> Result<String,
     let nomes = nomes(s)?;
     let mut linhas = String::new();
     let mut certeiros = 0;
-    for n in &novos {
-        let teste = s
-            .pre_teste_do_compromisso(&n.recorrente, hoje)
-            .map_err(|e| e.to_string())?;
+    let recorrentes: Vec<String> = novos.iter().map(|n| n.recorrente.clone()).collect();
+    let testes = s
+        .pre_testes_dos_compromissos(&recorrentes, hoje)
+        .map_err(|e| e.to_string())?;
+    for (n, teste) in novos.iter().zip(testes) {
         certeiros += usize::from(teste.certeiro());
         linhas += &format!(
             "  {}: achou {} de {} meses, {} empate(s){}\n",
