@@ -105,6 +105,9 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
    banco e abre `Divergencia`.
 9. **Vigia em rascunho** nunca age. Gera uma pergunta só, com o pré-teste, e só se o compromisso
    tem ocorrência no ciclo atual.
+   A faixa do rascunho tem folga de 10% (R$ 5 no mínimo, embaixo só até metade do menor valor).
+   No pré-teste, um mês cujos candidatos são todos do próprio compromisso é acerto (regra 6), não
+   empate.
 10. **O que foi desfeito não volta.** O par ocorrência e movimento (ou documento) desfeito ou
     recusado fica gravado e é ignorado.
 11. **Sem dono:** documento financeiro que nenhum vigia reivindicou, ou sem padrão vindo de canal
@@ -114,8 +117,9 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
     um dia e há um só movimento assim, o documento é a prova daquele movimento. Se o movimento já
     está conciliado, vincula à ocorrência dele; se não, acompanha o movimento quando ele achar dono.
 14. **IOF de compra internacional é o mesmo pagamento.** A linha do IOF (de 3,0% a 4,5% da compra,
-    mesma conta) tem a descrição da compra no mesmo dia, ou diz "IOF de compra internacional" no dia
-    da compra ou no seguinte. Só se casa o par sem outra leitura. A faixa compara a soma; o IOF não é
+    mesma conta) tem a descrição da compra no mesmo dia, ou diz "IOF de compra internacional" até 4
+    dias depois, e fica com a compra mais próxima cuja razão fecha. Só se casa o par sem outra leitura.
+    A faixa compara a soma; o IOF não é
     candidato, empate nem Sem dono; acompanha a compra na conciliação (mesmo chegando depois) e sai
     com ela quando desfeita.
 

@@ -1206,12 +1206,24 @@ fn e_iof_de_compra(m: &MovimentoDoExtrato) -> bool {
     contem_palavras(&m.descricao, "iof de compra internacional")
 }
 
+/// Até quantos dias depois da compra a linha genérica de IOF ainda é dela.
+const DIAS_DO_IOF: i64 = 4;
+
+fn na_razao_do_iof(iof: i64, compra: i64) -> bool {
+    let (iof, compra) = (iof.abs(), compra.abs());
+    iof < compra
+        && iof * 1000 >= compra * 30 - FOLGA_DO_IOF * 1000
+        && iof * 1000 <= compra * 45 + FOLGA_DO_IOF * 1000
+}
+
 /// Os pares (compra, IOF dela) do extrato, por índice: mesma conta e, ou a mesma descrição no
-/// mesmo dia (cartão), ou "IOF de compra internacional" no dia ou no seguinte. Só o par sem
-/// outra leitura: um IOF para uma compra, uma compra para um IOF.
+/// mesmo dia (cartão), ou "IOF de compra internacional" até 4 dias depois, com a compra mais
+/// próxima cuja razão fecha. Só o par sem outra leitura: um IOF para uma compra, uma compra
+/// para um IOF; quem tem duas leituras na compra mais próxima não procura mais longe.
 pub(crate) fn pares_de_iof(movimentos: &[MovimentoDoExtrato]) -> BTreeMap<usize, usize> {
     let descricoes: Vec<Vec<String>> = movimentos.iter().map(|m| palavras(&m.descricao)).collect();
     let explicito: Vec<bool> = movimentos.iter().map(e_iof_de_compra).collect();
+    let tem_iof = |i: usize| descricoes[i].iter().any(|p| p == "iof");
     let mut do_dia: HashMap<(&str, Data), Vec<usize>> = HashMap::new();
     for (i, m) in movimentos.iter().enumerate() {
         if m.valor.0 < 0 {
@@ -1221,42 +1233,48 @@ pub(crate) fn pares_de_iof(movimentos: &[MovimentoDoExtrato]) -> BTreeMap<usize,
                 .push(i);
         }
     }
-    let mut pares: Vec<(usize, usize)> = Vec::new();
-    for (i, iof) in movimentos.iter().enumerate() {
-        let tem_iof = descricoes[i].iter().any(|p| p == "iof");
-        if iof.valor.0 >= 0 || (!explicito[i] && (tem_iof || iof.tipo != "compra")) {
-            continue;
-        }
-        let taxa = iof.valor.0.abs();
-        let dias: &[i64] = if explicito[i] { &[0, -1] } else { &[0] };
-        for &d in dias {
-            let chave = (iof.conta_do_extrato.as_str(), iof.data.somar_dias(d));
+    let iofs: Vec<usize> = (0..movimentos.len())
+        .filter(|&i| {
+            let m = &movimentos[i];
+            m.valor.0 < 0 && (explicito[i] || (!tem_iof(i) && m.tipo == "compra"))
+        })
+        .collect();
+    let mut pares: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut resolvidos: HashSet<usize> = HashSet::new();
+    for dias in 0..=DIAS_DO_IOF {
+        let mut leituras: Vec<(usize, usize)> = Vec::new();
+        for &i in iofs.iter().filter(|i| !resolvidos.contains(i)) {
+            if dias > 0 && !explicito[i] {
+                continue;
+            }
+            let iof = &movimentos[i];
+            let chave = (iof.conta_do_extrato.as_str(), iof.data.somar_dias(-dias));
             for &p in do_dia.get(&chave).into_iter().flatten() {
-                let compra = movimentos[p].valor.0.abs();
-                let na_razao = taxa < compra
-                    && taxa * 1000 >= (compra * 30) - FOLGA_DO_IOF * 1000
-                    && taxa * 1000 <= (compra * 45) + FOLGA_DO_IOF * 1000;
                 let mesma = movimentos[p].tipo == "compra" && descricoes[p] == descricoes[i];
-                let e_compra = !descricoes[p].iter().any(|x| x == "iof");
-                if p != i && na_razao && e_compra && (explicito[i] || mesma) {
-                    pares.push((p, i));
+                if p != i
+                    && !tem_iof(p)
+                    && !pares.contains_key(&p)
+                    && (explicito[i] || mesma)
+                    && na_razao_do_iof(iof.valor.0, movimentos[p].valor.0)
+                {
+                    leituras.push((p, i));
                 }
             }
         }
-    }
-    let unico = |lado: fn(&(usize, usize)) -> usize| {
-        let mut n: HashMap<usize, usize> = HashMap::new();
-        for par in &pares {
-            *n.entry(lado(par)).or_default() += 1;
+        let mut das_compras: HashMap<usize, usize> = HashMap::new();
+        let mut dos_iofs: HashMap<usize, usize> = HashMap::new();
+        for &(p, i) in &leituras {
+            *das_compras.entry(p).or_default() += 1;
+            *dos_iofs.entry(i).or_default() += 1;
         }
-        n
-    };
-    let (das_compras, dos_iofs) = (unico(|p| p.0), unico(|p| p.1));
+        for (p, i) in leituras {
+            resolvidos.insert(i);
+            if das_compras[&p] == 1 && dos_iofs[&i] == 1 {
+                pares.insert(p, i);
+            }
+        }
+    }
     pares
-        .iter()
-        .filter(|(p, i)| das_compras[p] == 1 && dos_iofs[i] == 1)
-        .copied()
-        .collect()
 }
 
 /// O extrato com o IOF dentro da compra.
@@ -1829,6 +1847,10 @@ pub fn pre_testar(
         .iter()
         .filter(|p| p.ocorrencia.recorrente == recorrente)
         .filter(|p| !ids_de_iof.contains(p.movimento.as_str()))
+        .filter(|p| {
+            let m = movimentos.iter().find(|m| m.movimento == p.movimento);
+            !m.is_some_and(e_iof_de_compra)
+        })
         .collect();
     dele.sort_by_key(|p| (p.vencimento, &p.movimento));
     let mut por_mes: Vec<(Competencia, Vec<&Paga>)> = Vec::new();
@@ -1884,8 +1906,12 @@ pub fn pre_testar(
             .map(|(_, m)| m)
             .collect();
         teste.meses += 1;
+        // Vários débitos do próprio mês são o pagamento em partes (regra 6), não um empate.
+        let todos_do_mes = candidatos
+            .iter()
+            .all(|m| pagas.iter().any(|p| p.movimento == m.movimento));
         match candidatos.as_slice() {
-            [m] if pagas.iter().any(|p| p.movimento == m.movimento) => teste.achados += 1,
+            [_, ..] if todos_do_mes => teste.achados += 1,
             [_, _, ..] => teste.empates += 1,
             _ => teste.faltaram.push(competencia),
         }
@@ -2030,6 +2056,23 @@ fn agrupar<'a>(provados: Vec<Provado<'a>>) -> BTreeMap<Identidade, Vec<Provado<'
     grupos
 }
 
+/// Descrição de IOF, ou a mesma descrição de outro pagamento do dia valendo a razão do IOF
+/// dele, no extrato ou no que foi conciliado (que pode estar noutra moeda que a do extrato).
+fn cara_de_iof(
+    paga: &Paga,
+    m: &MovimentoDoExtrato,
+    outros: &[(&Paga, &MovimentoDoExtrato)],
+) -> bool {
+    let descricao = palavras(&m.descricao);
+    descricao.iter().any(|p| p == "iof")
+        || outros.iter().any(|(p, o)| {
+            o.data == m.data
+                && (na_razao_do_iof(m.valor.0, o.valor.0)
+                    || na_razao_do_iof(paga.valor.0, p.valor.0))
+                && palavras(&o.descricao) == descricao
+        })
+}
+
 /// Os rascunhos de vigia do banco de um compromisso, das conciliações passadas dele: um por
 /// quem recebeu em 2 meses ou mais (ou o único, com 2 pagamentos), com a faixa de 10% ou R$ 5
 /// de folga, o que for maior. `historico` é de um compromisso só.
@@ -2037,6 +2080,10 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
     let iofs: HashMap<usize, usize> = pares_de_iof(movimentos).into_iter().collect();
     let sao_iof: HashSet<usize> = iofs.values().copied().collect();
     let excluidos = tipos_excluidos();
+    let do_compromisso: Vec<(&Paga, &MovimentoDoExtrato)> = historico
+        .iter()
+        .filter_map(|p| Some((p, movimentos.iter().find(|m| m.movimento == p.movimento)?)))
+        .collect();
     let mut vistos = HashSet::new();
     let provados: Vec<Provado<'_>> = historico
         .iter()
@@ -2044,9 +2091,9 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
             let n = movimentos
                 .iter()
                 .position(|m| m.movimento == paga.movimento)?;
-            // IOF sem par também não diz quem recebeu; o que o vigia nunca vê não vira um.
+            // IOF, com par ou sem, não diz quem recebeu; o que o vigia nunca vê não vira um.
             let fora = sao_iof.contains(&n)
-                || e_iof_de_compra(&movimentos[n])
+                || cara_de_iof(paga, &movimentos[n], &do_compromisso)
                 || excluidos.contains(&movimentos[n].tipo);
             if fora || !vistos.insert(n) {
                 return None;
@@ -2087,9 +2134,10 @@ fn rascunho(identidade: Identidade, pagos: &[Provado<'_>]) -> Option<Vigia> {
     .then(|| conta.clone());
     let menor = pagos.iter().map(|p| p.valor).min()?;
     let maior = pagos.iter().map(|p| p.valor).max()?;
+    // 10% ou R$ 5; embaixo, os R$ 5 só até metade do valor, para a faixa não nascer em zero.
     let folga = |v: i64| (v / 10).max(500);
     let faixa = Faixa {
-        de: Centavos((menor - folga(menor)).max(0)),
+        de: Centavos(menor - (menor / 10).max(500.min(menor / 2))),
         ate: Centavos(maior + folga(maior)),
     };
     let id = format!(

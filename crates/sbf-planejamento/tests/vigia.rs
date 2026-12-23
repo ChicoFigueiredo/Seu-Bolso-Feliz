@@ -1219,3 +1219,79 @@ fn iof_sem_par_e_pagamento_de_fatura_nao_viram_rascunho() {
     }
     assert!(rascunhos_do_historico(&historico, &movimentos).is_empty());
 }
+
+#[test]
+fn o_iof_generico_vale_ate_quatro_dias_e_fica_com_a_compra_mais_proxima() {
+    let juntos = |compras: &[(&str, u8)], dia: u8| {
+        let mut e = caso_da_luz();
+        e.movimentos = compras
+            .iter()
+            // "b" é menor: cabe na razão do IOF e fica fora da faixa do vigia.
+            .map(|(id, dia)| {
+                let valor = if *id == "b" { 8_000 } else { 10_000 };
+                cartao(id, *dia, valor, "ENERGIA EXEMPLO")
+            })
+            .collect();
+        e.movimentos
+            .push(cartao("iof", dia, 350, "IOF de compra internacional"));
+        conciliar_acoes(&avaliar(&e))
+            .into_iter()
+            .filter(|a| a.1 == "iof")
+            .count()
+    };
+    assert_eq!(juntos(&[("a", 6)], 10), 1);
+    assert_eq!(juntos(&[("a", 5)], 10), 0, "cinco dias é longe");
+    // A mais próxima leva; duas no mesmo dia mais próximo não se decidem.
+    assert_eq!(juntos(&[("a", 10), ("b", 6)], 10), 1);
+    assert_eq!(juntos(&[("a", 9), ("b", 9), ("c", 6)], 10), 0);
+}
+
+#[test]
+fn faixa_do_rascunho_de_valor_pequeno_nao_nasce_em_zero() {
+    let (historico, movimentos) = pagas(&[(9, 600), (10, 600)]);
+    let r = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    assert_eq!(r.faixa, faixa(300, 1_100));
+}
+
+#[test]
+fn linha_com_cara_de_iof_nao_entra_na_faixa_nem_sem_par() {
+    let (mut historico, mut movimentos) = pagas(&[(9, 10_000), (10, 10_000)]);
+    // Duas linhas de 3,5% no mesmo dia: não há como casar, e nenhuma é pagamento.
+    for n in 0..2 {
+        let mut iof = movimentos[1].clone();
+        iof.movimento = format!("iof{n}");
+        iof.valor = Centavos(-350);
+        historico.push(Paga {
+            movimento: iof.movimento.clone(),
+            valor: Centavos(350),
+            ..historico[1].clone()
+        });
+        movimentos.push(iof);
+    }
+    let r = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    assert_eq!(r.faixa, faixa(9_000, 11_000));
+
+    // A compra em moeda estrangeira no extrato: a razão aparece no que foi conciliado.
+    for m in &mut movimentos {
+        if m.valor.0 == -10_000 {
+            m.valor = Centavos(-2_000);
+        }
+    }
+    let r = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    assert_eq!(r.faixa, faixa(9_000, 11_000));
+}
+
+#[test]
+fn pre_teste_de_pagamento_em_partes_nao_e_empate() {
+    let (mut historico, mut movimentos) = pagas(&[(9, 2_000), (10, 2_000)]);
+    let mut parte = movimentos[1].clone();
+    parte.movimento = "parte".into();
+    movimentos.push(parte);
+    historico.push(Paga {
+        movimento: "parte".into(),
+        ..historico[1].clone()
+    });
+    let vigias = rascunhos_do_historico(&historico, &movimentos);
+    let teste = pre_testar("diarista", &vigias, &[], &historico, &movimentos);
+    assert!(teste.certeiro(), "{teste:?}");
+}
