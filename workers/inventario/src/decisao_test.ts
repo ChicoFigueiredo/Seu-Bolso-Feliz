@@ -10,7 +10,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { abrirBanco, aplicarSchema } from "./banco";
 import { gravar, type Alvo, type Resultado } from "./e3-extrair";
-import { prepararFatura, prepararGravacao } from "./gravar-pluggy";
 
 const pastas: string[] = [];
 afterEach(() => {
@@ -142,128 +141,9 @@ describe("e3-extrair: gravar", () => {
   });
 });
 
-function registro(db: Database, ref: string, decididoPor: string | null, descricao: string): void {
-  db.query(
-    `INSERT INTO registro (external_ref, fonte_id, tipo, data, data_tipo, valor_centavos,
-       descricao_original, supplier_name_raw, categoria_provavel, extraido_por, estado
-       ${decididoPor !== null ? ", decidido_por" : ""})
-     VALUES (?, 'conexao:pluggy', 'debito', '2026-01-10', 'pagamento', -5000, ?, 'Mercado Fictício',
-       'categoria-original', 'pluggy-sync', 'extraido' ${decididoPor !== null ? ", ?" : ""})`,
-  ).run(ref, descricao, ...(decididoPor !== null ? [decididoPor] : []));
-}
-
-describe("e3-pluggy (script)", () => {
-  it("não reclassifica registro do usuário; reclassifica o resto", () => {
-    const pasta = pastaTemp();
-    const db = banco(pasta, true);
-    registro(db, "pluggy:a", "usuario", "PAGAMENTO DE FATURA");
-    registro(db, "pluggy:b", "pluggy-sync", "PAGAMENTO DE FATURA");
-    db.close();
-    rodar("e3-pluggy.ts", pasta);
-    const d = banco2(pasta);
-    const tipo = (ref: string) =>
-      (d.query("SELECT tipo FROM registro WHERE external_ref = ?").get(ref) as { tipo: string })
-        .tipo;
-    expect(tipo("pluggy:a")).toBe("debito");
-    expect(tipo("pluggy:b")).toBe("pagamento_fatura");
-  });
-
-  it("banco sem decidido_por: reclassifica como antes", () => {
-    const pasta = pastaTemp();
-    const db = banco(pasta, false);
-    registro(db, "pluggy:a", null, "PAGAMENTO DE FATURA");
-    db.close();
-    rodar("e3-pluggy.ts", pasta);
-    const d = banco2(pasta);
-    expect((d.query("SELECT tipo FROM registro").get() as { tipo: string }).tipo).toBe(
-      "pagamento_fatura",
-    );
-  });
-});
-
 function banco2(pasta: string): Database {
   return abrirBanco(join(pasta, "inventario.sqlite"));
 }
-
-describe("reimportação do Pluggy", () => {
-  const params = (ref: string) =>
-    [
-      ref,
-      "debito",
-      "2026-02-01",
-      "pagamento",
-      "2026-02",
-      -7000,
-      "desc",
-      "Mercado",
-      "nova-categoria",
-      "conta",
-      "aprovado",
-      "mov-1",
-    ] as const;
-
-  it("importar-pluggy: estado e categoria do usuário ficam; movimentação atualiza", () => {
-    const db = banco(pastaTemp(), true);
-    registro(db, "pluggy:a", "usuario", "x");
-    registro(db, "pluggy:b", "pluggy-sync", "x");
-    const q = prepararGravacao(db);
-    q.run(...params("pluggy:a"));
-    q.run(...params("pluggy:b"));
-    const ler = (ref: string) =>
-      db
-        .query(
-          "SELECT estado, categoria_provavel, movimentacao_id FROM registro WHERE external_ref = ?",
-        )
-        .get(ref) as { estado: string; categoria_provavel: string; movimentacao_id: string };
-    expect(ler("pluggy:a")).toEqual({
-      estado: "extraido",
-      categoria_provavel: "categoria-original",
-      movimentacao_id: "mov-1",
-    });
-    expect(ler("pluggy:b").categoria_provavel).toBe("nova-categoria");
-    expect(ler("pluggy:b").estado).toBe("aprovado");
-  });
-
-  it("importar-pluggy num banco sem decidido_por atualiza como antes", () => {
-    const db = banco(pastaTemp(), false);
-    registro(db, "pluggy:b", null, "x");
-    prepararGravacao(db).run(...params("pluggy:b"));
-    const r = db.query("SELECT categoria_provavel FROM registro").get() as {
-      categoria_provavel: string;
-    };
-    expect(r.categoria_provavel).toBe("nova-categoria");
-  });
-
-  it("fatura: registro do usuário não é sobrescrito; os outros são", () => {
-    const db = banco(pastaTemp(), true);
-    for (const [ref, por] of [
-      ["pluggy:fat_a", "usuario"],
-      ["pluggy:fat_b", "pluggy-bruto"],
-    ] as const) {
-      registro(db, ref, por, "fatura");
-    }
-    const q = prepararFatura(db);
-    for (const ref of ["pluggy:fat_a", "pluggy:fat_b"])
-      q.run(ref, "2026-02-10", "2026-02", -99900, "fatura", "conta");
-    const v = (ref: string) =>
-      (
-        db.query("SELECT valor_centavos FROM registro WHERE external_ref = ?").get(ref) as {
-          valor_centavos: number;
-        }
-      ).valor_centavos;
-    expect(v("pluggy:fat_a")).toBe(-5000);
-    expect(v("pluggy:fat_b")).toBe(-99900);
-  });
-
-  it("fatura num banco sem decidido_por atualiza como antes", () => {
-    const db = banco(pastaTemp(), false);
-    registro(db, "pluggy:fat_b", null, "fatura");
-    prepararFatura(db).run("pluggy:fat_b", "2026-02-10", "2026-02", -99900, "fatura", "conta");
-    expect((db.query("SELECT valor_centavos v FROM registro").get() as { v: number }).v).toBe(
-      -99900,
-    );
-  });
-});
 
 describe("e3-campos-ocr (script)", () => {
   it("só preenche o vazio: valor e fornecedor corrigidos pelo usuário ficam", () => {

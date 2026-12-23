@@ -70,7 +70,9 @@ worker segue estas regras; cada uma custou uma falha real.
 - **Retomada por idempotência:** toda origem tem `origin_key` única; reexecutar
   pula o que já viu. Falha transitória vai para a tabela `refazer`, não se perde
   quando o cursor avança.
-- **Ordem da E3:** `e3-triar`, `e3-pluggy`, `e3-extrair` (pdftotext), `e3-ocr`
+- **Pluggy:** não é mais script daqui. `sbf pluggy coletar` (crate `sbf-pluggy`, e
+  o worker sozinho) grava e classifica numa passada só.
+- **Ordem da E3:** `e3-triar`, `e3-extrair` (pdftotext), `e3-ocr`
   (tesseract nas imagens que a triagem marcou "precisa de OCR"), depois
   `e3-triar --duvidas-com-texto`, `e3-campos-ocr` (data, valor e fornecedor do
   texto do OCR; sem data no texto, a do nome IMG-AAAAMMDD), `reparar-acervo` e

@@ -59,7 +59,7 @@ export function aplicarSchema(db: Database): void {
   // O tipo que o registro tinha antes da E3 reclassificar (compra, debito…),
   // para uma regra nova poder recalcular a partir dele.
   garantirColuna(db, "registro", "tipo_original", "TEXT");
-  // Do bruto da Pluggy (coletar-pluggy-bruto): quem recebeu/pagou, data
+  // Do bruto da Pluggy (crate sbf-pluggy): quem recebeu/pagou, data
   // original da compra no cartão, CNPJ do estabelecimento e a fatura.
   for (const coluna of [
     "contraparte",
