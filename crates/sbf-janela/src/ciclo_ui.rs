@@ -21,6 +21,7 @@ use crate::controle::{self, AcaoDoControle};
 use crate::controle_ui::{self, AbaLateral, EstadoDoControle, PedidoDoControle};
 use crate::navegacao::Pedido;
 use crate::tema::{self, Paleta};
+use crate::vigia_edicao::FormularioDoVigia;
 
 /// Abaixo disto o painel Prova deixa de ser coluna e passa a flutuar.
 const LARGURA_DUAS_COLUNAS: f32 = 880.0;
@@ -40,6 +41,11 @@ pub struct EstadoDoCiclo {
     pub vigia_disponivel: bool,
     /// Em tela estreita, o painel Prova está aberto.
     pub prova_aberta: bool,
+    /// O vigia em edição na Prova.
+    pub edicao: Option<FormularioDoVigia>,
+    /// Pediram para ajustar o vigia deste compromisso: a Prova abre a edição assim que
+    /// tiver os dados dele.
+    pub ajustar_vigia: Option<String>,
     /// As setas mexeram na seleção: role até ela.
     pub(crate) rolar_para_selecao: bool,
 }

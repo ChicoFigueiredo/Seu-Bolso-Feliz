@@ -15,10 +15,11 @@ use egui::{
 };
 use sbf_inventario::consulta::Consulta;
 use sbf_planejamento::{
-    Alteracao, AlvoDoDocumento, Assinatura, Autor, Competencia, Composicao, Conciliacao, Controle,
-    Data, DocumentoVinculado, EntradaDoHistorico, ErroDoPlanejamento, EstadoDaProposta, Excecao,
-    Filtro, Grupo, IdOcorrencia, MovimentoCandidato, Natureza, Ocorrencia, Pergunta, Planejamento,
-    Prazo, Proposta, Recorrente, Simulacao, Vigia, vigentes,
+    Alteracao, AlvoDoDocumento, Assinatura, Autor, Competencia, Composicao, Conciliacao,
+    ContaDoPlanejamento, Controle, Data, DocumentoVinculado, EntradaDoHistorico,
+    ErroDoPlanejamento, EstadoDaProposta, Excecao, Filtro, Grupo, IdOcorrencia, MovimentoCandidato,
+    Natureza, Ocorrencia, Paga, Pergunta, Planejamento, Prazo, Procura, Proposta, Recorrente,
+    Simulacao, Vigia, rascunhos_do_historico, vigentes,
 };
 
 use crate::ciclo::Luz;
@@ -104,6 +105,8 @@ pub enum PedidoDoControle {
     ColetarAgora,
     /// Abre as perguntas dos vigias.
     Decidir,
+    /// Grava o vigia editado na Prova, com Desfazer.
+    SalvarVigia(Box<Alteracao>),
     AjustarVigia {
         recorrente: String,
     },
@@ -207,6 +210,10 @@ pub(crate) struct DadosDoDetalhe {
     composicao: Option<Composicao>,
     /// Os vigias que valem na competência da ocorrência.
     pub(crate) vigias: Vec<Vigia>,
+    /// Sem vigia do banco: o que o histórico sugere.
+    pub(crate) vigia_sugerido: Option<Vigia>,
+    /// As contas do planejamento (a frase do vigia diz em qual procura).
+    pub(crate) contas: Vec<ContaDoPlanejamento>,
     /// Os documentos ligados só a esta ocorrência.
     pub(crate) docs_da_ocorrencia: Vec<DocumentoVinculado>,
     /// Os ligados ao compromisso inteiro.
@@ -706,6 +713,15 @@ fn carregar_detalhe(
     let assinatura = plan.assinatura(id).ok().flatten();
     let listas = plan.vigias(id).unwrap_or_default();
     let vigias = vigentes(&listas, id, ocorrencia.competencia).to_vec();
+    let vigia_sugerido = if vigias
+        .iter()
+        .any(|v| matches!(v.procura, Procura::Banco { .. }))
+    {
+        None
+    } else {
+        sugerir_vigia(plan, ocorrencia, hoje)
+    };
+    let contas = plan.contas().unwrap_or_default();
     let anteriores = plan
         .proximas(id, ocorrencia.competencia.somar_meses(-5), 5, hoje)
         .unwrap_or_default()
@@ -723,6 +739,8 @@ fn carregar_detalhe(
     Ok(DadosDoDetalhe {
         assinatura,
         vigias,
+        vigia_sugerido,
+        contas,
         anteriores,
         sugestao,
         candidatos,
@@ -736,6 +754,38 @@ fn carregar_detalhe(
         docs_da_ocorrencia,
         docs_do_compromisso,
     })
+}
+
+/// O rascunho de vigia que os pagamentos provados dos últimos meses sustentam.
+fn sugerir_vigia(plan: &dyn Planejamento, ocorrencia: &IdOcorrencia, hoje: Data) -> Option<Vigia> {
+    let passadas = plan
+        .proximas(
+            &ocorrencia.recorrente,
+            ocorrencia.competencia.somar_meses(-12),
+            12,
+            hoje,
+        )
+        .ok()?;
+    let mut historico = Vec::new();
+    let mut movimentos = Vec::new();
+    for o in passadas {
+        for c in plan.conciliacoes_da_ocorrencia(&o.id).unwrap_or_default() {
+            let Some(m) = c.movimento.filter(|_| c.conciliacao.confirmada) else {
+                continue;
+            };
+            historico.push(Paga {
+                ocorrencia: o.id.clone(),
+                vencimento: o.vencimento,
+                movimento: m.movimento.clone(),
+                valor: c.conciliacao.valor,
+                data: c.conciliacao.data,
+            });
+            movimentos.push(m);
+        }
+    }
+    rascunhos_do_historico(&historico, &movimentos)
+        .into_iter()
+        .next()
 }
 
 /// O erro como o usuário lê. `VersaoVelha` vira o aviso pedido pela spec.

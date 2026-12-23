@@ -2428,8 +2428,22 @@ impl Janela {
                     Err(e) => controle.mensagem = Some((mensagem_de_erro(&e), true)),
                 }
             }
-            // Só chegam com o botão ligado pela integração.
-            P::Decidir | P::AjustarVigia { .. } => {
+            P::SalvarVigia(alteracao) => match plan.aplicar(*alteracao, Autor::Usuario) {
+                Ok(recibo) => {
+                    controle.recarregar();
+                    controle.ciclo.edicao = None;
+                    controle.desfazivel = vec![recibo.alteracao_id];
+                    controle.mensagem =
+                        Some(("Vigia salvo. Vale deste ciclo em diante.".to_owned(), false));
+                }
+                Err(e) => controle.mensagem = Some((mensagem_de_erro(&e), true)),
+            },
+            P::AjustarVigia { recorrente } => {
+                controle.ciclo.ajustar_vigia = Some(recorrente);
+                controle.ciclo.prova_aberta = true;
+            }
+            // Só chega com o botão ligado pela integração.
+            P::Decidir => {
                 controle.mensagem = Some(("Isto ainda não está ligado.".to_owned(), true));
             }
             P::FecharDialogo => controle.dialogo = None,

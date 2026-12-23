@@ -81,5 +81,6 @@ pub use dock::PainelDoDock;
 pub use janela::{Janela, Ligacoes};
 pub use moldura::{EstadoDaBarra, MolduraProvisoria};
 pub use navegacao::{Destino, Navegacao, Pedido};
+pub mod vigia_edicao;
 pub use previa::Previas;
 pub use ronda::{ResumoDaRonda, RondaDosVigias, RondaFicticia};

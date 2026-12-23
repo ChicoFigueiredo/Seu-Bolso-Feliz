@@ -5,7 +5,7 @@ use egui::{
     Align2, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, pos2,
     vec2,
 };
-use sbf_planejamento::{Data, EstadoDoVigia, Procura, TipoDeDocumento, Vigia};
+use sbf_planejamento::{ContaDoPlanejamento, Data, EstadoDoVigia, Procura, TipoDeDocumento, Vigia};
 
 use crate::ciclo::{self, Fluxo, LinhaDoCiclo, Luz};
 use crate::ciclo_ui::{botao_primario, botao_secundario, com_alfa, luz, nome_da_luz};
@@ -13,6 +13,7 @@ use crate::controle::{self, AcaoDoControle};
 use crate::controle_ui::{self, DadosDoDetalhe, EstadoDoControle, PedidoDoControle};
 use crate::navegacao::Pedido;
 use crate::tema::{self, Paleta};
+use crate::vigia_edicao::{FormularioDoVigia, TipoDeQuem};
 
 /// O documento de papel da Prova.
 struct Papel {
@@ -111,10 +112,12 @@ fn conteudo(
     }
     ui.add_space(14.0);
 
+    abrir_edicao_pedida(estado, &l, &o);
     let Some(dados) = estado.dados_do_detalhe() else {
         return;
     };
     let fornecedor = o.fornecedor.clone().unwrap_or_else(|| l.nome.clone());
+    let contas = dados.contas.clone();
     let (titulo_banco, texto_banco) = banco(&l, &o, dados, &fornecedor, hoje);
     let sugestao = dados.sugestao.is_some() && !l.provada();
     let (titulo_doc, texto_doc, papel) = documento(&l, dados, &fornecedor);
@@ -178,6 +181,16 @@ fn conteudo(
         ui.add_space(4.0);
     }
     ui.add_space(14.0);
+    if estado
+        .ciclo
+        .edicao
+        .as_ref()
+        .is_some_and(|f| f.ocorrencia == l.id)
+        && let Some(f) = estado.ciclo.edicao.as_mut()
+    {
+        frase_do_vigia(ui, f, &contas, pedidos, &p);
+        ui.add_space(12.0);
+    }
     acoes(ui, estado, &l, pedidos, &p);
     ui.add_space(12.0);
     ui.spacing_mut().item_spacing.y = 4.0;
@@ -185,6 +198,128 @@ fn conteudo(
         .id_salt("ciclo-prova-tudo")
         .show(ui, |ui| {
             controle_ui::detalhe_ui(ui, estado, hoje, pedidos);
+        });
+}
+
+/// Abre a edição que foi pedida para o compromisso desta linha.
+fn abrir_edicao_pedida(
+    estado: &mut EstadoDoControle,
+    l: &LinhaDoCiclo,
+    o: &sbf_planejamento::Ocorrencia,
+) {
+    if estado.ciclo.ajustar_vigia.as_deref() != Some(l.id.recorrente.as_str()) {
+        return;
+    }
+    let Some(dados) = estado.dados_do_detalhe() else {
+        return;
+    };
+    if l.fluxo == Fluxo::ForaDoCaixa {
+        estado.ciclo.ajustar_vigia = None;
+        return;
+    }
+    let formulario = FormularioDoVigia::abrir(
+        l.id.clone(),
+        l.fluxo == Fluxo::Entrada,
+        &dados.vigias,
+        dados.vigia_sugerido.as_ref(),
+        o.fornecedor.as_deref().unwrap_or(&l.nome),
+        (!l.sem_valor).then_some(l.valor),
+    );
+    estado.ciclo.ajustar_vigia = None;
+    estado.ciclo.edicao = Some(formulario);
+}
+
+/// Como a conta aparece na frase: o código do planejamento e o apelido.
+fn nome_da_conta(contas: &[ContaDoPlanejamento], conta: Option<&str>) -> String {
+    let Some(conta) = conta else {
+        return "qualquer conta".to_owned();
+    };
+    contas
+        .iter()
+        .find(|c| c.conta_do_extrato.as_deref() == Some(conta))
+        .map_or_else(
+            || conta.to_owned(),
+            |c| match &c.apelido {
+                Some(a) => format!("{} {a}", c.codigo),
+                None => c.codigo.clone(),
+            },
+        )
+}
+
+/// A frase editável: "Procuro um débito para X entre R$ … e R$ … na conta …".
+fn frase_do_vigia(
+    ui: &mut Ui,
+    f: &mut FormularioDoVigia,
+    contas: &[ContaDoPlanejamento],
+    pedidos: &mut Vec<Pedido>,
+    p: &Paleta,
+) {
+    Frame::new()
+        .fill(p.superficie_2)
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(Margin::same(14))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            let palavra =
+                |ui: &mut Ui, t: &str| ui.label(RichText::new(t).size(15.0).color(p.tinta));
+            let campo = |ui: &mut Ui, t: &mut String, largura: f32, nome: &str| {
+                let r = ui.add(egui::TextEdit::singleline(t).desired_width(largura));
+                r.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::TextEdit, true, nome));
+            };
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = vec2(6.0, 8.0);
+                palavra(
+                    ui,
+                    if f.entrada {
+                        "Procuro um crédito de"
+                    } else {
+                        "Procuro um débito para"
+                    },
+                );
+                egui::ComboBox::from_id_salt("vigia-tipo")
+                    .selected_text(f.tipo.rotulo())
+                    .show_ui(ui, |ui| {
+                        for t in TipoDeQuem::TODOS {
+                            ui.selectable_value(&mut f.tipo, t, t.rotulo());
+                        }
+                    });
+                campo(ui, &mut f.quem, 170.0, "Quem o vigia procura");
+                palavra(ui, "entre R$");
+                campo(ui, &mut f.minimo, 80.0, "Valor mínimo");
+                palavra(ui, "e R$");
+                campo(ui, &mut f.maximo, 80.0, "Valor máximo");
+                palavra(ui, "em");
+                egui::ComboBox::from_id_salt("vigia-conta")
+                    .selected_text(nome_da_conta(contas, f.conta.as_deref()))
+                    .show_ui(ui, |ui| {
+                        ui.selectable_value(&mut f.conta, None, "qualquer conta");
+                        for c in contas {
+                            if let Some(conta) = &c.conta_do_extrato {
+                                let nome = nome_da_conta(contas, Some(conta));
+                                ui.selectable_value(&mut f.conta, Some(conta.clone()), nome);
+                            }
+                        }
+                    });
+            });
+            if let Some(erro) = &f.erro {
+                ui.add_space(6.0);
+                ui.label(RichText::new(erro).size(14.0).color(p.perigo));
+            }
+            ui.add_space(8.0);
+            let rotulo = if f.novo() {
+                "Criar vigia"
+            } else {
+                "Salvar vigia"
+            };
+            if botao_primario(ui, rotulo, p).clicked() {
+                match f.alteracao() {
+                    Ok(a) => {
+                        f.erro = None;
+                        pedidos.push(Pedido::Controle(PedidoDoControle::SalvarVigia(Box::new(a))));
+                    }
+                    Err(e) => f.erro = Some(e),
+                }
+            }
         });
 }
 
@@ -444,7 +579,7 @@ fn folha(ui: &mut Ui, d: &Papel, p: &Paleta) -> egui::Response {
 
 fn acoes(
     ui: &mut Ui,
-    estado: &EstadoDoControle,
+    estado: &mut EstadoDoControle,
     l: &LinhaDoCiclo,
     pedidos: &mut Vec<Pedido>,
     p: &Paleta,
@@ -492,13 +627,30 @@ fn acoes(
                 },
             );
         }
-        if estado.ciclo.vigia_disponivel && botao_secundario(ui, "Ajustar vigia", p).clicked() {
-            pedir(
-                pedidos,
-                PedidoDoControle::AjustarVigia {
-                    recorrente: l.id.recorrente.clone(),
-                },
-            );
+        let editando = estado
+            .ciclo
+            .edicao
+            .as_ref()
+            .is_some_and(|f| f.ocorrencia == l.id);
+        let rotulo = if editando {
+            "Fechar vigia"
+        } else {
+            "Ajustar vigia"
+        };
+        if estado.ciclo.vigia_disponivel
+            && l.fluxo != Fluxo::ForaDoCaixa
+            && botao_secundario(ui, rotulo, p).clicked()
+        {
+            if editando {
+                estado.ciclo.edicao = None;
+            } else {
+                pedir(
+                    pedidos,
+                    PedidoDoControle::AjustarVigia {
+                        recorrente: l.id.recorrente.clone(),
+                    },
+                );
+            }
         }
         if botao_secundario(ui, "Editar", p).clicked() {
             pedir(pedidos, PedidoDoControle::Acao(AcaoDoControle::Editar));
