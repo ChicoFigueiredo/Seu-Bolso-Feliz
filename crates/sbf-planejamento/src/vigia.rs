@@ -1202,15 +1202,16 @@ fn arbitrar(
 /// O IOF vale de 3,0% a 4,5% da compra, com esta folga de arredondamento.
 const FOLGA_DO_IOF: i64 = 2;
 
+fn e_iof_de_compra(m: &MovimentoDoExtrato) -> bool {
+    contem_palavras(&m.descricao, "iof de compra internacional")
+}
+
 /// Os pares (compra, IOF dela) do extrato, por índice: mesma conta e, ou a mesma descrição no
 /// mesmo dia (cartão), ou "IOF de compra internacional" no dia ou no seguinte. Só o par sem
 /// outra leitura: um IOF para uma compra, uma compra para um IOF.
 pub(crate) fn pares_de_iof(movimentos: &[MovimentoDoExtrato]) -> BTreeMap<usize, usize> {
     let descricoes: Vec<Vec<String>> = movimentos.iter().map(|m| palavras(&m.descricao)).collect();
-    let explicito: Vec<bool> = movimentos
-        .iter()
-        .map(|m| contem_palavras(&m.descricao, "iof de compra internacional"))
-        .collect();
+    let explicito: Vec<bool> = movimentos.iter().map(e_iof_de_compra).collect();
     let mut do_dia: HashMap<(&str, Data), Vec<usize>> = HashMap::new();
     for (i, m) in movimentos.iter().enumerate() {
         if m.valor.0 < 0 {
@@ -2035,6 +2036,7 @@ fn agrupar<'a>(provados: Vec<Provado<'a>>) -> BTreeMap<Identidade, Vec<Provado<'
 pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtrato]) -> Vec<Vigia> {
     let iofs: HashMap<usize, usize> = pares_de_iof(movimentos).into_iter().collect();
     let sao_iof: HashSet<usize> = iofs.values().copied().collect();
+    let excluidos = tipos_excluidos();
     let mut vistos = HashSet::new();
     let provados: Vec<Provado<'_>> = historico
         .iter()
@@ -2042,7 +2044,11 @@ pub fn rascunhos_do_historico(historico: &[Paga], movimentos: &[MovimentoDoExtra
             let n = movimentos
                 .iter()
                 .position(|m| m.movimento == paga.movimento)?;
-            if sao_iof.contains(&n) || !vistos.insert(n) {
+            // IOF sem par também não diz quem recebeu; o que o vigia nunca vê não vira um.
+            let fora = sao_iof.contains(&n)
+                || e_iof_de_compra(&movimentos[n])
+                || excluidos.contains(&movimentos[n].tipo);
+            if fora || !vistos.insert(n) {
                 return None;
             }
             let iof = iofs.get(&n).map_or(0, |&i| movimentos[i].valor.0.abs());

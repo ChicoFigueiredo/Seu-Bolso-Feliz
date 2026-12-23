@@ -1204,3 +1204,18 @@ fn conta_que_nenhuma_coleta_mostra_vale_a_fonte_mais_parada() {
         sbf_planejamento::LuzDaProva::Cega { dias: Some(_) }
     ));
 }
+
+#[test]
+fn iof_sem_par_e_pagamento_de_fatura_nao_viram_rascunho() {
+    let (historico, mut movimentos) = pagas(&[(9, 2_000), (10, 2_000)]);
+    for m in &mut movimentos {
+        m.contraparte = None;
+        m.descricao = "IOF de compra internacional".into();
+    }
+    assert!(rascunhos_do_historico(&historico, &movimentos).is_empty());
+    for m in &mut movimentos {
+        m.descricao = "PGTO FATURA EXEMPLO".into();
+        m.tipo = "pagamento_fatura".into();
+    }
+    assert!(rascunhos_do_historico(&historico, &movimentos).is_empty());
+}
