@@ -1,0 +1,154 @@
+//! Capturas da tela Ciclo com o ciclo fictício da demonstração.
+//!
+//! `SBF_CENA=ciclo|provada|cego|provadas|menu|seguinte SBF_TEMA=salvia-claro SBF_TAM=1440x900
+//!  SBF_CAPTURA=/caminho/x.png xvfb-run -a -s "-screen 0 2000x1200x24" \
+//!  cargo run -p sbf-janela --example captura_ciclo`
+
+#[path = "comum/png.rs"]
+mod png;
+
+use std::path::PathBuf;
+
+use bancada_casca::Casca;
+use bancada_casca::eframe;
+use bancada_casca::egui;
+use sbf_janela::ciclo::Ronda;
+use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
+use sbf_janela::{AppSbf, EstadoDaBarra, Janela};
+use sbf_planejamento::{Competencia, Data, IdOcorrencia};
+
+use crate::png::salvar_png;
+
+struct App {
+    casca: Casca<AppSbf>,
+    cena: String,
+    saida: PathBuf,
+    quadros: u32,
+    pedida: bool,
+}
+
+fn id(recorrente: &str, mes: u8) -> IdOcorrencia {
+    IdOcorrencia {
+        recorrente: recorrente.into(),
+        competencia: Competencia {
+            ano: if mes == 12 { 2026 } else { 2027 },
+            mes,
+        },
+        parcela: None,
+    }
+}
+
+impl App {
+    fn arrumar(&mut self) {
+        let mut janela = self.casca.app.janela();
+        let c = &mut janela.controle;
+        match (self.quadros, self.cena.as_str()) {
+            (2, "ciclo") => c.selecionada = Some(id("rec_internet", 12)),
+            (2, "provada") => c.selecionada = Some(id("rec_musica", 12)),
+            (2, "cego") => c.selecionada = Some(id("rec_fatura", 1)),
+            (2, "provadas") => {
+                let p = c.preferencias();
+                let mut p = p;
+                p.recolhidos = vec!["p:Essencial".into(), "p:Assinaturas".into()];
+                c.aplicar_preferencias(&p);
+            }
+            (2, "seguinte") => {
+                c.navegador.proximo();
+            }
+            _ => {}
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.casca.desenhar(ui);
+        self.quadros += 1;
+        let ctx = ui.ctx().clone();
+        ctx.request_repaint();
+        self.arrumar();
+        if self.quadros >= 16 && !self.pedida {
+            self.pedida = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        let imagem = ctx.input(|i| {
+            i.raw.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(img) = imagem {
+            let rgba: Vec<u8> = img.pixels.iter().flat_map(|c| c.to_array()).collect();
+            match salvar_png(&self.saida, img.size[0], img.size[1], &rgba) {
+                Ok(()) => eprintln!("captura salva em {}", self.saida.display()),
+                Err(e) => eprintln!("não deu para salvar a captura: {e}"),
+            }
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+}
+
+fn main() -> std::process::ExitCode {
+    let var = |n: &str, d: &str| std::env::var(n).unwrap_or_else(|_| d.to_owned());
+    let cena = var("SBF_CENA", "ciclo");
+    let tema = var("SBF_TEMA", sbf_janela::tema::TEMA_PADRAO);
+    let tam = var("SBF_TAM", "1440x900");
+    let (largura, altura) = tam
+        .split_once('x')
+        .and_then(|(l, a)| Some((l.parse::<f32>().ok()?, a.parse::<f32>().ok()?)))
+        .unwrap_or((1440.0, 900.0));
+    let saida = PathBuf::from(var("SBF_CAPTURA", &format!("ciclo-{cena}.png")));
+    let (consulta, comandos) = sbf_janela::demonstracao::nova();
+    let mut janela = Janela::nova();
+    let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
+    janela.hoje_do_ciclo = Some(hoje);
+    janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+    janela.controle.ciclo.ronda = Ronda {
+        achados: vec!["Música".into(), "Filmes".into()],
+        perguntas: 5,
+    };
+    // As capturas mostram o desenho inteiro; na demonstração os botões ficam escondidos.
+    janela.controle.ciclo.coletar_disponivel = true;
+    janela.controle.ciclo.decidir_disponivel = true;
+    janela.controle.ciclo.vigia_disponivel = true;
+    let barra = EstadoDaBarra {
+        inventario: "Modo demonstração · dados fictícios".to_owned(),
+        selo: Some("Demonstração · dados fictícios".to_owned()),
+        ..Default::default()
+    };
+    let app = AppSbf::novo(janela, Box::new(consulta), Box::new(comandos), barra);
+    let mut config = sbf_janela::config_da_casca();
+    config.tema_inicial = tema.clone();
+    let casca = match Casca::nova(app, config) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("os temas não carregaram: {e}");
+            return std::process::ExitCode::FAILURE;
+        }
+    };
+    let app = App {
+        casca,
+        cena,
+        saida,
+        quadros: 0,
+        pedida: false,
+    };
+    let opcoes = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("Seu Bolso Feliz")
+            .with_inner_size([largura, altura]),
+        ..Default::default()
+    };
+    let criar = Box::new(move |cc: &eframe::CreationContext<'_>| {
+        sbf_janela::tema::instalar_fontes(&cc.egui_ctx);
+        sbf_janela::tema::aplicar(&cc.egui_ctx, &tema);
+        Ok(Box::new(app) as Box<dyn eframe::App>)
+    });
+    match eframe::run_native("Seu Bolso Feliz", opcoes, criar) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("não deu para abrir a janela: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
