@@ -619,6 +619,14 @@ impl Janela {
         self.planejamento.is_some() && *self.navegacao.atual() == Destino::AreaFutura("controle")
     }
 
+    /// O centro dispensa o painel de detalhe: o Ciclo (tem a Prova) e o Sem dono sem linha
+    /// escolhida.
+    pub(crate) fn pagina_sem_painel(&self) -> bool {
+        self.controle_no_centro()
+            || (*self.navegacao.atual() == Destino::AreaFutura(crate::sem_dono_ui::ROTA)
+                && self.foco_da_caixa_de_entrada().is_none())
+    }
+
     /// Se uma Ação do controle vale agora; senão o motivo.
     pub fn controle_disponibilidade(
         &self,

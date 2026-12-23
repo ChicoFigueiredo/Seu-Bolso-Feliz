@@ -459,10 +459,17 @@ impl AppSbf {
             .into_iter()
             .any(|p| visivel(&p));
         let cabe = ui.available_width() >= 900.0;
-        // O Ciclo tem a sua Prova.
+        // O Ciclo tem a sua Prova. No Sem dono, só a linha escolhida abre o painel.
         let ciclo = *destino == Destino::AreaFutura(crate::lugares::ROTA_DO_CICLO);
-        let ha_foco = self.janela.borrow().foco().is_some();
-        if !cabe || !(chamados || (ha_foco && !ciclo)) {
+        let (ha_foco, sem_dono_vazio) = {
+            let j = self.janela.borrow();
+            let sem_dono = *destino == Destino::AreaFutura(crate::sem_dono_ui::ROTA);
+            (
+                j.foco().is_some(),
+                sem_dono && j.foco_da_caixa_de_entrada().is_none(),
+            )
+        };
+        if !cabe || sem_dono_vazio || !(chamados || (ha_foco && !ciclo)) {
             return;
         }
         let documento = matches!(destino, Destino::Item(_) | Destino::Area(Area::Documentos));
@@ -1208,9 +1215,10 @@ impl AppCasca for AppSbf {
             &mut borda_a_borda
         } else if local == Local::Centro
             && janela.enxuta
-            && matches!(destino, Destino::Area(a) if crate::lugares::aba_do_dinheiro(a).is_some())
+            && (matches!(destino, Destino::Area(a) if crate::lugares::aba_do_dinheiro(a).is_some())
+                || destino == Destino::AreaFutura(crate::sem_dono_ui::ROTA))
         {
-            // O Dinheiro fica na mesma coluna centrada do Ciclo.
+            // Dinheiro e Sem dono ficam na mesma coluna centrada do Ciclo.
             let coluna = crate::lugares::coluna(ui.available_rect_before_wrap());
             borda_a_borda = ui.new_child(egui::UiBuilder::new().max_rect(coluna));
             borda_a_borda.add_space(14.0);
@@ -1250,8 +1258,9 @@ impl AppCasca for AppSbf {
                 .copied()
                 .unwrap_or(false)
         };
+        // No Sem dono também: sem uma linha escolhida, Detalhe e Prévia estariam vazios.
         if self.desenhou
-            && self.janela.borrow().controle_no_centro()
+            && self.janela.borrow().pagina_sem_painel()
             && !aberto(PainelDoDock::Reconhecimento)
             && !aberto(PainelDoDock::Rita)
         {
