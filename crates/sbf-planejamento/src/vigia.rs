@@ -168,6 +168,9 @@ pub struct DocumentoAchado {
     pub competencia: Option<Competencia>,
     pub comprova_pagamento: bool,
     pub canal_filtrado: bool,
+    /// A data de origem do arquivo (a da origem mais antiga), e não a da entrada na Caixa.
+    #[serde(default)]
+    pub chegou: Option<Data>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -1003,7 +1006,16 @@ fn propor_banco(
 
 /// O dia que situa o documento.
 fn dia_do_documento(d: &DocumentoAchado, hoje: Data) -> Data {
-    d.data.or(d.vencimento).unwrap_or(hoje)
+    d.data.or(d.vencimento).or(d.chegou).unwrap_or(hoje)
+}
+
+/// Sem padrão, só PDF e imagem podem ser comprovante ou cobrança.
+fn interessa_sem_padrao(d: &DocumentoAchado) -> bool {
+    const EXTENSOES: &[&str] = &["pdf", "jpg", "jpeg", "png", "webp", "heic"];
+    !d.tipo.trim().is_empty()
+        || d.nome
+            .rsplit_once('.')
+            .is_some_and(|(_, x)| EXTENSOES.iter().any(|e| x.eq_ignore_ascii_case(e)))
 }
 
 fn propor_documentos(e: &EntradaDaRodada, lista: &[Vigiada<'_>], comprova: bool) -> Proposta {
@@ -1042,6 +1054,7 @@ fn propor_documentos(e: &EntradaDaRodada, lista: &[Vigiada<'_>], comprova: bool)
                 || tomados.contains(&i)
                 || ligados.contains(d.sha256.as_str())
                 || recusado(e, &o.id, &d.sha256)
+                || !interessa_sem_padrao(d)
             {
                 continue;
             }
@@ -1449,20 +1462,22 @@ fn sem_dono(e: &EntradaDaRodada, provas: &HashSet<String>, perguntas: &mut Vec<P
     for d in &e.documentos {
         let financeiro = d.valor.is_some() || d.vencimento.is_some() || d.comprova_pagamento;
         let interessa = if d.tipo.trim().is_empty() {
-            d.canal_filtrado
+            d.canal_filtrado && interessa_sem_padrao(d)
         } else {
             financeiro
         };
-        let antes = e
-            .inicio
-            .is_some_and(|i| d.data.is_some_and(|data| data < i));
+        // Sem data nenhuma não se sabe se é do acompanhamento: não se pergunta.
+        let fora = d
+            .data
+            .or(d.chegou)
+            .is_none_or(|data| e.inicio.is_some_and(|i| data < i));
         let reivindicado = e
             .vigias
             .iter()
             .flat_map(|v| v.vigias.iter())
             .any(|v| identidade_do_documento(v, d));
         if interessa
-            && !antes
+            && !fora
             && !reivindicado
             && !provas.contains(&d.sha256)
             && !ligados.contains(d.sha256.as_str())

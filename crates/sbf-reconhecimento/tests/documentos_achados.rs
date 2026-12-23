@@ -134,3 +134,32 @@ fn os_campos_gravados_viram_o_documento_achado_e_o_resto_entra_sem_campos() {
         ("", None, false)
     );
 }
+
+#[test]
+fn a_data_que_vale_e_a_da_origem_mais_antiga_e_nao_a_da_entrada_na_caixa() {
+    let pasta = tempfile::tempdir().unwrap();
+    let cofre = pasta.path();
+    let (antigo, sem_origem) = ("d".repeat(64), "e".repeat(64));
+    chegar(cofre, &antigo, None, Canal::Telegram);
+    chegar(cofre, &sem_origem, None, Canal::Telegram);
+    let c = Connection::open(cofre.join("inventario.sqlite")).unwrap();
+    c.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+    for (n, data) in ["2019-07-08T10:00:00.000Z", "2019-03-04T10:00:00.000Z"]
+        .iter()
+        .enumerate()
+    {
+        c.execute(
+            "INSERT INTO origem (content_hash, fonte_id, varredura_id, origin_type, origin_key,
+                                 local_mtime, filename)
+             VALUES (?1, 'f', 1, 'telegram', ?2, ?3, 'a.pdf')",
+            rusqlite::params![antigo, n.to_string(), data],
+        )
+        .unwrap();
+    }
+    let lidos = |desde| DocumentosDoCofre::novo(cofre).ler(desde).unwrap();
+    let todos = lidos(Data::nova(2019, 1, 1).unwrap());
+    let chegou = |sha: &str| todos.iter().find(|d| d.sha256 == sha).unwrap().chegou;
+    assert_eq!(chegou(&antigo), Data::nova(2019, 3, 4));
+    assert!(chegou(&sem_origem) > Data::nova(2020, 1, 1), "a da Caixa");
+    assert_eq!(lidos(Data::nova(2020, 1, 1).unwrap()).len(), 1);
+}

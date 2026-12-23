@@ -58,7 +58,7 @@ impl DocumentosDoCofre {
         }
     }
 
-    /// Os documentos chegados de `desde` em diante.
+    /// Os documentos que chegaram (pela data de origem) ou que datam de `desde` em diante.
     ///
     /// # Errors
     /// O inventário ou o catálogo não abre (sem conteúdo de documento na mensagem).
@@ -71,7 +71,7 @@ impl DocumentosDoCofre {
             .map_err(|_| "não deu para ler o inventário")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|_| "não deu para ler o inventário")?;
-        let linhas = caixa(&conn, desde).map_err(|_| "não deu para ler a Caixa de entrada")?;
+        let linhas = caixa(&conn).map_err(|_| "não deu para ler a Caixa de entrada")?;
         let mut gravados =
             sbf_regras::catalogo::campos_das_entradas(&self.cofre.join(ARQUIVO_DAS_REGRAS))
                 .map_err(|_| "não deu para ler o catálogo de regras")?;
@@ -89,6 +89,11 @@ impl DocumentosDoCofre {
                 let campos = r.map(|r| r.campos).unwrap_or_default();
                 Some(achado(l, tipo, &campos))
             })
+            .filter(|d| {
+                [d.chegou, d.data, d.vencimento]
+                    .iter()
+                    .any(|x| *x >= Some(desde))
+            })
             .collect())
     }
 }
@@ -105,9 +110,13 @@ struct Linha {
     nome: String,
     canal: String,
     tipo: Option<String>,
+    /// AAAA-MM-DD da origem mais antiga; sem origem, da entrada na Caixa.
+    chegou: String,
 }
 
-fn caixa(conn: &Connection, desde: Data) -> rusqlite::Result<Vec<Linha>> {
+/// A data que vale é a de origem do arquivo (`local_mtime`, `gmail_date`): o acervo antigo
+/// entra na Caixa muito depois de existir.
+fn caixa(conn: &Connection) -> rusqlite::Result<Vec<Linha>> {
     let existe: i64 = conn.query_row(
         "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'caixa_entrada'",
         [],
@@ -117,16 +126,22 @@ fn caixa(conn: &Connection, desde: Data) -> rusqlite::Result<Vec<Linha>> {
         return Ok(Vec::new());
     }
     conn.prepare(
-        "SELECT content_hash, nome, canal, tipo FROM caixa_entrada
-         WHERE situacao = 'aberta' AND estado <> 'processando' AND substr(chegou_em, 1, 10) >= ?1
-         ORDER BY chegou_em, content_hash",
+        "SELECT c.content_hash, c.nome, c.canal, c.tipo,
+                substr(coalesce(o.data, c.chegou_em), 1, 10)
+         FROM caixa_entrada c
+         LEFT JOIN (SELECT content_hash, min(coalesce(local_mtime, gmail_date)) AS data
+                    FROM origem WHERE content_hash IS NOT NULL GROUP BY content_hash) o
+                ON o.content_hash = c.content_hash
+         WHERE c.situacao = 'aberta' AND c.estado <> 'processando'
+         ORDER BY c.chegou_em, c.content_hash",
     )?
-    .query_map([desde.to_string()], |l| {
+    .query_map([], |l| {
         Ok(Linha {
             sha256: l.get(0)?,
             nome: l.get(1)?,
             canal: l.get(2)?,
             tipo: l.get(3)?,
+            chegou: l.get(4)?,
         })
     })?
     .collect()
@@ -200,6 +215,7 @@ fn achado(l: Linha, tipo: String, campos: &BTreeMap<String, Campo>) -> Documento
         competencia,
         comprova_pagamento: tipo == "comprovante",
         canal_filtrado: matches!(l.canal.as_str(), "gmail" | "telegram" | "arrastado"),
+        chegou: Data::de_iso(&l.chegou),
         tipo,
     }
 }

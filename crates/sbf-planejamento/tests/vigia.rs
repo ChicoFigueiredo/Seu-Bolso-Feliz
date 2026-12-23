@@ -134,6 +134,7 @@ fn documento(sha: &str, tipo: &str, valor: i64, mes: u8, dia: u8) -> DocumentoAc
         competencia: None,
         comprova_pagamento: tipo == "comprovante",
         canal_filtrado: false,
+        chegou: None,
     }
 }
 
@@ -954,4 +955,28 @@ fn comprovante_acompanha_o_movimento_que_a_rodada_concilia() {
         Acao::Vincular { ocorrencia, informar: None, .. } if *ocorrencia == id("luz", 11)
     )));
     assert!(!motivos(&r).contains(&Motivo::SemDono));
+}
+
+#[test]
+fn sem_dono_corta_pela_data_de_origem_e_ignora_o_que_nao_e_pdf_nem_imagem() {
+    let mut e = caso_da_luz();
+    e.inicio = Some(data(11, 1));
+    let foto = |sha: &str, nome: &str, chegou: Option<Data>| {
+        let mut d = documento(sha, "", 0, 11, 3);
+        d.nome = nome.into();
+        d.valor = None;
+        d.favorecido = None;
+        d.data = None;
+        d.canal_filtrado = true;
+        d.chegou = chegou;
+        d
+    };
+    e.documentos = vec![
+        foto("novo", "foto.JPG", Some(data(11, 3))),
+        foto("antigo", "foto.jpg", Some(data(10, 3))),
+        foto("sem-data", "foto.jpg", None),
+        foto("audio", "voz.ogg", Some(data(11, 3))),
+        foto("programa", "instalar.apk", Some(data(11, 3))),
+    ];
+    assert_eq!(chaves(so(&avaliar(&e), Motivo::SemDono)), ["novo"]);
 }
