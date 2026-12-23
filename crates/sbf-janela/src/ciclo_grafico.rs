@@ -1,0 +1,256 @@
+//! A linha do ciclo: o dinheiro dia a dia em degraus, a parte negativa em ouro, hoje marcado
+//! e um ponto por ocorrência, desenhados sobre a faixa da tela Ciclo.
+
+use egui::{Align2, Color32, FontId, Pos2, Rect, Sense, Stroke, Ui, pos2, vec2};
+use sbf_planejamento::{Centavos, Data, IdOcorrencia};
+
+use crate::ciclo::{self, Fluxo, LinhaDoCiclo, Luz};
+use crate::tema::{self, Paleta};
+
+/// Altura da área do traçado.
+const PLOT: f32 = 172.0;
+/// O passo entre dois pontos do mesmo dia.
+const PASSO_DO_PONTO: f32 = 15.0;
+/// A margem de cada lado, para o primeiro e o último ponto caberem.
+const BORDA: f32 = 14.0;
+
+/// O que o gráfico precisa.
+#[derive(Debug)]
+pub struct Grafico<'a> {
+    pub inicio: Data,
+    pub fim: Data,
+    pub hoje: Data,
+    pub linhas: &'a [LinhaDoCiclo],
+    /// `None`: sem saldo, ou o ciclo não contém hoje; só os pontos.
+    pub saldos: Option<&'a [Centavos]>,
+    /// A coleta mais velha do saldo, quando passa de um dia: a linha vai tracejada.
+    pub saldo_de: Option<Data>,
+    pub selecionada: Option<&'a IdOcorrencia>,
+}
+
+fn com_alfa(c: Color32, a: u8) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// Desenha e devolve o ponto clicado.
+pub fn desenhar(ui: &mut Ui, g: &Grafico<'_>) -> Option<IdOcorrencia> {
+    let p = tema::paleta(ui.ctx());
+    let largura = ui.available_width();
+    let dias = g.inicio.dias_ate(g.fim).max(1);
+    // Os pontos empilham por dia: o dia mais cheio dita a altura.
+    let dia_de = |l: &LinhaDoCiclo| g.inicio.dias_ate(l.dia).clamp(0, dias);
+    let mais_cheio = (0..=dias)
+        .map(|d| g.linhas.iter().filter(|l| dia_de(l) == d).count())
+        .max()
+        .unwrap_or(0)
+        .max(1);
+    let plot = if g.saldos.is_some() { PLOT } else { 0.0 };
+    let altura = plot + 40.0 + mais_cheio as f32 * PASSO_DO_PONTO + 6.0;
+    let (rect, _) = ui.allocate_exact_size(vec2(largura, altura), Sense::hover());
+    let x = |d: f32| rect.left() + BORDA + d * (rect.width() - 2.0 * BORDA) / dias as f32;
+    let pintor = ui.painter_at(rect.expand(2.0));
+    let texto = |pos: Pos2, ancora: Align2, t: &str, cor: Color32| {
+        pintor.text(
+            pos,
+            ancora,
+            t,
+            FontId::new(13.0, tema::familia_forte()),
+            cor,
+        )
+    };
+
+    if let Some(saldos) = g.saldos {
+        traco(ui, rect, g, saldos, &p, &x, &texto);
+    }
+
+    // Os dias no eixo.
+    let y_dias = rect.top() + plot + 16.0;
+    let marcas: i64 = if rect.width() < 560.0 { 4 } else { 8 };
+    for i in 0..=marcas {
+        let d = (i * dias + marcas / 2) / marcas;
+        let ancora = if i == 0 {
+            Align2::LEFT_CENTER
+        } else if i == marcas {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::CENTER_CENTER
+        };
+        texto(
+            pos2(x(d as f32), y_dias),
+            ancora,
+            &ciclo::dia_mes(g.inicio.somar_dias(d)),
+            p.hero_sub,
+        );
+    }
+
+    // Um ponto por ocorrência.
+    let mut clicado = None;
+    let mut no_dia = std::collections::HashMap::<i64, usize>::new();
+    let mut ordem: Vec<&LinhaDoCiclo> = g.linhas.iter().collect();
+    ordem.sort_by_key(|l| dia_de(l));
+    for l in ordem {
+        let d = dia_de(l);
+        let k = no_dia.entry(d).or_insert(0);
+        let centro = pos2(
+            x(d as f32),
+            rect.top() + plot + 36.0 + *k as f32 * PASSO_DO_PONTO,
+        );
+        *k += 1;
+        let escolhido = g.selecionada == Some(&l.id);
+        let resposta = ui.interact(
+            Rect::from_center_size(centro, vec2(16.0, PASSO_DO_PONTO)),
+            ui.id().with(("ponto", &l.id)),
+            Sense::click(),
+        );
+        resposta.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                true,
+                format!("{}, {}", l.nome, ciclo::reais(l.valor)),
+            )
+        });
+        if resposta.clicked() {
+            clicado = Some(l.id.clone());
+        }
+        let resposta = resposta.on_hover_cursor(egui::CursorIcon::PointingHand);
+        resposta.on_hover_text(format!(
+            "{}, {}, {}",
+            l.nome,
+            ciclo::reais(l.valor),
+            ciclo::dia_mes(l.dia)
+        ));
+        let raio = if escolhido { 7.0 } else { 5.0 };
+        let cheio = if l.provada() {
+            Some(p.hero_texto)
+        } else if l.informado {
+            Some(p.hero_sub)
+        } else if l.fluxo == Fluxo::Entrada && !matches!(l.banco, Luz::Cega { .. }) {
+            Some(com_alfa(p.hero_sub, 170))
+        } else {
+            None
+        };
+        if let Some(c) = cheio {
+            pintor.circle_filled(centro, raio, c);
+        }
+        let contorno = if escolhido {
+            Stroke::new(3.0, p.ouro)
+        } else {
+            Stroke::new(1.8, p.hero_texto)
+        };
+        if matches!(l.banco, Luz::Cega { .. }) {
+            circulo_tracejado(&pintor, centro, raio, contorno);
+        } else {
+            pintor.circle_stroke(centro, raio, contorno);
+        }
+    }
+    clicado
+}
+
+pub(crate) fn circulo_tracejado(
+    pintor: &egui::Painter,
+    centro: Pos2,
+    raio: f32,
+    traco: impl Into<Stroke>,
+) {
+    let pontos: Vec<Pos2> = (0..=32)
+        .map(|i| {
+            let a = i as f32 / 32.0 * std::f32::consts::TAU;
+            centro + raio * vec2(a.cos(), a.sin())
+        })
+        .collect();
+    pintor.extend(egui::Shape::dashed_line(&pontos, traco, 2.5, 2.5));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn traco(
+    ui: &Ui,
+    rect: Rect,
+    g: &Grafico<'_>,
+    saldos: &[Centavos],
+    p: &Paleta,
+    x: &dyn Fn(f32) -> f32,
+    texto: &dyn Fn(Pos2, Align2, &str, Color32) -> Rect,
+) {
+    let pintor = ui.painter_at(rect.expand(2.0));
+    let maior = saldos.iter().map(|s| s.0).max().unwrap_or(0).max(1) as f32;
+    let menor = saldos.iter().map(|s| s.0).min().unwrap_or(0) as f32;
+    // Folga para o rótulo de hoje em cima e para o zero não colar no fundo.
+    let mx = maior * 1.04;
+    let mn = menor.min(-maior * 0.06);
+    let y = |v: f32| rect.top() + 14.0 + (mx - v) / (mx - mn) * (PLOT - 14.0);
+    let zero = y(0.0).round();
+    let px = |d: usize| x(d as f32).round();
+
+    // O preenchimento, um retângulo por patamar (dias iguais juntos, sem emenda).
+    let mut de = 0;
+    while de < saldos.len() {
+        let mut ate = de + 1;
+        while ate < saldos.len() && saldos[ate] == saldos[de] {
+            ate += 1;
+        }
+        let (x0, x1) = (px(de), px(ate.min(saldos.len() - 1)));
+        let topo = y(saldos[de].0 as f32).round();
+        let cor = if saldos[de].0 < 0 {
+            p.ouro
+        } else {
+            com_alfa(p.hero_texto, 36)
+        };
+        if x1 > x0 {
+            pintor.rect_filled(Rect::from_two_pos(pos2(x0, topo), pos2(x1, zero)), 0.0, cor);
+        }
+        de = ate;
+    }
+    pintor.hline(
+        rect.x_range(),
+        zero,
+        Stroke::new(1.0, com_alfa(p.hero_texto, 100)),
+    );
+
+    let mut linha = vec![pos2(px(0), y(saldos[0].0 as f32))];
+    for (d, v) in saldos.iter().enumerate().skip(1) {
+        let anterior = y(saldos[d - 1].0 as f32);
+        linha.push(pos2(px(d), anterior));
+        linha.push(pos2(px(d), y(v.0 as f32)));
+    }
+    linha.dedup();
+    let traco = Stroke::new(2.5, p.hero_texto);
+    if g.saldo_de.is_some() {
+        pintor.extend(egui::Shape::dashed_line(&linha, traco, 7.0, 4.0));
+    } else {
+        pintor.add(egui::Shape::line(linha, traco));
+    }
+
+    // Hoje.
+    let n = usize::try_from(g.inicio.dias_ate(g.hoje))
+        .unwrap_or(0)
+        .min(saldos.len() - 1);
+    let xh = px(n);
+    pintor.vline(
+        xh,
+        (rect.top() + 2.0)..=(rect.top() + PLOT + 8.0),
+        Stroke::new(2.0, p.ouro),
+    );
+    let mut rotulo = format!("hoje, {}", ciclo::reais(saldos[n]));
+    if let Some(d) = g.saldo_de {
+        rotulo.push_str(&format!(" (saldo de {})", ciclo::dia_mes(d)));
+    }
+    let a_direita = xh + 320.0 < rect.right();
+    let (ancora, dx) = if a_direita {
+        (Align2::LEFT_CENTER, 8.0)
+    } else {
+        (Align2::RIGHT_CENTER, -8.0)
+    };
+    texto(pos2(xh + dx, rect.top() + 8.0), ancora, &rotulo, p.ouro);
+
+    // O fundo do buraco.
+    if let Some(b) = ciclo::buraco(saldos, g.inicio, g.hoje) {
+        let d = usize::try_from(g.inicio.dias_ate(b.dia)).unwrap_or(0);
+        let onde = y(b.fundo.0 as f32) - 8.0;
+        let (ancora, xr) = if px(d) > rect.left() + 110.0 {
+            (Align2::RIGHT_CENTER, px(d) - 8.0)
+        } else {
+            (Align2::LEFT_CENTER, px(d) + 8.0)
+        };
+        texto(pos2(xr, onde), ancora, &ciclo::reais(b.fundo), p.ouro);
+    }
+}

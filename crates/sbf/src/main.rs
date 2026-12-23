@@ -409,12 +409,24 @@ fn app_de_demonstracao() -> Result<App, String> {
     }
     // O reconhecedor fictício vem depois das regras: o Pix e o caso ambíguo leem o catálogo.
     sbf_janela::reconhecimento_ficticio::ligar_na_demonstracao(&mut janela);
+    // O ciclo fictício (spec 19), com a data dele: a tela Ciclo abre primeiro.
+    ligar_o_ciclo_de_demonstracao(&mut janela);
     let cena = preparar_cena_da_caixa(&caixa, &consulta, &livro, &mut janela);
     let consulta = sbf_janela::ConsultaComposta::nova(Box::new(consulta), Some(Box::new(livro)));
     let mut app = App::novo(janela, Box::new(consulta), Box::new(comandos), barra)
         .map_err(|e| format!("os temas não carregaram: {e}"))?;
     app.cena = cena;
     Ok(app)
+}
+
+fn ligar_o_ciclo_de_demonstracao(janela: &mut Janela) {
+    use sbf_janela::planejamento_ficticio::{HOJE_DO_CICLO, PlanejamentoFicticio};
+    let Some(hoje) = sbf_planejamento::Data::de_iso(HOJE_DO_CICLO) else {
+        return;
+    };
+    janela.hoje_do_ciclo = Some(hoje);
+    janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+    janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
 }
 
 /// A primeira linha com alvo de uma área (para as cenas de captura).
