@@ -447,6 +447,9 @@ const MIGRACOES: &[&str] = &[
         achado     TEXT NOT NULL,
         excecao    TEXT,
         pagamento  TEXT,
+        -- A faixa que a resposta 'alargar' mudou (JSON de `FaixaAlargada`): desfazer a
+        -- ligação devolve a de antes.
+        faixa      TEXT,
         PRIMARY KEY (ocorrencia, achado)
     );
 

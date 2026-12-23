@@ -7,8 +7,8 @@ use sbf_planejamento::{
     Achado, Alteracao, Assinatura, Autor, Banco, Centavos, Certeza, ColetaDaFonte, Competencia,
     Conciliacao, Data, DocumentoAchado, EstadoDaOcorrencia, EstadoDoVigia, Faixa, Filtro, Fonte,
     FonteDeColetas, FonteDeDocumentos, FonteDeMovimentos, Frequencia, IdOcorrencia, LuzDaProva,
-    Motivo, MovimentoDoExtrato, Natureza, NovoRecorrente, Ocorrencia, Periodo, Planejamento,
-    PlanejamentoSqlite, Prazo, Procura, Quem, Resposta, SemSaldos, Versao, Vigia,
+    Motivo, MovimentoDoExtrato, Natureza, NovoRecorrente, Ocorrencia, OrigemDoPagamento, Periodo,
+    Planejamento, PlanejamentoSqlite, Prazo, Procura, Quem, Resposta, SemSaldos, Versao, Vigia,
 };
 
 const HOJE: Data = Data {
@@ -486,4 +486,254 @@ fn o_caminho_antigo_nao_sugere_o_que_o_vigia_pergunta_nem_o_recusado() {
             .expect("conciliações")
             .is_empty()
     );
+}
+
+/// Um compromisso vigiado no banco com um débito fora da faixa, e a pergunta dele.
+fn fora_da_faixa(extrato: &Extrato) -> (PlanejamentoSqlite, String, String) {
+    extrato.por("m1", dia(11, 9), -20_000);
+    let mut s = servico(extrato);
+    let id = criar(&mut s, "Internet Exemplo");
+    vigiar(&mut s, &id, do_banco());
+    s.rodar_vigias(HOJE).expect("rodar");
+    let p = s.perguntas(HOJE).expect("perguntas");
+    assert_eq!(p[0].motivo, Motivo::ForaDaFaixa);
+    let pergunta = p[0].id.clone();
+    (s, id, pergunta)
+}
+
+fn faixa(s: &PlanejamentoSqlite, recorrente: &str) -> (i64, i64) {
+    let f = s.vigias(recorrente).expect("vigias")[0].vigias[0]
+        .faixa
+        .expect("faixa");
+    (f.de.0, f.ate.0)
+}
+
+fn responder(s: &mut PlanejamentoSqlite, pergunta: &str, resposta: Resposta) -> String {
+    s.responder(pergunta, resposta, HOJE, &Autor::Usuario)
+        .expect("responder")
+        .alteracao_id
+}
+
+#[test]
+fn so_neste_mes_concilia_sem_mexer_na_faixa() {
+    let extrato = Extrato::default();
+    let (mut s, id, p) = fora_da_faixa(&extrato);
+    responder(
+        &mut s,
+        &p,
+        Resposta::SoNesteMes {
+            achado: "m1".into(),
+        },
+    );
+    assert_eq!(ocorrencia(&s, &id).conciliado, Some(Centavos(20_000)));
+    assert_eq!(faixa(&s, &id), (9_000, 11_000));
+}
+
+#[test]
+fn desfazer_o_alargamento_devolve_a_faixa() {
+    let extrato = Extrato::default();
+    let (mut s, id, p) = fora_da_faixa(&extrato);
+    let feito = responder(
+        &mut s,
+        &p,
+        Resposta::AlargarFaixa {
+            achado: "m1".into(),
+        },
+    );
+    assert_eq!(faixa(&s, &id), (9_000, 20_000));
+    s.desfazer(&feito, Autor::Usuario).expect("desfazer");
+    assert_eq!(ocorrencia(&s, &id).conciliado, None);
+    assert_eq!(faixa(&s, &id), (9_000, 11_000));
+}
+
+#[test]
+fn nenhum_do_empate_nao_pergunta_de_novo() {
+    let extrato = Extrato::default();
+    extrato.por("m1", dia(11, 8), -10_000);
+    extrato.por("m2", dia(11, 9), -10_000);
+    let mut s = servico(&extrato);
+    let id = criar(&mut s, "Internet Exemplo");
+    vigiar(&mut s, &id, do_banco());
+    s.rodar_vigias(HOJE).expect("rodar");
+    let p = s.perguntas(HOJE).expect("perguntas")[0].id.clone();
+    responder(&mut s, &p, Resposta::Nenhum);
+    let r = s.rodar_vigias(HOJE).expect("rodar de novo");
+    assert!(r.conciliados.is_empty());
+    assert_eq!(r.perguntas, 0);
+}
+
+/// Pagamento informado que não bate com o débito: a pergunta de divergência.
+fn divergencia(extrato: &Extrato) -> (PlanejamentoSqlite, String, String) {
+    extrato.por("m1", dia(11, 9), -10_000);
+    let mut s = servico(extrato);
+    let id = criar(&mut s, "Internet Exemplo");
+    vigiar(&mut s, &id, do_banco());
+    let ocorrencia_id = ocorrencia(&s, &id).id;
+    s.aplicar(
+        Alteracao::InformarPagamento {
+            ocorrencia: ocorrencia_id,
+            valor: Centavos(9_500),
+            data: dia(11, 9),
+            prova: None,
+            ordem: None,
+            origem: OrigemDoPagamento::Manual,
+        },
+        Autor::Usuario,
+    )
+    .expect("informar");
+    s.rodar_vigias(HOJE).expect("rodar");
+    let p = s.perguntas(HOJE).expect("perguntas");
+    assert_eq!(p[0].motivo, Motivo::Divergencia);
+    let pergunta = p[0].id.clone();
+    (s, id, pergunta)
+}
+
+#[test]
+fn vale_o_banco_desfaz_o_pago_informado() {
+    let extrato = Extrato::default();
+    let (mut s, id, p) = divergencia(&extrato);
+    responder(&mut s, &p, Resposta::ValeOBanco);
+    let o = ocorrencia(&s, &id);
+    assert_eq!(o.pago_informado, None);
+    assert_eq!(o.conciliado, Some(Centavos(10_000)));
+    assert!(s.perguntas(HOJE).expect("perguntas").is_empty());
+}
+
+#[test]
+fn vale_o_informado_desfaz_a_conciliacao() {
+    let extrato = Extrato::default();
+    let (mut s, id, p) = divergencia(&extrato);
+    responder(&mut s, &p, Resposta::ValeOInformado);
+    let o = ocorrencia(&s, &id);
+    assert_eq!(o.conciliado, None);
+    assert_eq!(o.pago_informado, Some(Centavos(9_500)));
+    assert!(s.rodar_vigias(HOJE).expect("rodar").conciliados.is_empty());
+}
+
+/// Um comprovante que nenhum vigia reivindica.
+fn sem_dono() -> (PlanejamentoSqlite, String, String) {
+    let extrato = Extrato::default();
+    let mut s = servico(&extrato).com_documentos(Box::new(Documentos(vec![comprovante(10_000)])));
+    let id = criar(&mut s, "Internet Exemplo");
+    let p = s.perguntas(HOJE).expect("perguntas");
+    assert_eq!(p[0].motivo, Motivo::SemDono);
+    let pergunta = p[0].id.clone();
+    (s, id, pergunta)
+}
+
+#[test]
+fn ligar_a_um_compromisso_vincula_e_informa() {
+    let (mut s, id, p) = sem_dono();
+    let alvo = ocorrencia(&s, &id).id;
+    responder(&mut s, &p, Resposta::LigarA { ocorrencia: alvo });
+    assert_eq!(ocorrencia(&s, &id).pago_informado, Some(Centavos(10_000)));
+    assert!(s.perguntas(HOJE).expect("perguntas").is_empty());
+}
+
+#[test]
+fn nao_e_meu_cala_a_pergunta() {
+    let (mut s, id, p) = sem_dono();
+    responder(&mut s, &p, Resposta::NaoEMeu);
+    assert!(s.perguntas(HOJE).expect("perguntas").is_empty());
+    assert_eq!(ocorrencia(&s, &id).pago_informado, None);
+}
+
+#[test]
+fn descartar_tira_o_rascunho() {
+    let extrato = Extrato::default();
+    let mut s = servico(&extrato);
+    let id = criar(&mut s, "Internet Exemplo");
+    s.aplicar(
+        Alteracao::DefinirVigias {
+            recorrente: id.clone(),
+            desde: comp(11),
+            vigias: Some(vec![Vigia {
+                id: "r1".into(),
+                estado: EstadoDoVigia::Rascunho,
+                procura: do_banco(),
+                faixa: None,
+            }]),
+        },
+        Autor::Usuario,
+    )
+    .expect("rascunho");
+    let p = s.perguntas(HOJE).expect("perguntas");
+    assert_eq!(p[0].motivo, Motivo::Rascunho);
+    let pergunta = p[0].id.clone();
+    responder(&mut s, &pergunta, Resposta::Descartar);
+    assert!(s.vigias(&id).expect("vigias")[0].vigias.is_empty());
+    assert!(s.perguntas(HOJE).expect("perguntas").is_empty());
+}
+
+#[test]
+fn uma_ligacao_que_nao_grava_vai_para_as_falhas_e_nao_derruba_as_outras() {
+    let extrato = Extrato::default();
+    extrato.por("m1", dia(11, 9), -10_000);
+    extrato.por("m2", dia(11, 9), -10_000);
+    let mut s = servico(&extrato);
+    let a = criar(&mut s, "Primeiro Exemplo");
+    let b = criar(&mut s, "Segundo Exemplo");
+    for (id, texto) in [(&a, "primeiro"), (&b, "segundo")] {
+        vigiar(
+            &mut s,
+            id,
+            Procura::Banco {
+                conta: None,
+                quem: Quem {
+                    texto: Some(texto.into()),
+                    ..Quem::default()
+                },
+            },
+        );
+    }
+    for (i, texto) in ["PIX PRIMEIRO", "PIX SEGUNDO"].iter().enumerate() {
+        extrato.0.lock().expect("trava")[i].descricao = (*texto).to_owned();
+    }
+    s.banco
+        .conexao()
+        .execute_batch(
+            "CREATE TEMP TRIGGER falha BEFORE INSERT ON conciliacoes WHEN NEW.movimento = 'm1'
+             BEGIN SELECT RAISE(ABORT, 'falha de teste'); END;",
+        )
+        .expect("gatilho");
+    let r = s.rodar_vigias(HOJE).expect("a rodada não cai");
+    assert_eq!(r.falhas.len(), 1);
+    assert_eq!(r.conciliados.len(), 1);
+    assert_eq!(ocorrencia(&s, &a).conciliado, None);
+    assert_eq!(ocorrencia(&s, &b).conciliado, Some(Centavos(10_000)));
+}
+
+#[test]
+fn redefinir_a_assinatura_muda_o_vigia_e_tirar_o_remove() {
+    let extrato = Extrato::default();
+    let mut s = servico(&extrato);
+    let id = criar(&mut s, "Salário Exemplo");
+    let definir = |s: &mut PlanejamentoSqlite, texto: Option<&str>| {
+        let versao = s
+            .recorrente(&id)
+            .expect("ler")
+            .expect("existe")
+            .versao_do_registro;
+        s.aplicar(
+            Alteracao::DefinirAssinatura {
+                recorrente: id.clone(),
+                assinatura: texto.map(|t| Assinatura {
+                    texto: t.into(),
+                    janela_dias: 5,
+                }),
+                versao_base: versao,
+            },
+            Autor::Usuario,
+        )
+        .expect("assinatura");
+        s.vigias(&id)
+            .expect("vigias")
+            .iter()
+            .flat_map(|l| l.vigias.clone())
+            .map(|v| v.procura.quem().texto.clone().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(definir(&mut s, Some("empresa antiga")), ["empresa antiga"]);
+    assert_eq!(definir(&mut s, Some("empresa nova")), ["empresa nova"]);
+    assert!(definir(&mut s, None).is_empty());
 }

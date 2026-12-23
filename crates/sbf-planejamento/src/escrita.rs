@@ -8,13 +8,13 @@ use serde::{Deserialize, Serialize};
 
 mod modelos;
 
-use crate::banco::{self, carregar_um, de_json, json, novo_id};
+use crate::banco::{self, carregar_um, de_json, json, ler_pares_de_conta, ler_vigias, novo_id};
 use crate::projecao::{projetar_competencias, versao_vigente};
 use crate::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Cancelamento, Competencia, Composicao,
-    Conciliacao, Data, ErroDoPlanejamento, Escopo, Excecao, Exclusao, Frequencia, IdOcorrencia,
-    MudancaDeVersao, NovoRecorrente, OrigemImportada, Prazo, Recibo, Recorrente, Resultado,
-    TipoDeDocumento, Versao, Vigia,
+    Conciliacao, Data, ErroDoPlanejamento, Escopo, EstadoDoVigia, Excecao, Exclusao, Faixa,
+    Frequencia, IdOcorrencia, MudancaDeVersao, NovoRecorrente, OrigemImportada, Prazo, Procura,
+    Quem, Recibo, Recorrente, Resultado, TipoDeDocumento, Versao, Vigia, VigiasDoCompromisso,
 };
 
 /// O que uma variante fez, para o histórico e o recibo.
@@ -1768,6 +1768,148 @@ fn efeitos_da_ligacao(
              (SELECT pagamento FROM vigia_efeitos WHERE ocorrencia = ?1 AND achado = ?2)",
         params![ocorrencia, achado, desfazer],
     )?;
+    let alargada: Option<String> = c
+        .query_row(
+            "SELECT faixa FROM vigia_efeitos WHERE ocorrencia = ?1 AND achado = ?2",
+            params![ocorrencia, achado],
+            |l| l.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    if let Some(texto) = alargada {
+        devolver_a_faixa(c, &de_json(&texto)?, desfazer)?;
+    }
+    Ok(())
+}
+
+/// O que a resposta "alargar a faixa" mudou.
+#[derive(Debug, Serialize, Deserialize)]
+pub(crate) struct FaixaAlargada {
+    pub recorrente: String,
+    pub desde: Competencia,
+    pub vigia: String,
+    pub antes: Faixa,
+    pub depois: Faixa,
+}
+
+/// Ao desfazer a ligação volta a faixa de antes; ao refazer, a alargada. Uma faixa que o
+/// usuário mudou depois fica como está.
+fn devolver_a_faixa(c: &Connection, f: &FaixaAlargada, desfazer: bool) -> Resultado<()> {
+    let (de, para) = if desfazer {
+        (f.depois, f.antes)
+    } else {
+        (f.antes, f.depois)
+    };
+    let desde = f.desde.to_string();
+    let gravados: Option<String> = c
+        .query_row(
+            "SELECT vigias FROM vigias WHERE recorrente_id = ?1 AND desde = ?2",
+            params![f.recorrente, desde],
+            |l| l.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let Some(gravados) = gravados else {
+        return Ok(());
+    };
+    let mut lista: Vec<Vigia> = de_json(&gravados)?;
+    let Some(vigia) = lista
+        .iter_mut()
+        .find(|v| v.id == f.vigia && v.faixa == Some(de))
+    else {
+        return Ok(());
+    };
+    vigia.faixa = Some(para);
+    c.execute(
+        "UPDATE vigias SET vigias = ?3 WHERE recorrente_id = ?1 AND desde = ?2",
+        params![f.recorrente, desde, json(&lista)?],
+    )?;
+    Ok(())
+}
+
+/// A assinatura do extrato mora também no vigia `vig_assinatura_<id>` (copiado na migração
+/// 14): definir ou tirar a assinatura muda o vigia junto.
+fn refletir_no_vigia(
+    c: &Connection,
+    rec: &Recorrente,
+    texto: Option<&str>,
+    autor: &Autor,
+    agora: &str,
+) -> Resultado<()> {
+    let id = format!("vig_assinatura_{}", rec.id);
+    let mut listas = ler_vigias(c, Some(&rec.id))?;
+    let existe = listas.iter().any(|l| l.vigias.iter().any(|v| v.id == id));
+    let mut mudadas = Vec::new();
+    match texto {
+        Some(texto) if existe => {
+            for mut lista in listas {
+                let mut mudou = false;
+                for v in lista.vigias.iter_mut().filter(|v| v.id == id) {
+                    if let Procura::Banco { quem, .. } = &mut v.procura {
+                        quem.texto = Some(texto.to_owned());
+                        mudou = true;
+                    }
+                }
+                if mudou {
+                    mudadas.push(lista);
+                }
+            }
+        }
+        Some(texto) => {
+            let ultima = listas.pop();
+            let Some(desde) = ultima
+                .as_ref()
+                .map(|l| l.desde)
+                .or_else(|| rec.versoes.first().map(|v| v.desde))
+            else {
+                return Ok(());
+            };
+            let pares = ler_pares_de_conta(c)?;
+            let mut vigias = ultima.map_or_else(Vec::new, |l| l.vigias);
+            vigias.push(Vigia {
+                id,
+                estado: EstadoDoVigia::Ativo,
+                procura: Procura::Banco {
+                    conta: rec
+                        .versoes
+                        .last()
+                        .and_then(|v| v.conta.as_deref())
+                        .and_then(|a| pares.get(a.trim()))
+                        .cloned(),
+                    quem: Quem {
+                        texto: Some(texto.to_owned()),
+                        ..Quem::default()
+                    },
+                },
+                faixa: None,
+            });
+            mudadas.push(VigiasDoCompromisso {
+                recorrente: rec.id.clone(),
+                desde,
+                vigias,
+            });
+        }
+        None => {
+            for mut lista in listas {
+                let antes = lista.vigias.len();
+                lista.vigias.retain(|v| v.id != id);
+                if lista.vigias.len() < antes {
+                    mudadas.push(lista);
+                }
+            }
+        }
+    }
+    for lista in mudadas {
+        // Um texto sem palavra nenhuma não vira vigia (como na migração).
+        if lista
+            .vigias
+            .iter()
+            .any(|v| v.motivo_de_invalidez().is_some())
+        {
+            continue;
+        }
+        definir_vigias(c, &rec.id, lista.desde, Some(&lista.vigias), autor, agora)?;
+    }
     Ok(())
 }
 
@@ -2022,6 +2164,7 @@ fn definir_assinatura(
              quando = excluded.quando, autor = excluded.autor",
         params![rec.id, texto, janela, agora, json(autor)?],
     )?;
+    refletir_no_vigia(c, &rec, texto, autor, agora)?;
     Ok(Feito {
         alvo: rec.id.clone(),
         recorrente: Some(rec.id),

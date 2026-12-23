@@ -10,7 +10,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{PlanejamentoSqlite, ativos, candidatas, ordenar};
 use crate::banco::{self, Dados, carregar_dados, de_json, json, rfc3339};
-use crate::escrita::aplicar_na;
+use crate::escrita::{FaixaAlargada, aplicar_na};
 use crate::modelo::calculados_de;
 use crate::projecao::projetar_competencias_seguindo;
 use crate::vigia::{aberta_para_o_banco, padrao_do_documento};
@@ -600,6 +600,32 @@ fn trocar_vigia(
     )
 }
 
+/// A mudança de faixa que "alargar" vai fazer, para desfazer junto com a ligação.
+fn faixa_alargada(
+    e: &EntradaDaRodada,
+    ocorrencia: &IdOcorrencia,
+    vigia: &str,
+    valor: Centavos,
+) -> Option<FaixaAlargada> {
+    let lista = e
+        .vigias
+        .iter()
+        .filter(|v| v.recorrente == ocorrencia.recorrente && v.desde <= ocorrencia.competencia)
+        .max_by_key(|v| v.desde)?;
+    let antes = lista.vigias.iter().find(|v| v.id == vigia)?.faixa?;
+    let depois = Faixa {
+        de: antes.de.min(valor),
+        ate: antes.ate.max(valor),
+    };
+    (antes != depois).then(|| FaixaAlargada {
+        recorrente: lista.recorrente.clone(),
+        desde: lista.desde,
+        vigia: vigia.to_owned(),
+        antes,
+        depois,
+    })
+}
+
 /// O achado escolhido numa pergunta vira a ligação da ocorrência.
 fn ligar(
     c: &Connection,
@@ -803,6 +829,8 @@ fn aplicar_resposta(
                 Achado::Documento(d) => d.valor.map(|v| v.0.abs()),
             };
             let vigia = p.vigia.as_deref().ok_or_else(|| invalida("sem vigia"))?;
+            let o = ocorrencia()?;
+            let alargada = valor.and_then(|v| faixa_alargada(e, o, vigia, Centavos(v)));
             if let Some(valor) = valor {
                 trocar_vigia(
                     c,
@@ -820,7 +848,15 @@ fn aplicar_resposta(
                     agora,
                 )?;
             }
-            ligar(c, e, ocorrencia()?, escolhido, autor, agora)
+            let recibo = ligar(c, e, o, escolhido, autor, agora)?;
+            if let Some(alargada) = alargada {
+                c.execute(
+                    "INSERT INTO vigia_efeitos (ocorrencia, achado, faixa) VALUES (?1, ?2, ?3)
+                     ON CONFLICT (ocorrencia, achado) DO UPDATE SET faixa = excluded.faixa",
+                    params![o.to_string(), escolhido.chave(), json(&alargada)?],
+                )?;
+            }
+            Ok(recibo)
         }
         Resposta::Nenhum => {
             exige(&[Motivo::Empate])?;
