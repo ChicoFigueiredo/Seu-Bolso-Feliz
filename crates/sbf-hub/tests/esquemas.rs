@@ -8,18 +8,21 @@
 use std::path::PathBuf;
 
 use jsonschema::{Resource, Validator};
+use sbf_hub::decidir::telas_das_decisoes;
 use sbf_hub::despacho::{ACAO_DESFAZER, ACAO_NAO_PAGUEI, ACAO_PAGUEI, ACAO_PAGUEI_MARCADOS};
-use sbf_hub::falso::{linha_de_teste, pausada_de_teste, revisao_de};
+use sbf_hub::falso::{linha_de_teste, pausada_de_teste, pergunta_de_teste, revisao_de};
 use sbf_hub::manifesto::{MANIFESTO, corpo_do_icone};
 use sbf_hub::plano::{
-    AplicadaDoHub, EntradasDoHub, EstadoDaLinha, LinhaDoHub, NaturezaDaLinha, OpcaoDoHub,
-    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PerguntaDoHub, PropostaDoHub, ProvaDoHub,
-    RascunhoDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    AplicadaDoHub, DecisoesDoHub, EntradasDoHub, EstadoDaLinha, LigavelDoHub, LinhaDoHub,
+    MotivoDaDecisao, NaturezaDaLinha, OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita,
+    PerguntaDoHub, PreTesteDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, RespondidaDoHub,
+    SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_hub::resumo::evento;
 use sbf_hub::telas::{
     Borda, Carimbo, LugarNoCarrossel, TELA_PROPOSTAS, id_da_tela_da_linha, id_da_tela_do_ciclo,
-    tela_do_ciclo, tela_do_ciclo_com, tela_ocorrencia, tela_ocorrencia_com, tela_propostas, totais,
+    tela_do_ciclo, tela_do_ciclo_com, tela_do_ciclo_decidindo, tela_ocorrencia,
+    tela_ocorrencia_com, tela_propostas, totais,
 };
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 use serde_json::{Value, json};
@@ -573,4 +576,100 @@ fn as_acoes_da_tela_de_propostas_cabem_nos_params_do_contrato() {
             assert!(v.as_str().unwrap().len() <= 200);
         }
     }
+}
+
+/// Uma pergunta de cada motivo, a de Sem dono com grupos e compromissos a ligar, e um favorecido
+/// com CPF, para a máscara.
+fn decisoes() -> DecisoesDoHub {
+    let pergunta = |n: u8, m: MotivoDaDecisao| {
+        let mut q = pergunta_de_teste(&format!("perg-0000000000000000000{n}"), m, d("2026-12-04"));
+        q.achados[0].quem = Some("Fulano de Tal CPF 123.456.789-01".to_owned());
+        q
+    };
+    let mut empate = pergunta(1, MotivoDaDecisao::Empate);
+    empate.achados.push(empate.achados[0].clone());
+    let mut divergencia = pergunta(3, MotivoDaDecisao::Divergencia);
+    divergencia.informado = Some(19_000);
+    let mut sem_dono = pergunta(4, MotivoDaDecisao::SemDono);
+    sem_dono.ocorrencia = None;
+    sem_dono.compromisso = None;
+    sem_dono.vencimento = None;
+    sem_dono.achados[0].documento = true;
+    sem_dono.grupos = vec!["Casa e família".to_owned()];
+    sem_dono.ligaveis = vec![LigavelDoHub {
+        ocorrencia: "rec_2:2026-12".to_owned(),
+        nome: "Água".to_owned(),
+        vencimento: d("2026-12-10"),
+        previsto: Some(9_000),
+    }];
+    let mut rascunho = pergunta(5, MotivoDaDecisao::Rascunho);
+    rascunho.achados.clear();
+    rascunho.procura = Some("distribuidora exemplo".to_owned());
+    rascunho.pre_teste = Some(PreTesteDoHub {
+        meses: 3,
+        achados: 3,
+        empates: 0,
+    });
+    DecisoesDoHub {
+        perguntas: vec![
+            empate,
+            pergunta(2, MotivoDaDecisao::ForaDaFaixa),
+            divergencia,
+            sem_dono,
+            rascunho,
+        ],
+        respondidas: vec![RespondidaDoHub {
+            pergunta: "perg-00000000000000000009".to_owned(),
+            alteracao: "alt1".to_owned(),
+            resumo: "Energia: não é.".to_owned(),
+        }],
+    }
+}
+
+#[test]
+fn as_telas_do_decidir_passam_no_esquema_e_nao_levam_cpf() {
+    let v = validador(&esquema("screen"));
+    let d_ = decisoes();
+    let telas = telas_das_decisoes(&d_, C);
+    assert_eq!(telas.len(), 5 + 1 + 1);
+    assert_eq!(telas.last().unwrap().0, "decidir");
+    for (id, t) in &telas {
+        conferir(&v, t, id);
+        let texto = t.to_string();
+        assert!(!texto.contains("456.789"), "{texto}");
+    }
+    let de = |n: usize| telas[n].1.to_string();
+    assert!(de(0).contains("qual destes"), "{}", de(0));
+    assert!(
+        de(1).contains("veio mais caro") && de(1).contains("alargar"),
+        "{}",
+        de(1)
+    );
+    assert!(
+        de(2).contains("Vale o banco") && de(2).contains("Abrir a prova"),
+        "{}",
+        de(2)
+    );
+    for r in ["novo_unico", "novo_repetido", "ligar_a", "nao_e_meu"] {
+        assert!(de(3).contains(r), "{r}: {}", de(3));
+    }
+    assert!(
+        de(4).contains("ativar") && de(4).contains("descartar"),
+        "{}",
+        de(4)
+    );
+
+    let card = tela_do_ciclo_decidindo(
+        &visao(),
+        &PainelDaRita::default(),
+        5,
+        LugarNoCarrossel {
+            home: true,
+            borda: None,
+        },
+        d("2026-12-01"),
+        C,
+    );
+    conferir(&v, &card, "card com perguntas");
+    assert!(card.to_string().contains("5 para decidir"));
 }

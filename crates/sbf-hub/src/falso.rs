@@ -11,11 +11,13 @@ use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
 use crate::envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 use crate::plano::{
-    AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas,
-    AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar, AcaoDeProposta,
-    AcaoDeRetomar, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub,
-    MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita, PausaDaLinha, PlanoDoHub,
-    PropostaDoHub, ResultadoDaAcao, RitaDoHub, VisaoDoCiclo,
+    AcaoDeDecidir, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerDecisao,
+    AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados,
+    AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar, AchadoDoHub, DecisaoDoHub,
+    DecisoesDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LimitesDosCiclos, LinhaDoHub,
+    MotivoDaDecisao, MotivoDaRecusa, NaturezaDaLinha, PagamentoDoHub, PainelDaRita, PausaDaLinha,
+    PlanoDoHub, PropostaDoHub, RespondidaDoHub, RespostaDoHub, ResultadoDaAcao, RitaDoHub,
+    VisaoDoCiclo,
 };
 use crate::telas::ciclo_a;
 
@@ -52,6 +54,7 @@ pub fn linha_de_teste(id: &str, nome: &str, vencimento: Data, previsto: i64) -> 
         pagamentos: Vec::new(),
         provas: Vec::new(),
         pausa: None,
+        banco_cego: None,
     };
     l.revisao = revisao_de(&l);
     l
@@ -80,6 +83,32 @@ pub fn pausada_de_teste(
     l
 }
 
+/// Uma pergunta de teste com um candidato do banco.
+#[must_use]
+pub fn pergunta_de_teste(id: &str, motivo: MotivoDaDecisao, vencimento: Data) -> DecisaoDoHub {
+    DecisaoDoHub {
+        id: id.to_owned(),
+        motivo,
+        ocorrencia: Some("rec_1:2026-12".to_owned()),
+        compromisso: Some("Energia".to_owned()),
+        vencimento: Some(vencimento),
+        previsto: Some(20_000),
+        informado: None,
+        achados: vec![AchadoDoHub {
+            chave: "0011223344556677".to_owned(),
+            documento: false,
+            quem: Some("Distribuidora Exemplo".to_owned()),
+            data: Some(vencimento),
+            valor: Some(26_000),
+        }],
+        procura: None,
+        pre_teste: None,
+        grupos: Vec::new(),
+        ligaveis: Vec::new(),
+        mais_ligaveis: false,
+    }
+}
+
 #[derive(Debug)]
 struct Interno {
     hoje: Data,
@@ -94,6 +123,11 @@ struct Interno {
     indisponivel: bool,
     proximo_pagamento: u32,
     painel: PainelDaRita,
+    decisoes: DecisoesDoHub,
+    /// O que o celular respondeu, na ordem (sem repetidas).
+    respostas: Vec<RespostaDoHub>,
+    /// As perguntas respondidas, para o "Desfazer" devolver.
+    respondidas: Vec<DecisaoDoHub>,
     ordens: Vec<AcaoDeOrdem>,
     escolhas: Vec<AcaoDeEscolher>,
     /// Quantas propostas foram aprovadas ou descartadas e alterações desfeitas (os efeitos da Rita).
@@ -126,6 +160,9 @@ impl PlanoFalso {
             indisponivel: false,
             proximo_pagamento: 1,
             painel: PainelDaRita::default(),
+            decisoes: DecisoesDoHub::default(),
+            respostas: Vec::new(),
+            respondidas: Vec::new(),
             ordens: Vec::new(),
             escolhas: Vec::new(),
             efeitos_da_rita: 0,
@@ -221,6 +258,17 @@ impl PlanoFalso {
         self.dentro().efeitos_da_rita
     }
 
+    /// Põe perguntas dos vigias no plano.
+    pub fn definir_perguntas(&self, perguntas: Vec<DecisaoDoHub>) {
+        self.dentro().decisoes.perguntas = perguntas;
+    }
+
+    /// As respostas que o celular deu (sem repetidas).
+    #[must_use]
+    pub fn respostas(&self) -> Vec<RespostaDoHub> {
+        self.dentro().respostas.clone()
+    }
+
     /// Simula o banco: soma `valor` conciliado à linha e recalcula.
     pub fn conciliar(&self, id: &str, valor: i64) {
         let mut d = self.dentro();
@@ -303,6 +351,74 @@ impl PlanoDoHub for PlanoFalso {
                 .collect(),
             entradas: d.entradas,
         })
+    }
+
+    fn decisoes(&self, _hoje: Data) -> Result<DecisoesDoHub, ErroDoPlano> {
+        Ok(self.dentro().decisoes.clone())
+    }
+
+    fn decidir(&mut self, a: AcaoDeDecidir) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let Some(i) = d.decisoes.perguntas.iter().position(|q| q.id == a.pergunta) else {
+            return Ok(ResultadoDaAcao::JaAplicada {
+                mensagem: "Isto já foi resolvido.".to_owned(),
+            });
+        };
+        let q = d.decisoes.perguntas.remove(i);
+        let alteracao = format!("alt{}", d.respostas.len() + 1);
+        let resumo = format!(
+            "{}: respondido.",
+            q.compromisso.as_deref().unwrap_or("Documento")
+        );
+        d.decisoes.respondidas.insert(
+            0,
+            RespondidaDoHub {
+                pergunta: a.pergunta,
+                alteracao,
+                resumo: resumo.clone(),
+            },
+        );
+        d.respondidas.push(q);
+        d.respostas.push(a.resposta);
+        let r = ResultadoDaAcao::Aplicada { mensagem: resumo };
+        d.aplicadas.insert(a.acao_id, r.clone());
+        d.efeitos += 1;
+        Ok(r)
+    }
+
+    fn desfazer_decisao(
+        &mut self,
+        a: AcaoDeDesfazerDecisao,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let mut d = self.dentro();
+        if let Some(r) = repetida(&d, &a.acao_id) {
+            return Ok(r);
+        }
+        let Some(i) = d
+            .decisoes
+            .respondidas
+            .iter()
+            .position(|r| r.alteracao == a.alteracao)
+        else {
+            return Ok(ResultadoDaAcao::Recusada {
+                motivo: MotivoDaRecusa::AlteracaoNaoEncontrada,
+                mensagem: String::new(),
+            });
+        };
+        let desfeita = d.decisoes.respondidas.remove(i);
+        if let Some(j) = d.respondidas.iter().position(|q| q.id == desfeita.pergunta) {
+            let q = d.respondidas.remove(j);
+            d.decisoes.perguntas.push(q);
+        }
+        let r = ResultadoDaAcao::Aplicada {
+            mensagem: "Resposta desfeita.".to_owned(),
+        };
+        d.aplicadas.insert(a.acao_id, r.clone());
+        d.efeitos += 1;
+        Ok(r)
     }
 
     fn limites_dos_ciclos(&self, _hoje: Data) -> Result<LimitesDosCiclos, ErroDoPlano> {

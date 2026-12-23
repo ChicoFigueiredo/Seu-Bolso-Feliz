@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
+use crate::decidir::{TELA_DECIDIR, telas_das_decisoes};
 use crate::despacho::{ACAO_DESFAZER_PAUSA, ACAO_PAGUEI_MARCADOS, ACAO_PAUSAR, ACAO_RETOMAR};
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
@@ -214,6 +215,8 @@ pub struct Totais {
     pub a_conferir: i64,
     /// Alguma linha em aberto (falta pagar) sem valor confirmado: o total é estimativa.
     pub estimativa: bool,
+    /// Falta pagar do que venceu sem o banco para confirmar (luz cega): não conta como atraso.
+    pub sem_coleta: i64,
 }
 
 /// Soma as saídas de UM ciclo (D7, revisão de 2026-12-02: nada de atrasadas de antes).
@@ -230,6 +233,7 @@ pub fn totais(v: &VisaoDoCiclo, hoje: Data) -> Totais {
             l.falta > 0 || (l.previsto.is_none() && l.informado == 0 && l.conciliado == 0);
         t.estimativa |= l.sem_valor_confirmado && em_aberto;
         match secao_de(l, hoje) {
+            Secao::Atraso if l.banco_cego.is_some() => t.sem_coleta += l.falta,
             Secao::Atraso => {
                 t.em_atraso += l.falta;
                 t.em_atraso_n += 1;
@@ -252,7 +256,7 @@ fn so_seguro(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn hash16(id: &str) -> String {
+pub(crate) fn hash16(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()
         .take(8)
@@ -325,8 +329,20 @@ fn reais(centavos: i64) -> f64 {
     r
 }
 
+/// A frase da luz cega, para a linha que ainda está em aberto e já venceu (ou vence hoje).
+fn frase_do_banco_cego(l: &LinhaDoHub, secao: Secao) -> Option<String> {
+    if !matches!(secao, Secao::Atraso | Secao::Hoje) {
+        return None;
+    }
+    Some(match l.banco_cego?.dias {
+        Some(n) => format!("banco sem coleta há {n} dias"),
+        None => "banco nunca coletado".to_owned(),
+    })
+}
+
 fn subtitulo(l: &LinhaDoHub, secao: Secao) -> String {
     let mut partes = vec![format!("vence {}", dia_mes(l.vencimento))];
+    partes.extend(frase_do_banco_cego(l, secao));
     if secao != Secao::Pagas && sem_valor(l) {
         partes.push("sem valor definido".to_owned());
         return cortar(&partes.join(" · "), 200);
@@ -354,13 +370,17 @@ fn item_da_lista(l: &LinhaDoHub, secao: Secao) -> Value {
         "id": id_de_componente(&l.id),
         "title": cortar(&mascarar_texto(&l.nome), 120),
         "subtitle": subtitulo(l, secao),
-        "status": secao.status(),
+        "status": if secao == Secao::Atraso && l.banco_cego.is_some() {
+            Secao::Hoje.status()
+        } else {
+            secao.status()
+        },
         "trailing": cortar(&if secao == Secao::Pagas { "pago".to_owned() } else { brl(l.falta) }, 40),
         "screenId": id_da_tela_da_linha(l),
     })
 }
 
-fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
+pub(crate) fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("schemaVersion".into(), json!(1));
     m.insert("title".into(), json!(cortar(&mascarar_texto(titulo), 80)));
@@ -456,12 +476,16 @@ pub fn revisao_do_item(item: &str) -> &str {
 }
 
 fn linha_de_apoio(t: &Totais) -> String {
-    format!(
+    let mut texto = format!(
         "{} em atraso · {} vencem hoje · {} informados, a conferir",
         brl(t.em_atraso),
         brl(t.vence_hoje),
         brl(t.a_conferir)
-    )
+    );
+    if t.sem_coleta > 0 {
+        texto.push_str(&format!(" · {} sem coleta do banco", brl(t.sem_coleta)));
+    }
+    texto
 }
 
 /// A linha de entradas do ciclo: o salário à parte do resto, previsto e recebido.
@@ -763,10 +787,24 @@ pub fn tela_do_ciclo_com(
     hoje: Data,
     c: Carimbo,
 ) -> Value {
+    tela_do_ciclo_decidindo(v, painel, 0, lugar, hoje, c)
+}
+
+/// Como [`tela_do_ciclo_com`], e com a linha "N para decidir" quando há perguntas dos vigias. Ela
+/// só aparece no card do ciclo corrente (`lugar.home`).
+#[must_use]
+pub fn tela_do_ciclo_decidindo(
+    v: &VisaoDoCiclo,
+    painel: &PainelDaRita,
+    para_decidir: usize,
+    lugar: LugarNoCarrossel,
+    hoje: Data,
+    c: Carimbo,
+) -> Value {
     let t = totais(v, hoje);
     let band = if t.em_atraso > 0 {
         "critical"
-    } else if t.vence_hoje > 0 {
+    } else if t.vence_hoje > 0 || t.sem_coleta > 0 {
         "attention"
     } else {
         "ok"
@@ -795,8 +833,16 @@ pub fn tela_do_ciclo_com(
             "type": "text", "id": "entradas", "style": "caption",
             "text": cortar(&texto_das_entradas(&v.entradas), 300),
         }),
-        campo_de_ordem_do_ciclo(&v.ciclo),
     ];
+    if lugar.home && para_decidir > 0 {
+        componentes.push(json!({"type": "list", "id": "l-decidir", "items": [{
+            "id": TELA_DECIDIR,
+            "title": format!("{para_decidir} para decidir"),
+            "status": "attention",
+            "screenId": TELA_DECIDIR,
+        }]}));
+    }
+    componentes.push(campo_de_ordem_do_ciclo(&v.ciclo));
     componentes.extend(secao_da_rita(painel));
 
     let mut truncou = 0usize;
@@ -1007,7 +1053,9 @@ pub fn tela_ocorrencia(l: &LinhaDoHub, hoje: Data, c: Carimbo) -> Value {
 #[must_use]
 pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c: Carimbo) -> Value {
     let secao = secao_de(l, hoje);
+    let cego = frase_do_banco_cego(l, secao);
     let band = match secao {
+        Secao::Atraso if cego.is_some() => "attention",
         Secao::Atraso => "critical",
         Secao::Hoje => "attention",
         _ => "ok",
@@ -1060,7 +1108,14 @@ pub fn tela_ocorrencia_com(l: &LinhaDoHub, painel: &PainelDaRita, hoje: Data, c:
             "type": "text", "id": "situacao", "style": "caption",
             "text": format!(
                 "{} · informado {} · conciliado {}",
-                if sem_valor_definido { "sem valor definido" } else { rotulo_do_estado(l.estado) },
+                match &cego {
+                    _ if sem_valor_definido => "sem valor definido".to_owned(),
+                    Some(f) if matches!(l.estado, EstadoDaLinha::EmAtraso | EstadoDaLinha::Prevista) => {
+                        f.clone()
+                    }
+                    Some(f) => format!("{} · {f}", rotulo_do_estado(l.estado)),
+                    None => rotulo_do_estado(l.estado).to_owned(),
+                },
                 brl(l.informado),
                 brl(l.conciliado)
             ),
@@ -1159,6 +1214,7 @@ pub fn telas_da_janela(
         .collect();
     ciclos
         .sort_by_key(|x| std::cmp::Reverse((ordem_do_ciclo(x) - ordem_do_ciclo(&corrente)).abs()));
+    let decisoes = plano.decisoes(hoje)?;
     let mut detalhes: Vec<(String, Value)> = Vec::new();
     let mut cards: Vec<(String, Value)> = Vec::new();
     for ciclo in ciclos {
@@ -1183,21 +1239,22 @@ pub fn telas_da_janela(
         };
         cards.push((
             id_da_tela_do_ciclo(&ciclo),
-            tela_do_ciclo_com(&v, painel, lugar, hoje, c),
+            tela_do_ciclo_decidindo(&v, painel, decisoes.perguntas.len(), lugar, hoje, c),
         ));
     }
     let mut out = detalhes;
+    out.extend(telas_das_decisoes(&decisoes, c));
     out.push((TELA_PROPOSTAS.to_owned(), tela_propostas(painel, c)));
     out.extend(cards);
     Ok(out)
 }
 
 /// Um texto da Rita ou do plano: sempre mascarado e cortado.
-fn texto_seguro(t: &str, max: usize) -> String {
+pub(crate) fn texto_seguro(t: &str, max: usize) -> String {
     cortar(&mascarar_texto(t), max)
 }
 
-fn texto_do_componente(id: &str, texto: &str, estilo: Option<&str>) -> Value {
+pub(crate) fn texto_do_componente(id: &str, texto: &str, estilo: Option<&str>) -> Value {
     let mut c = json!({"type": "text", "id": id, "text": texto});
     if let Some(e) = estilo {
         c["style"] = json!(e);
@@ -3420,5 +3477,31 @@ mod testes {
             .find(|c| c["type"] == "metric")?["band"]
             .as_str()
             .map(str::to_owned)
+    }
+
+    #[test]
+    fn com_o_banco_cego_o_vencido_nao_aparece_como_atraso() {
+        let hoje = d("2026-12-01");
+        let mut luz = linha_de_teste("a1", "Luz", d("2026-11-25"), 12_000);
+        luz.estado = EstadoDaLinha::EmAtraso;
+        luz.banco_cego = Some(crate::plano::BancoCego { dias: Some(4) });
+        let mut futura = linha_de_teste("a2", "Agua", d("2026-12-09"), 5_000);
+        futura.banco_cego = luz.banco_cego;
+        let v = visao(vec![luz.clone(), futura]);
+        let t = totais(&v, hoje);
+        assert_eq!((t.em_atraso_n, t.sem_coleta, t.falta), (0, 12_000, 17_000));
+        let tela = card(&v, hoje).to_string();
+        assert_eq!(
+            tela.matches("banco sem coleta há 4 dias").count(),
+            1,
+            "{tela}"
+        );
+        assert!(!tela.contains("critical"), "{tela}");
+        let detalhe = tela_ocorrencia(&luz, hoje, C).to_string();
+        assert!(detalhe.contains("banco sem coleta há 4 dias"), "{detalhe}");
+        assert!(
+            !detalhe.contains("em atraso") && !detalhe.contains("critical"),
+            "{detalhe}"
+        );
     }
 }

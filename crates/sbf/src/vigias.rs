@@ -329,6 +329,11 @@ pub fn ligar_fontes(s: PlanejamentoSqlite, cofre: &Path) -> PlanejamentoSqlite {
     }
 }
 
+/// O estado das coletas como [`ligar_fontes`] o vê.
+pub fn coletas_do_cofre(cofre: &Path) -> Vec<ColetaDaFonte> {
+    pasta_das_coletas(cofre).map_or_else(Vec::new, |pasta| Coletas { pasta }.coletas())
+}
+
 /// Onde o worker grava o estado das coletas.
 #[cfg(not(test))]
 fn pasta_das_coletas(cofre: &Path) -> Option<PathBuf> {

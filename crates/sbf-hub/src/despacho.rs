@@ -10,9 +10,10 @@ use sbf_livro::Data;
 use crate::cliente::AcaoRecebida;
 use crate::formato::{brl, cortar, dia_de};
 use crate::plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher,
-    AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar,
-    AcaoDeProposta, AcaoDeRetomar, MotivoDaRecusa, PlanoDoHub, ResultadoDaAcao, RitaDoHub,
+    AUTOR_HUB, AcaoDeDecidir, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerDecisao,
+    AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados,
+    AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar, MotivoDaRecusa, PlanoDoHub,
+    RespostaDoHub, ResultadoDaAcao, RitaDoHub,
 };
 use crate::privacidade::mascarar_texto;
 use crate::telas::{ciclo_da_tela, ciclo_do_nome, prefixo_da_ocorrencia, revisao_do_item};
@@ -47,6 +48,11 @@ pub const ACAO_APROVAR_EXATAS: &str = "aprovar-exatas";
 pub const ACAO_DESCARTAR: &str = "descartar";
 /// O `actionId` de Desfazer o que a Rita aplicou.
 pub const ACAO_DESFAZER_RITA: &str = "desfazer-rita";
+
+/// O `actionId` de uma resposta a uma pergunta dos vigias.
+pub const ACAO_DECIDIR: &str = "decidir";
+/// O `actionId` de "Desfazer" uma resposta dada pelo celular.
+pub const ACAO_DESFAZER_DECISAO: &str = "desfazer-decisao";
 
 /// O que se responde na hora a uma ordem: o computador só a pôs na fila, a Rita atende depois.
 pub const MENSAGEM_DA_ORDEM: &str = "Recebida. A resposta da Rita aparece em Propostas.";
@@ -158,6 +164,45 @@ fn ordem_recebida(r: ResultadoDaAcao) -> Resposta {
     }
 }
 
+/// Os params de um `decidir` viram a resposta; `None` se faltar algo.
+fn resposta_da_decisao(p: &Map<String, Value>) -> Option<RespostaDoHub> {
+    let achado = || texto(p, "achado").filter(|a| !a.is_empty());
+    let nome = || {
+        let n = motivo_do_celular(&texto(p, "nome")?);
+        let n = cortar(&n, 80);
+        (!n.is_empty()).then_some(n)
+    };
+    Some(match texto(p, "resposta")?.as_str() {
+        "escolher" => RespostaDoHub::Escolher { achado: achado()? },
+        "nenhum" => RespostaDoHub::Nenhum,
+        "so_neste_mes" => RespostaDoHub::SoNesteMes { achado: achado()? },
+        "alargar" => RespostaDoHub::AlargarFaixa { achado: achado()? },
+        "nao_e" => RespostaDoHub::NaoE,
+        "vale_o_banco" => RespostaDoHub::ValeOBanco,
+        "vale_o_informado" => RespostaDoHub::ValeOInformado,
+        "novo_unico" => RespostaDoHub::NovoUnico {
+            nome: nome()?,
+            grupo: texto(p, "grupo")?,
+        },
+        "novo_repetido" => RespostaDoHub::NovoRepetido {
+            nome: nome()?,
+            grupo: texto(p, "grupo")?,
+            anual: match texto(p, "repete")?.as_str() {
+                "mensal" => false,
+                "anual" => true,
+                _ => return None,
+            },
+        },
+        "ligar_a" => RespostaDoHub::LigarA {
+            ocorrencia: texto(p, "ocorrencia")?,
+        },
+        "nao_e_meu" => RespostaDoHub::NaoEMeu,
+        "ativar" => RespostaDoHub::Ativar,
+        "descartar" => RespostaDoHub::Descartar,
+        _ => return None,
+    })
+}
+
 /// Aplica uma ação do celular no plano e diz o que responder ao Gateway. `agora_ms` só entra
 /// quando a ação não traz o `createdAt` (o dia da ordem é o do envio, não o do processamento).
 ///
@@ -262,6 +307,35 @@ pub fn despachar(
             };
             match rita.desfazer_da_rita(acao) {
                 Ok(r) => traduzir(r, "Alteração desfeita"),
+                Err(_) => indisponivel(),
+            }
+        }
+        ACAO_DECIDIR => {
+            let (Some(pergunta), Some(resposta)) = (texto(p, "pergunta"), resposta_da_decisao(p))
+            else {
+                return Resposta::nao("Pedido inválido; abra a pergunta de novo");
+            };
+            let acao = AcaoDeDecidir {
+                acao_id: a.id.clone(),
+                pergunta,
+                resposta,
+                hoje: dia_de(a.criada_em_ms.map_or(agora_ms, |c| c.min(agora_ms))),
+            };
+            match plano.decidir(acao) {
+                Ok(r) => traduzir(r, "Resposta registrada"),
+                Err(_) => indisponivel(),
+            }
+        }
+        ACAO_DESFAZER_DECISAO => {
+            let Some(alteracao) = texto(p, "alteracao") else {
+                return pedido_invalido();
+            };
+            let acao = AcaoDeDesfazerDecisao {
+                acao_id: a.id.clone(),
+                alteracao,
+            };
+            match plano.desfazer_decisao(acao) {
+                Ok(r) => traduzir(r, "Resposta desfeita"),
                 Err(_) => indisponivel(),
             }
         }
