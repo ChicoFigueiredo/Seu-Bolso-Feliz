@@ -150,7 +150,7 @@ fn abrir_inventario(cofre: &Path) -> Result<rusqlite::Connection, String> {
 }
 
 /// R$ 1.234,56, só para o terminal.
-fn reais(c: Option<Centavos>) -> String {
+pub(crate) fn reais(c: Option<Centavos>) -> String {
     let Some(Centavos(v)) = c else {
         return "sem valor".to_owned();
     };
