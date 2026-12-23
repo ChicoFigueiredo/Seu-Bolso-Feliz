@@ -82,6 +82,12 @@ pub struct PausaDaLinha {
     pub comeca_neste_mes: bool,
 }
 
+/// Há quanto tempo o banco não traz dado; `dias` é `None` se nunca trouxe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BancoCego {
+    pub dias: Option<u32>,
+}
+
 /// Uma ocorrência como a Tela a mostra.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LinhaDoHub {
@@ -121,6 +127,8 @@ pub struct LinhaDoHub {
     pub provas: Vec<ProvaDoHub>,
     /// A pausa que a suprime: só nas linhas de [`VisaoDoCiclo::pausadas`] (`estado` Pausada).
     pub pausa: Option<PausaDaLinha>,
+    /// A luz do banco está cega (spec 19 §7): a falta de movimento não diz que há atraso.
+    pub banco_cego: Option<BancoCego>,
 }
 
 /// O que entra no ciclo: previsto e recebido, o salário à parte do resto (centavos).

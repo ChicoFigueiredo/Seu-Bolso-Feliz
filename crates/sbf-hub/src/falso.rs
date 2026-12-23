@@ -54,6 +54,7 @@ pub fn linha_de_teste(id: &str, nome: &str, vencimento: Data, previsto: i64) -> 
         pagamentos: Vec::new(),
         provas: Vec::new(),
         pausa: None,
+        banco_cego: None,
     };
     l.revisao = revisao_de(&l);
     l

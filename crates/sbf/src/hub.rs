@@ -34,8 +34,8 @@ use sbf_hub::plano::{
     RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 use sbf_hub::{
-    AcaoDeDecidir, AcaoDeDesfazerDecisao, AchadoDoHub, DecisaoDoHub, DecisoesDoHub, LigavelDoHub,
-    MotivoDaDecisao, PreTesteDoHub, RespondidaDoHub, RespostaDoHub,
+    AcaoDeDecidir, AcaoDeDesfazerDecisao, AchadoDoHub, BancoCego, DecisaoDoHub, DecisoesDoHub,
+    LigavelDoHub, MotivoDaDecisao, PreTesteDoHub, RespondidaDoHub, RespostaDoHub,
 };
 use sbf_livro::{Ciclo, Data};
 use sbf_planejamento::{
@@ -44,7 +44,9 @@ use sbf_planejamento::{
     PausadaDoHub as PausadaDoPlano, Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano,
     ResultadoDoHub, TipoDeDocumento,
 };
-use sbf_planejamento::{EscolhaNoHub, Motivo, PerguntaDoVigiaNoHub};
+use sbf_planejamento::{
+    ColetaDaFonte, EscolhaNoHub, FonteDeColetas, LuzDaProva, Motivo, PerguntaDoVigiaNoHub, Periodo,
+};
 use sbf_rita::ordens::NaturezaDaProposta;
 use sbf_worker::config::Config;
 use sbf_worker::estado::{EstadoDoWorker, agora};
@@ -98,6 +100,8 @@ pub struct PlanoDoHubSqlite {
     /// Onde está `planejamento.sqlite`: o próprio cofre, salvo no ensaio (que lê uma cópia).
     pasta_do_banco: PathBuf,
     hoje: Box<dyn Fn() -> Data + Send>,
+    /// A pasta de dados do worker, de onde vem o estado das coletas; sem ela, nenhuma luz cega.
+    pasta_de_dados: Option<PathBuf>,
 }
 
 impl PlanoDoHubSqlite {
@@ -107,6 +111,7 @@ impl PlanoDoHubSqlite {
             pasta_do_banco: cofre.clone(),
             cofre,
             hoje: Box::new(hoje),
+            pasta_de_dados: None,
         }
     }
 
@@ -118,14 +123,66 @@ impl PlanoDoHubSqlite {
         self
     }
 
+    /// Lê dali o estado das coletas do worker (a luz cega).
+    #[must_use]
+    fn com_dados_em(mut self, pasta: Option<PathBuf>) -> Self {
+        self.pasta_de_dados = pasta;
+        self
+    }
+
     fn abrir(&self) -> Result<PlanejamentoSqlite, ErroDoPlano> {
         let banco = sbf_planejamento::Banco::abrir(self.pasta_do_banco.join("planejamento.sqlite"))
             .map_err(erro_do_plano)?;
-        Ok(crate::script::com_calculo(
-            PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&self.cofre))
-                .com_movimentos(crate::mcp::movimentos_do_cofre(&self.cofre)),
-        ))
+        let mut plano = PlanejamentoSqlite::novo(banco, crate::mcp::saldos_do_cofre(&self.cofre))
+            .com_movimentos(crate::mcp::movimentos_do_cofre(&self.cofre));
+        if let Some(pasta) = &self.pasta_de_dados {
+            plano = plano.com_coletas(Box::new(ColetasDoWorker(pasta.clone())));
+        }
+        Ok(crate::script::com_calculo(plano))
     }
+}
+
+/// As coletas do banco como o worker as anotou em `worker-estado.json` (`pluggy` e
+/// `pluggy:<conta>`).
+struct ColetasDoWorker(PathBuf);
+
+impl FonteDeColetas for ColetasDoWorker {
+    fn coletas(&self) -> Vec<ColetaDaFonte> {
+        sbf_worker::estado::fontes(&self.0)
+            .into_iter()
+            .filter(|(id, _)| id == "pluggy" || id.starts_with("pluggy:"))
+            .map(|(id, f)| ColetaDaFonte {
+                conta_do_extrato: id.strip_prefix("pluggy:").map(str::to_owned),
+                fonte: id,
+                dado_ate: f.dado_ate,
+                erro: f.ultimo_erro,
+            })
+            .collect()
+    }
+}
+
+/// Marca nas linhas vencidas e em aberto do ciclo que o banco está cego para elas. Ciclo que não
+/// começou não tem o que marcar.
+fn marcar_banco_cego(
+    p: &PlanejamentoSqlite,
+    linhas: &mut [LinhaDoHub],
+    ciclo: Ciclo,
+    hoje: Data,
+) -> Result<(), ErroDoPlano> {
+    let vencida = |l: &LinhaDoHub| l.vencimento <= hoje && (l.falta > 0 || l.previsto.is_none());
+    if !linhas.iter().any(vencida) {
+        return Ok(());
+    }
+    let luzes = p
+        .luzes(&Periodo::Ciclo(ciclo), hoje)
+        .map_err(erro_do_plano)?;
+    for l in linhas.iter_mut().filter(|l| vencida(l)) {
+        l.banco_cego = luzes.iter().find_map(|(id, luz)| match luz.banco {
+            LuzDaProva::Cega { dias } if id.to_string() == l.id => Some(BancoCego { dias }),
+            _ => None,
+        });
+    }
+    Ok(())
 }
 
 fn erro_do_plano(e: ErroDoPlanejamento) -> ErroDoPlano {
@@ -255,6 +312,7 @@ fn linha_do_hub(o: OcorrenciaDoHub) -> LinhaDoHub {
             .collect(),
         provas,
         pausa: None,
+        banco_cego: None,
     }
 }
 
@@ -403,13 +461,13 @@ fn nao_encontrada() -> ResultadoDaAcao {
 
 impl PlanoDoHub for PlanoDoHubSqlite {
     fn visao_do_ciclo(&self, ciclo: Ciclo, hoje: Data) -> Result<VisaoDoCiclo, ErroDoPlano> {
-        let v = self
-            .abrir()?
-            .visao_do_ciclo(ciclo, hoje)
-            .map_err(erro_do_plano)?;
+        let p = self.abrir()?;
+        let v = p.visao_do_ciclo(ciclo, hoje).map_err(erro_do_plano)?;
+        let mut linhas: Vec<LinhaDoHub> = v.saidas.into_iter().map(linha_do_hub).collect();
+        marcar_banco_cego(&p, &mut linhas, ciclo, hoje)?;
         Ok(VisaoDoCiclo {
             ciclo: v.ciclo,
-            linhas: v.saidas.into_iter().map(linha_do_hub).collect(),
+            linhas,
             outras: v.outras.into_iter().map(linha_do_hub).collect(),
             pausadas: v.pausadas.into_iter().map(pausada_do_hub).collect(),
             entradas: EntradasDoHub {
@@ -836,10 +894,10 @@ impl RitaDoHub for PlanoDoHubSqlite {
 #[must_use]
 pub fn plano_do_hub(cofre: &Path) -> Option<Box<dyn PlanoDoHub>> {
     cofre.is_dir().then(|| {
-        Box::new(PlanoDoHubSqlite::novo(
-            cofre.to_path_buf(),
-            Data::hoje_em_sao_paulo,
-        )) as Box<dyn PlanoDoHub>
+        Box::new(
+            PlanoDoHubSqlite::novo(cofre.to_path_buf(), Data::hoje_em_sao_paulo)
+                .com_dados_em(pasta_de_dados().ok()),
+        ) as Box<dyn PlanoDoHub>
     })
 }
 
@@ -1976,5 +2034,67 @@ mod testes {
             .unwrap();
         assert!(matches!(r, ResultadoDaAcao::Aplicada { .. }), "{r:?}");
         assert_eq!(p.decisoes(HOJE).unwrap().perguntas.len(), 1);
+    }
+
+    #[test]
+    fn coleta_parada_com_vigia_do_banco_marca_a_linha_vencida_e_sem_vigia_nao() {
+        use sbf_planejamento::{EstadoDoVigia, Procura, Quem, Vigia};
+
+        let (cofre, id) = cofre_com_diarista();
+        let dados = tempfile::tempdir().unwrap();
+        // Dado de 2026-11-20 12:00 UTC: cinco dias antes de HOJE.
+        let estado = sbf_worker::estado::EstadoDoWorker {
+            fontes: std::collections::BTreeMap::from([(
+                "pluggy".to_owned(),
+                sbf_worker::estado::EstadoDaFonte {
+                    dado_ate: Some(1_795_176_000),
+                    ..Default::default()
+                },
+            )]),
+            ..Default::default()
+        };
+        std::fs::write(
+            dados.path().join("worker-estado.json"),
+            serde_json::to_string(&estado).unwrap(),
+        )
+        .unwrap();
+        let p = plano(cofre.path()).com_dados_em(Some(dados.path().to_path_buf()));
+        // A de outubro (dia 28) está em atraso no ciclo anterior.
+        let anterior = ciclo_de_hoje().anterior();
+        let sem = p.visao_do_ciclo(anterior, HOJE).unwrap();
+        assert_eq!(sem.linhas[0].banco_cego, None, "sem vigia, nada muda");
+
+        let mut s = PlanejamentoSqlite::novo(
+            Banco::abrir(cofre.path().join("planejamento.sqlite")).unwrap(),
+            Box::new(SemSaldos),
+        );
+        s.aplicar(
+            Alteracao::DefinirVigias {
+                recorrente: id,
+                desde: Competencia { ano: 2026, mes: 10 },
+                vigias: Some(vec![Vigia {
+                    id: "v1".into(),
+                    estado: EstadoDoVigia::Ativo,
+                    procura: Procura::Banco {
+                        conta: None,
+                        quem: Quem {
+                            texto: Some("diarista exemplo".into()),
+                            ..Quem::default()
+                        },
+                    },
+                    faixa: None,
+                }]),
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+        let com = p.visao_do_ciclo(anterior, HOJE).unwrap();
+        assert_eq!(
+            com.linhas[0].banco_cego,
+            Some(sbf_hub::BancoCego { dias: Some(5) })
+        );
+        // A que ainda vai vencer (28/11) não insinua atraso nem precisa da frase.
+        let atual = p.visao_do_ciclo(ciclo_de_hoje(), HOJE).unwrap();
+        assert_eq!(atual.linhas[0].banco_cego, None);
     }
 }

@@ -40,11 +40,11 @@ pub use plano::{
     AUTOR_HUB, AcaoDeDecidir, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerDecisao,
     AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados,
     AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar, AchadoDoHub, AplicadaDoHub,
-    DecisaoDoHub, DecisoesDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LigavelDoHub,
-    LimitesDosCiclos, LinhaDoHub, MotivoDaDecisao, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
-    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PausaDaLinha, PerguntaDoHub, PlanoDoHub,
-    PreTesteDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, RespondidaDoHub, RespostaDoHub,
-    ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    BancoCego, DecisaoDoHub, DecisoesDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha,
+    LigavelDoHub, LimitesDosCiclos, LinhaDoHub, MotivoDaDecisao, MotivoDaRecusa, NaturezaDaLinha,
+    OpcaoDoHub, OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PausaDaLinha, PerguntaDoHub,
+    PlanoDoHub, PreTesteDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, RespondidaDoHub,
+    RespostaDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 pub use ponte::{
     Atendimento, Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, ProcessadorDeOrdens,
