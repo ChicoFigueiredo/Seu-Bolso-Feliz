@@ -42,6 +42,7 @@ pub struct Indice {
     /// `(id, rótulo)` das ações habilitadas.
     pub acoes: Vec<(String, String)>,
     pub pode_coletar: bool,
+    pub tem_rita: bool,
     /// Perguntas esperando o Decidir.
     pub perguntas: usize,
 }
@@ -59,6 +60,8 @@ pub enum Alvo {
     Documentos(String),
     Coletar,
     Decidir,
+    /// Mandar o texto à Rita.
+    Rita(String),
 }
 
 /// Uma linha da barra.
@@ -213,6 +216,13 @@ pub fn itens(texto: &str, indice: &Indice) -> Vec<Item> {
                 .map(|(id, rotulo)| Item::novo(rotulo.clone(), "ação", Alvo::Acao(id.clone()))),
         );
         let buscado = texto.trim();
+        if r.is_empty() && indice.tem_rita {
+            r.push(Item::novo(
+                format!("Pedir à Rita: {buscado}"),
+                "Rita",
+                Alvo::Rita(buscado.to_owned()),
+            ));
+        }
         r.push(Item::novo(
             format!("Procurar \u{201c}{buscado}\u{201d} nos documentos"),
             "acervo",
@@ -234,6 +244,8 @@ pub struct BarraUnica {
     pub(crate) confirmar: bool,
     /// O que ela sabe achar, lido ao abrir.
     pub(crate) indice: Option<Indice>,
+    /// A conversa com a Rita: fica entre uma abertura e outra.
+    pub rita: crate::rita_barra::Conversa,
 }
 
 impl BarraUnica {
@@ -245,12 +257,16 @@ impl BarraUnica {
         *self = Self {
             aberta: true,
             focar: true,
+            rita: std::mem::take(&mut self.rita),
             ..Self::default()
         };
     }
 
     pub fn fechar(&mut self) {
-        *self = Self::default();
+        *self = Self {
+            rita: std::mem::take(&mut self.rita),
+            ..Self::default()
+        };
     }
 
     /// Ctrl+K abre e fecha; aberta, as setas, o Enter e o Esc são dela. Roda antes de a casca
@@ -340,6 +356,7 @@ mod testes {
             telas: vec![("conexoes".into(), "Conexões".into())],
             acoes: vec![("casca.tela-cheia".into(), "Tela cheia".into())],
             pode_coletar: true,
+            tem_rita: true,
             perguntas: 2,
         }
     }
@@ -399,6 +416,24 @@ mod testes {
             r.last().map(|i| i.alvo.clone()),
             Some(Alvo::Documentos("nota fiscal".into()))
         );
+    }
+
+    #[test]
+    fn so_o_que_nao_casou_vai_a_rita() {
+        assert_eq!(
+            titulos("pause a assinatura")[0],
+            "Pedir à Rita: pause a assinatura"
+        );
+        assert!(
+            !titulos("agua")
+                .iter()
+                .any(|t| t.starts_with("Pedir à Rita"))
+        );
+        let sem = Indice::default();
+        assert!(matches!(
+            itens("qualquer", &sem)[0].alvo,
+            Alvo::Documentos(_)
+        ));
     }
 
     #[test]

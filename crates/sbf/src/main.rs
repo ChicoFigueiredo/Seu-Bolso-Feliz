@@ -361,6 +361,7 @@ fn app_de_demonstracao() -> Result<App, String> {
         _ => {}
     }
     janela.ligar_estacao(Box::new(livro.clone()));
+    let rita_ficticia = Box::new(sbf_janela::rita_barra::RitaFicticia);
     let agora = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
@@ -425,6 +426,7 @@ fn app_de_demonstracao() -> Result<App, String> {
     let mut app = App::novo(janela, Box::new(consulta), Box::new(comandos), barra)
         .map_err(|e| format!("os temas não carregaram: {e}"))?;
     app.cena = cena;
+    app.casca.app.barra_unica.rita.ligar(rita_ficticia);
     Ok(app)
 }
 

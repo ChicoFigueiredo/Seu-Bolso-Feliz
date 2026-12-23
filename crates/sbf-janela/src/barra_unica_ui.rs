@@ -2,6 +2,7 @@
 
 use bancada_casca::ids;
 use egui::{Align, Align2, CornerRadius, FontId, Id, Layout, Margin, RichText, Sense, Ui, vec2};
+use sbf_rita::ordens::Ordem;
 
 use crate::app::AppSbf;
 use crate::areas;
@@ -10,6 +11,7 @@ use crate::ciclo::Fluxo;
 use crate::controle::AcaoDoControle;
 use crate::controle_ui::PedidoDoControle;
 use crate::navegacao::{Destino, Pedido};
+use crate::rita_barra::PedidoDaConversa;
 use crate::tema;
 
 /// As telas que a barra abre pelo nome: as que saíram do menu também.
@@ -40,7 +42,8 @@ pub(crate) fn telas() -> Vec<(String, String)> {
 }
 
 /// As Ações da casca que o menu escondido tinha.
-const DA_CASCA: [(&str, &str); 4] = [
+const DA_CASCA: [(&str, &str); 5] = [
+    ("casca.painel.rita", "Rita: padrão deste documento"),
     (ids::MODO_FOCO, "Menu clássico (F10)"),
     (ids::TELA_CHEIA, "Tela cheia (F11)"),
     (ids::DENSIDADE_COMPACTA, "Densidade compacta"),
@@ -85,12 +88,20 @@ impl AppSbf {
             telas: telas(),
             acoes,
             pode_coletar: j.oficina.ligada(),
+            tem_rita: self.barra_unica.rita.ligada(),
             perguntas,
         }
     }
 
     /// Desenha a barra, se aberta, e faz o que a pessoa escolheu.
     pub(crate) fn barra_unica_ui(&mut self, ctx: &egui::Context) {
+        if self.barra_unica.rita.recolher() {
+            // A Rita pode ter escrito no planejamento por fora da janela.
+            self.janela.get_mut().reler();
+            ctx.request_repaint();
+        } else if self.barra_unica.rita.esperando() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(150));
+        }
         if !self.barra_unica.aberta() {
             return;
         }
@@ -102,6 +113,7 @@ impl AppSbf {
         let p = tema::paleta(ctx);
         let id = Id::new("sbf-barra-unica");
         let mut escolhido: Option<Alvo> = None;
+        let mut pedidos = Vec::new();
         let barra = &mut self.barra_unica;
         let modal = egui::Modal::new(id)
             .area(
@@ -132,9 +144,13 @@ impl AppSbf {
                 if campo.changed() {
                     barra.selecionado = 0;
                 }
+                pedidos = barra.rita.desenhar(ui);
+                // Com a conversa na tela e o campo vazio, a lista espera.
+                let conversando = barra.rita.esperando() || barra.rita.resposta().is_some();
                 let lista = barra
                     .indice
                     .as_ref()
+                    .filter(|_| !(conversando && barra.texto.trim().is_empty()))
                     .map(|i| itens(&barra.texto, i))
                     .unwrap_or_default();
                 barra.selecionado = barra.selecionado.min(lista.len().saturating_sub(1));
@@ -150,7 +166,7 @@ impl AppSbf {
                             }
                         }
                     });
-                if lista.is_empty() {
+                if lista.is_empty() && !conversando {
                     ui.add_space(6.0);
                     ui.label(
                         RichText::new("Nada com esse nome. Tente \u{201c}paguei a água\u{201d}.")
@@ -161,15 +177,55 @@ impl AppSbf {
         if modal.backdrop_response.clicked() {
             self.barra_unica.fechar();
         }
-        if let Some(alvo) = escolhido {
-            self.barra_unica.fechar();
-            self.fazer(ctx, alvo);
+        for pedido in pedidos {
+            match pedido {
+                PedidoDaConversa::Cancelar => self.barra_unica.rita.cancelar(),
+                PedidoDaConversa::Controle(id, p) => {
+                    self.barra_unica.rita.marcar_feito(id);
+                    self.janela.get_mut().pedir(Pedido::Controle(p));
+                    self.processar(ctx);
+                }
+                PedidoDaConversa::Responder(pergunta, opcao) => {
+                    let hoje = self.janela.get_mut().hoje_do_controle();
+                    let mut ordem = Ordem::nova("", format!("escolho: {}", opcao.rotulo), hoje);
+                    ordem.responde_a = Some((pergunta.id.clone(), opcao.id));
+                    ordem.pergunta_aberta = Some(pergunta);
+                    self.barra_unica.rita.enviar(ordem);
+                }
+            }
             ctx.request_repaint();
+        }
+        match escolhido {
+            // A barra fica aberta: a resposta aparece nela.
+            Some(Alvo::Rita(texto)) if !self.barra_unica.rita.esperando() => {
+                let hoje = self.janela.get_mut().hoje_do_controle();
+                let mut ordem = Ordem::nova("", texto, hoje);
+                // A ocorrência com a Prova aberta é "a que a tela mostrava".
+                let controle = &self.janela.get_mut().controle;
+                ordem.ocorrencia = controle
+                    .selecionada
+                    .as_ref()
+                    .filter(|_| controle.ciclo.prova_aberta)
+                    .map(ToString::to_string);
+                self.barra_unica.rita.enviar(ordem);
+                self.barra_unica.texto.clear();
+                self.barra_unica.focar = true;
+                ctx.request_repaint();
+            }
+            Some(Alvo::Rita(_)) => {}
+            Some(alvo) => {
+                self.barra_unica.fechar();
+                self.fazer(ctx, alvo);
+                ctx.request_repaint();
+            }
+            None => {}
         }
     }
 
     fn fazer(&mut self, ctx: &egui::Context, alvo: Alvo) {
         match alvo {
+            // Tratado sem fechar a barra.
+            Alvo::Rita(_) => {}
             Alvo::Lugar(l) => bancada_casca::abrir(ctx, l.rota()),
             Alvo::Tela(rota) => bancada_casca::abrir(ctx, rota),
             Alvo::Acao(id) => bancada_casca::executar(ctx, id),

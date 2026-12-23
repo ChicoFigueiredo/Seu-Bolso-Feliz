@@ -310,6 +310,9 @@ impl AppDoInventario {
                     Ok(mut app) => {
                         app.estacao = ligacao;
                         app.mostrar_worker = true;
+                        app.casca.app.barra_unica.rita.ligar(Box::new(
+                            crate::rita_ordem::RitaDaJanela::nova(self.pasta.clone()),
+                        ));
                         self.janela = Some(app);
                     }
                     Err(e) => {

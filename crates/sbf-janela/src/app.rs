@@ -91,6 +91,9 @@ pub struct AppSbf {
     pub(crate) topo_da_pagina: Option<f32>,
     /// A contagem de Sem dono, lida uma vez por geração do planejamento.
     sem_dono: Option<(u64, usize)>,
+    /// O painel lateral do arranjo enxuto: a aba escolhida e se a pessoa o fechou.
+    lateral_ativa: Option<PainelDoDock>,
+    lateral_fechada: bool,
 }
 
 impl std::fmt::Debug for AppSbf {
@@ -198,6 +201,8 @@ impl AppSbf {
             topo_da_casca: 0.0,
             topo_da_pagina: None,
             sem_dono: None,
+            lateral_ativa: None,
+            lateral_fechada: false,
         }
     }
 
@@ -314,6 +319,8 @@ impl AppSbf {
         if std::mem::take(&mut j.reconhecimento.painel_pedido) {
             let id = id_do_painel(PainelDoDock::Reconhecimento);
             self.paineis_visiveis.insert(id.to_owned(), true);
+            self.lateral_ativa = Some(PainelDoDock::Reconhecimento);
+            self.lateral_fechada = false;
             // Mostra o painel E o deixa como a aba ativa da pilha (antes ele só aparecia,
             // atrás da aba aberta). O pedido é idempotente.
             bancada_casca::mostrar_painel(ctx, id);
@@ -415,6 +422,79 @@ impl AppSbf {
     /// O que se desenha por cima da casca.
     pub fn depois_da_casca(&mut self, ctx: &egui::Context) {
         self.barra_unica_ui(ctx);
+    }
+
+    /// Sem o menu clássico não há dock: os painéis que ele mostrava (Detalhe, Prévia,
+    /// Reconhecimento...) vão num painel à direita, só quando há o que mostrar.
+    fn lateral(&mut self, ui: &mut egui::Ui, destino: &Destino) {
+        let visivel = |p: &PainelDoDock| {
+            self.paineis_visiveis
+                .get(id_do_painel(*p))
+                .copied()
+                .unwrap_or(false)
+        };
+        let chamados = [PainelDoDock::Reconhecimento, PainelDoDock::Rita]
+            .into_iter()
+            .any(|p| visivel(&p));
+        let cabe = ui.available_width() >= 900.0;
+        // O Ciclo tem a sua Prova.
+        let ciclo = *destino == Destino::AreaFutura(crate::lugares::ROTA_DO_CICLO);
+        let ha_foco = self.janela.borrow().foco().is_some();
+        if !cabe || !(chamados || (ha_foco && !ciclo)) {
+            return;
+        }
+        let documento = matches!(destino, Destino::Item(_) | Destino::Area(Area::Documentos));
+        let abas: Vec<PainelDoDock> = PainelDoDock::TODOS
+            .into_iter()
+            .filter(|p| visivel(p) || (documento && *p == PainelDoDock::Rita))
+            .collect();
+        let Some(&primeira) = abas.first() else {
+            return;
+        };
+        if self.lateral_fechada {
+            egui::Panel::right("sbf.lateral.fechada")
+                .resizable(false)
+                .default_size(36.0)
+                .show(ui, |ui| {
+                    if ui
+                        .button("\u{2039}")
+                        .on_hover_text("Painel lateral")
+                        .clicked()
+                    {
+                        self.lateral_fechada = false;
+                    }
+                });
+            return;
+        }
+        let mut ativa = self
+            .lateral_ativa
+            .filter(|p| abas.contains(p))
+            .unwrap_or(primeira);
+        egui::Panel::right("sbf.lateral")
+            .resizable(true)
+            .default_size(360.0)
+            .size_range(280.0..=560.0)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    for p in &abas {
+                        if ui.selectable_label(*p == ativa, p.titulo()).clicked() {
+                            ativa = *p;
+                        }
+                    }
+                    if ui
+                        .button("\u{2715}")
+                        .on_hover_text("Fechar o painel")
+                        .clicked()
+                    {
+                        self.lateral_fechada = true;
+                    }
+                });
+                ui.separator();
+                self.lateral_ativa = Some(ativa);
+                self.janela
+                    .get_mut()
+                    .dock_ui(ui, self.consulta.as_ref(), ativa);
+            });
     }
 
     pub fn consulta(&self) -> &dyn Consulta {
@@ -767,7 +847,13 @@ impl AppCasca for AppSbf {
             let mut painel_ids: Vec<String> = Vec::new();
             let mut ribbon_ids: Vec<&str> = Vec::new();
             if aba == Aba::Exibir {
-                painel_ids = self.paineis().iter().map(|p| ids::painel(&p.id)).collect();
+                // A Rita saiu do menu: fala-se com ela pela barra (Ctrl+K).
+                painel_ids = self
+                    .paineis()
+                    .iter()
+                    .filter(|p| p.id != id_do_painel(PainelDoDock::Rita))
+                    .map(|p| ids::painel(&p.id))
+                    .collect();
                 ribbon_ids = vec![
                     ids::RIBBON_CLASSICO,
                     ids::RIBBON_SIMPLES,
@@ -1081,6 +1167,9 @@ impl AppCasca for AppSbf {
             self.guardar_preferencias(&ctx);
             self.arrastar(&ctx);
             self.despachar_mensagens(&ctx, &destino);
+        }
+        if local == Local::Centro && self.janela.get_mut().enxuta {
+            self.lateral(ui, &destino);
         }
         let AppSbf {
             janela,

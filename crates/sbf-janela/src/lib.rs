@@ -68,6 +68,7 @@ pub mod reconhecimento_regras_ui;
 pub mod reconhecimento_ui;
 pub mod regras;
 pub mod regras_ui;
+pub mod rita_barra;
 pub mod rita_ui;
 pub mod ronda;
 pub mod roteiros;
