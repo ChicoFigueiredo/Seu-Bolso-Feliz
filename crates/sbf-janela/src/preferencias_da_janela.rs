@@ -463,7 +463,7 @@ mod testes {
             PreferenciasDaJanela::carregar(&a),
             PreferenciasDaJanela::default()
         );
-        // O padrão abre com cartões e faixa ligados, no ciclo, sem filtro.
+        // O padrão abre sem os cartões, com as atrasadas à vista e sem filtro.
         let d = PreferenciasDaJanela::default().controle;
         assert!(!d.resumo_aberto && d.atrasadas_abertas);
         assert_eq!(d.filtro, Filtro::Todos);
@@ -476,7 +476,8 @@ mod testes {
         std::fs::write(&a, r#"{"zoom": 1.5}"#).unwrap();
         let p = PreferenciasDaJanela::carregar(&a);
         assert_eq!(p.zoom_antigo, Some(1.5));
-        assert!(p.controle.resumo_aberto);
+        // Os cartões nascem desligados, mesmo para quem os tinha no arquivo antigo.
+        assert!(!p.controle.resumo_aberto);
     }
 
     #[test]

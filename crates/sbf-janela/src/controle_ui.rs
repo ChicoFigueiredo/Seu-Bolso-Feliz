@@ -3429,7 +3429,7 @@ mod testes {
         assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
         // Sem mudar nada, não grava de novo.
         assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(false));
-        j.controle.resumo_aberto = false;
+        j.controle.resumo_aberto = true;
         assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
         j.largura_da_lateral = Some(350.0);
         assert_eq!(j.guardador.quadro(&j.preferencias_atuais()), Ok(true));
@@ -3439,7 +3439,7 @@ mod testes {
         k.ligar_planejamento(Box::new(PlanejamentoFicticio::novo(hoje())));
         assert_eq!(k.restaurar_preferencias(Some(arquivo)), None);
         assert_eq!(k.largura_da_lateral, Some(350.0));
-        assert!(!k.controle.resumo_aberto);
+        assert!(k.controle.resumo_aberto);
     }
 
     #[test]

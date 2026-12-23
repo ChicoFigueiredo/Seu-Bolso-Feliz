@@ -22,21 +22,6 @@ pub const MESES_PARA_FRENTE: i32 = HORIZONTE_MESES as i32 - 1;
 /// Quantas próximas ocorrências a aba mostra de início, e quantas "Mostrar mais" soma.
 pub const PROXIMAS_DE_INICIO: u16 = 24;
 
-const MESES: [&str; 12] = [
-    "janeiro",
-    "fevereiro",
-    "março",
-    "abril",
-    "maio",
-    "junho",
-    "julho",
-    "agosto",
-    "setembro",
-    "outubro",
-    "novembro",
-    "dezembro",
-];
-
 /// `2026-11` → `11/2026`.
 pub fn competencia_texto(c: Competencia) -> String {
     format!("{:02}/{:04}", c.mes, c.ano)
@@ -50,15 +35,6 @@ pub fn data_texto(d: Data) -> String {
 /// `5/11` (sem o ano, para as notas curtas).
 fn dia_mes(d: Data) -> String {
     format!("{:02}/{:02}", d.dia, d.mes)
-}
-
-/// `novembro de 2026`.
-pub fn mes_por_extenso(c: Competencia) -> String {
-    format!(
-        "{} de {}",
-        MESES[usize::from(c.mes.clamp(1, 12)) - 1],
-        c.ano
-    )
 }
 
 // ---------------------------------------------------------------------------------------
