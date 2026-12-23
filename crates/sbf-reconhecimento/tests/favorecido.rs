@@ -219,6 +219,7 @@ fn movimento_de_exemplo(id: &str) -> MovimentoDoExtrato {
         tipo: "debito".into(),
         contraparte: Some("Fulana de Tal".into()),
         contraparte_doc: Some(DOC.into()),
+        cnpj_do_comerciante: None,
     }
 }
 

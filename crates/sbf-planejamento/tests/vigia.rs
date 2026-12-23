@@ -1,0 +1,881 @@
+//! O motor de vigias (spec 19 §3.2), uma regra por vez. Dados fictícios.
+
+use sbf_planejamento::{
+    Acao, Achado, Centavos, Certeza, Competencia, Conciliacao, Data, DocumentoAchado,
+    EntradaDaRodada, EstadoDaOcorrencia, EstadoDoVigia, Faixa, Fonte, IdOcorrencia, Motivo,
+    MovimentoDoExtrato, Natureza, Ocorrencia, Paga, Pergunta, Procura, Quem, Recusa, Rodada, Vigia,
+    VigiasDoCompromisso, Vinculo, avaliar, pre_testar, rascunhos_do_historico,
+};
+
+fn data(mes: u8, dia: u8) -> Data {
+    Data::nova(2026, mes, dia).expect("data")
+}
+
+const HOJE: (u8, u8) = (11, 16);
+
+fn comp(mes: u8) -> Competencia {
+    Competencia { ano: 2026, mes }
+}
+
+fn id(rec: &str, mes: u8) -> IdOcorrencia {
+    IdOcorrencia {
+        recorrente: rec.into(),
+        competencia: comp(mes),
+        parcela: None,
+    }
+}
+
+/// Uma ocorrência de saída que vence no dia `dia` do mês.
+fn ocorrencia(rec: &str, mes: u8, dia: u8, previsto: i64) -> Ocorrencia {
+    let vencimento = data(mes, dia);
+    Ocorrencia {
+        id: id(rec, mes),
+        nome: rec.into(),
+        grupo: "Geral".into(),
+        subgrupo: None,
+        posicao: 1,
+        natureza: Natureza::Saida,
+        vencimento,
+        vencimento_original: vencimento,
+        previsto: Some(Centavos(previsto)),
+        certeza: Certeza::Confirmado,
+        fonte: Fonte::Usuario,
+        pago_informado: None,
+        conciliado: None,
+        estado: if vencimento < data(HOJE.0, HOJE.1) {
+            EstadoDaOcorrencia::EmAtraso
+        } else {
+            EstadoDaOcorrencia::Prevista
+        },
+        parcela: None,
+        conta: None,
+        centro: None,
+        fornecedor: None,
+        versao: "v".into(),
+        calculo: None,
+        prazo_desconhecido: false,
+        sugestao_de_conciliacao: false,
+    }
+}
+
+fn faixa(de: i64, ate: i64) -> Option<Faixa> {
+    Some(Faixa {
+        de: Centavos(de),
+        ate: Centavos(ate),
+    })
+}
+
+fn quem(texto: &str) -> Quem {
+    Quem {
+        texto: Some(texto.into()),
+        ..Quem::default()
+    }
+}
+
+fn banco(id: &str, texto: &str, f: Option<Faixa>) -> Vigia {
+    Vigia {
+        id: id.into(),
+        estado: EstadoDoVigia::Ativo,
+        procura: Procura::Banco {
+            conta: None,
+            quem: quem(texto),
+        },
+        faixa: f,
+    }
+}
+
+fn de_documento(id: &str, tipo: &str, nome: &str, f: Option<Faixa>) -> Vigia {
+    Vigia {
+        id: id.into(),
+        estado: EstadoDoVigia::Ativo,
+        procura: Procura::Documento {
+            tipo: Some(tipo.into()),
+            quem: Quem {
+                nome: Some(nome.into()),
+                ..Quem::default()
+            },
+        },
+        faixa: f,
+    }
+}
+
+fn vigias(rec: &str, lista: Vec<Vigia>) -> VigiasDoCompromisso {
+    VigiasDoCompromisso {
+        recorrente: rec.into(),
+        desde: comp(1),
+        vigias: lista,
+    }
+}
+
+fn debito(id: &str, mes: u8, dia: u8, valor: i64, descricao: &str) -> MovimentoDoExtrato {
+    MovimentoDoExtrato {
+        movimento: id.into(),
+        data: data(mes, dia),
+        valor: Centavos(-valor),
+        conta_do_extrato: "BANCO · 1".into(),
+        descricao: descricao.into(),
+        tipo: "debito".into(),
+        contraparte: None,
+        contraparte_doc: None,
+        cnpj_do_comerciante: None,
+    }
+}
+
+fn documento(sha: &str, tipo: &str, valor: i64, mes: u8, dia: u8) -> DocumentoAchado {
+    DocumentoAchado {
+        sha256: sha.into(),
+        nome: format!("{sha}.pdf"),
+        tipo: tipo.into(),
+        favorecido: Some("Energia Exemplo".into()),
+        doc: None,
+        valor: Some(Centavos(valor)),
+        data: Some(data(mes, dia)),
+        vencimento: None,
+        competencia: None,
+        comprova_pagamento: tipo == "comprovante",
+        canal_filtrado: false,
+    }
+}
+
+/// Uma luz com vigia de 90 a 110, e a ocorrência de novembro (vence dia 10).
+fn caso_da_luz() -> EntradaDaRodada {
+    let mut e = EntradaDaRodada::vazia(data(HOJE.0, HOJE.1));
+    e.ocorrencias = vec![ocorrencia("luz", 11, 10, 10_000)];
+    e.vigias = vec![vigias(
+        "luz",
+        vec![banco("v1", "energia exemplo", faixa(9_000, 11_000))],
+    )];
+    e
+}
+
+fn conciliar_acoes(r: &Rodada) -> Vec<(String, String, i64)> {
+    r.acoes
+        .iter()
+        .filter_map(|a| match a {
+            Acao::Conciliar {
+                ocorrencia,
+                movimento,
+                valor,
+                ..
+            } => Some((ocorrencia.to_string(), movimento.clone(), valor.0)),
+            Acao::Vincular { .. } => None,
+        })
+        .collect()
+}
+
+fn motivos(r: &Rodada) -> Vec<Motivo> {
+    r.perguntas.iter().map(|p| p.motivo).collect()
+}
+
+fn so(r: &Rodada, motivo: Motivo) -> &Pergunta {
+    let lista: Vec<&Pergunta> = r.perguntas.iter().filter(|p| p.motivo == motivo).collect();
+    assert_eq!(lista.len(), 1, "perguntas: {:?}", motivos(r));
+    lista[0]
+}
+
+fn chaves(p: &Pergunta) -> Vec<&str> {
+    p.achados.iter().map(Achado::chave).collect()
+}
+
+/// Faz na entrada o que o serviço faria com as ações da rodada.
+fn aplicar(e: &mut EntradaDaRodada, r: &Rodada) {
+    for acao in &r.acoes {
+        match acao {
+            Acao::Conciliar {
+                ocorrencia,
+                movimento,
+                valor,
+                data,
+                ..
+            } => {
+                e.conciliacoes.push(Conciliacao {
+                    ocorrencia: ocorrencia.clone(),
+                    movimento: movimento.clone(),
+                    valor: *valor,
+                    data: *data,
+                    confirmada: true,
+                });
+                let o = e
+                    .ocorrencias
+                    .iter_mut()
+                    .find(|o| o.id == *ocorrencia)
+                    .expect("ocorrência");
+                o.conciliado = Some(o.conciliado.unwrap_or_default() + *valor);
+                o.estado = EstadoDaOcorrencia::Conciliada;
+            }
+            Acao::Vincular {
+                ocorrencia,
+                sha256,
+                informar,
+                ..
+            } => {
+                let comprova = e
+                    .documentos
+                    .iter()
+                    .any(|d| d.sha256 == *sha256 && d.comprova_pagamento);
+                e.vinculados.push(Vinculo {
+                    recorrente: ocorrencia.recorrente.clone(),
+                    ocorrencia: Some(ocorrencia.clone()),
+                    sha256: sha256.clone(),
+                    comprova,
+                });
+                if let Some((valor, _)) = informar {
+                    let o = e
+                        .ocorrencias
+                        .iter_mut()
+                        .find(|o| o.id == *ocorrencia)
+                        .expect("ocorrência");
+                    o.pago_informado = Some(*valor);
+                    o.estado = EstadoDaOcorrencia::PagoInformado;
+                }
+            }
+        }
+    }
+}
+
+// -------------------------------------------------------------------- regra 1: janela
+
+#[test]
+fn a_janela_comeca_no_dia_seguinte_ao_vencimento_anterior() {
+    let mut e = caso_da_luz();
+    let mut outubro = ocorrencia("luz", 10, 10, 10_000);
+    outubro.estado = EstadoDaOcorrencia::Dispensada;
+    e.ocorrencias.push(outubro);
+    e.movimentos = vec![debito("m-velho", 10, 10, 10_000, "PIX ENERGIA EXEMPLO")];
+    assert!(avaliar(&e).acoes.is_empty(), "é da janela de outubro");
+    e.movimentos = vec![debito("m", 10, 11, 10_000, "PIX ENERGIA EXEMPLO")];
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-11".to_owned(), "m".to_owned(), 10_000)]
+    );
+}
+
+#[test]
+fn nada_vencido_antes_do_inicio_recebe_prova() {
+    let mut e = caso_da_luz();
+    let mut outubro = ocorrencia("luz", 10, 10, 10_000);
+    outubro.estado = EstadoDaOcorrencia::Prevista;
+    e.ocorrencias.push(outubro);
+    e.inicio = Some(data(10, 15));
+    e.movimentos = vec![
+        debito("m-antes", 10, 12, 10_000, "ENERGIA EXEMPLO"),
+        debito("m-depois", 11, 9, 10_000, "ENERGIA EXEMPLO"),
+    ];
+    let r = avaliar(&e);
+    assert_eq!(
+        conciliar_acoes(&r),
+        [("luz:2026-11".to_owned(), "m-depois".to_owned(), 10_000)]
+    );
+}
+
+// ---------------------------------------------------- regras 2 e 3: identidade e sinal
+
+#[test]
+fn identidade_vem_antes_do_valor_e_compara_palavras_inteiras() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLOS LTDA")];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty() && r.perguntas.is_empty());
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "Pix Enérgia Exemplo S.A.")];
+    assert_eq!(avaliar(&e).acoes.len(), 1);
+}
+
+#[test]
+fn a_conta_do_vigia_e_exigida() {
+    let mut e = caso_da_luz();
+    if let Procura::Banco { conta, .. } = &mut e.vigias[0].vigias[0].procura {
+        *conta = Some("BANCO · 2".into());
+    }
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    assert!(avaliar(&e).acoes.is_empty());
+    e.movimentos[0].conta_do_extrato = "banco · 2".into();
+    assert_eq!(avaliar(&e).acoes.len(), 1);
+}
+
+#[test]
+fn documento_mascarado_compara_so_os_digitos_visiveis() {
+    let mut e = caso_da_luz();
+    if let Procura::Banco { quem, .. } = &mut e.vigias[0].vigias[0].procura {
+        *quem = Quem {
+            doc: Some("12345678901".into()),
+            ..Quem::default()
+        };
+    }
+    let com = |doc: &str| {
+        let mut e = e.clone();
+        let mut m = debito("m", 11, 10, 10_000, "PIX ENVIADO");
+        m.contraparte_doc = Some(doc.into());
+        e.movimentos = vec![m];
+        avaliar(&e).acoes.len()
+    };
+    assert_eq!(com("***.456.789-**"), 1);
+    assert_eq!(com("123.456.789-01"), 1);
+    assert_eq!(com("***.456.780-**"), 0, "um dígito visível diferente");
+    assert_eq!(com("***.***.**9-01"), 0, "menos de 4 dígitos visíveis");
+    assert_eq!(
+        com("456.789"),
+        0,
+        "sem máscara, tem de ser o documento inteiro"
+    );
+}
+
+#[test]
+fn saida_so_casa_debito_e_entrada_so_credito() {
+    let mut e = caso_da_luz();
+    let mut credito = debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO");
+    credito.valor = Centavos(10_000);
+    e.movimentos = vec![credito.clone()];
+    assert!(avaliar(&e).acoes.is_empty());
+    e.ocorrencias[0].natureza = Natureza::Entrada;
+    assert_eq!(avaliar(&e).acoes.len(), 1);
+    e.movimentos = vec![debito("d", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    assert!(avaliar(&e).acoes.is_empty());
+}
+
+#[test]
+fn transferencia_interna_fatura_investimento_e_estorno_ficam_fora() {
+    for tipo in [
+        "transferencia_interna",
+        "pagamento_fatura",
+        "investimento",
+        "estorno",
+    ] {
+        let mut e = caso_da_luz();
+        let mut m = debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO");
+        m.tipo = tipo.into();
+        e.movimentos = vec![m];
+        assert!(avaliar(&e).acoes.is_empty(), "{tipo}");
+    }
+}
+
+// ------------------------------------------------- regras 4 e 5: único, a mais antiga
+
+#[test]
+fn candidato_unico_dentro_da_faixa_concilia_e_nao_repete() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m", 11, 10, 10_500, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert_eq!(
+        conciliar_acoes(&r),
+        [("luz:2026-11".to_owned(), "m".to_owned(), 10_500)]
+    );
+    assert!(r.perguntas.is_empty());
+    aplicar(&mut e, &r);
+    assert_eq!(avaliar(&e), Rodada::default(), "idempotente");
+}
+
+#[test]
+fn vigia_em_outra_vigencia_nao_vale() {
+    let mut e = caso_da_luz();
+    e.vigias[0].desde = comp(12);
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    assert_eq!(avaliar(&e), Rodada::default());
+}
+
+#[test]
+fn com_duas_abertas_o_pagamento_vai_para_a_mais_antiga() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 10, 10, 10_000));
+    e.movimentos = vec![debito("m", 11, 9, 10_000, "ENERGIA EXEMPLO")];
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-10".to_owned(), "m".to_owned(), 10_000)]
+    );
+}
+
+#[test]
+fn dois_meses_atrasados_e_dois_pagamentos_um_para_cada() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 10, 10, 10_000));
+    e.movimentos = vec![
+        debito("m2", 11, 12, 10_100, "ENERGIA EXEMPLO"),
+        debito("m1", 11, 9, 10_000, "ENERGIA EXEMPLO"),
+    ];
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [
+            ("luz:2026-10".to_owned(), "m1".to_owned(), 10_000),
+            ("luz:2026-11".to_owned(), "m2".to_owned(), 10_100),
+        ]
+    );
+}
+
+#[test]
+fn a_competencia_do_documento_vence_a_ocorrencia_mais_antiga() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 10, 10, 10_000));
+    e.vigias = vec![vigias(
+        "luz",
+        vec![de_documento("d1", "boleto", "energia exemplo", None)],
+    )];
+    let mut boleto = documento("sha1", "boleto", 10_000, 11, 1);
+    boleto.competencia = Some(comp(11));
+    e.documentos = vec![boleto];
+    let r = avaliar(&e);
+    assert_eq!(
+        r.acoes,
+        [Acao::Vincular {
+            ocorrencia: id("luz", 11),
+            sha256: "sha1".into(),
+            vigia: "d1".into(),
+            informar: None,
+        }]
+    );
+    e.documentos[0].competencia = None;
+    assert!(
+        matches!(&avaliar(&e).acoes[..], [Acao::Vincular { ocorrencia, .. }] if *ocorrencia == id("luz", 10))
+    );
+}
+
+// --------------------------------------------------------------- regra 6: soma e sobra
+
+#[test]
+fn dois_debitos_somam_ate_a_faixa_e_antes_disso_pergunta() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m1", 11, 8, 4_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert_eq!(chaves(so(&r, Motivo::ForaDaFaixa)), ["m1"]);
+
+    e.movimentos
+        .push(debito("m2", 11, 12, 6_000, "ENERGIA EXEMPLO"));
+    let r = avaliar(&e);
+    assert_eq!(
+        conciliar_acoes(&r),
+        [
+            ("luz:2026-11".to_owned(), "m1".to_owned(), 4_000),
+            ("luz:2026-11".to_owned(), "m2".to_owned(), 6_000),
+        ]
+    );
+    assert!(r.perguntas.is_empty());
+    aplicar(&mut e, &r);
+    assert_eq!(avaliar(&e), Rodada::default());
+}
+
+#[test]
+fn a_sobra_da_soma_vai_para_a_proxima_aberta() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 12, 10, 10_000));
+    e.movimentos = vec![
+        debito("m1", 11, 8, 6_000, "ENERGIA EXEMPLO"),
+        debito("m2", 11, 12, 6_000, "ENERGIA EXEMPLO"),
+    ];
+    let r = avaliar(&e);
+    assert_eq!(
+        conciliar_acoes(&r),
+        [
+            ("luz:2026-11".to_owned(), "m1".to_owned(), 6_000),
+            ("luz:2026-11".to_owned(), "m2".to_owned(), 4_000),
+            ("luz:2026-12".to_owned(), "m2".to_owned(), 2_000),
+        ]
+    );
+    aplicar(&mut e, &r);
+    assert_eq!(
+        avaliar(&e),
+        Rodada::default(),
+        "o movimento não é usado além do valor"
+    );
+
+    // Dezembro ficou com 20,00 e completa com mais 80,00.
+    e.hoje = data(12, 9);
+    e.movimentos
+        .push(debito("m3", 12, 9, 8_000, "ENERGIA EXEMPLO"));
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-12".to_owned(), "m3".to_owned(), 8_000)]
+    );
+}
+
+#[test]
+fn um_pagamento_so_quita_dois_meses_atrasados_mas_nao_adianta_o_futuro() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 10, 10, 10_000));
+    e.movimentos = vec![debito("m", 11, 9, 20_000, "ENERGIA EXEMPLO")];
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [
+            ("luz:2026-10".to_owned(), "m".to_owned(), 10_000),
+            ("luz:2026-11".to_owned(), "m".to_owned(), 10_000),
+        ]
+    );
+    // Com o próximo ainda por vencer, o valor alto é pergunta.
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 12, 10, 10_000));
+    e.movimentos = vec![debito("m", 11, 9, 20_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert_eq!(motivos(&r), [Motivo::ForaDaFaixa]);
+}
+
+// ------------------------------------------------------------------- regra 7: empate
+
+#[test]
+fn dois_pix_identicos_nunca_sao_escolhidos() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("luz", 12, 10, 10_000));
+    e.movimentos = vec![
+        debito("m1", 11, 11, 10_000, "ENERGIA EXEMPLO"),
+        debito("m2", 11, 11, 10_000, "ENERGIA EXEMPLO"),
+    ];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    let p = so(&r, Motivo::Empate);
+    assert_eq!(p.ocorrencia, Some(id("luz", 11)));
+    assert_eq!(chaves(p), ["m1", "m2"]);
+    // O id é estável, mesmo com o extrato em outra ordem.
+    e.movimentos.reverse();
+    assert_eq!(so(&avaliar(&e), Motivo::Empate).id, p.id);
+}
+
+#[test]
+fn movimento_reivindicado_por_dois_compromissos_e_empate() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("outra", 11, 12, 10_000));
+    e.vigias.push(vigias(
+        "outra",
+        vec![banco("v2", "energia", faixa(9_000, 11_000))],
+    ));
+    e.movimentos = vec![debito("m", 11, 11, 10_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert_eq!(motivos(&r), [Motivo::Empate, Motivo::Empate]);
+    assert!(r.perguntas.iter().all(|p| chaves(p) == ["m"]));
+
+    // O usuário disse que não é de um: o outro fica sozinho e age.
+    e.recusas.push(Recusa {
+        recorrente: "outra".into(),
+        ocorrencia: Some(id("outra", 11)),
+        achado: "m".into(),
+    });
+    assert_eq!(
+        conciliar_acoes(&avaliar(&e)),
+        [("luz:2026-11".to_owned(), "m".to_owned(), 10_000)]
+    );
+}
+
+#[test]
+fn faixas_diferentes_separam_os_compromissos_sem_pergunta() {
+    let mut e = caso_da_luz();
+    e.ocorrencias.push(ocorrencia("outra", 11, 12, 50_000));
+    e.vigias.push(vigias(
+        "outra",
+        vec![banco("v2", "energia", faixa(40_000, 60_000))],
+    ));
+    e.movimentos = vec![debito("m", 11, 11, 10_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert_eq!(r.acoes.len(), 1);
+    assert!(r.perguntas.is_empty(), "{:?}", motivos(&r));
+}
+
+// --------------------------------------------- regra 8: fora da faixa e divergência
+
+#[test]
+fn fora_da_faixa_pergunta_e_nao_age() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m", 11, 10, 25_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    let p = so(&r, Motivo::ForaDaFaixa);
+    assert_eq!(p.vigia.as_deref(), Some("v1"));
+    assert_eq!(chaves(p), ["m"]);
+}
+
+#[test]
+fn banco_e_pago_informado_discordando_concilia_pelo_banco_e_pergunta() {
+    let mut e = caso_da_luz();
+    e.ocorrencias[0].pago_informado = Some(Centavos(9_900));
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert_eq!(r.acoes.len(), 1);
+    assert_eq!(chaves(so(&r, Motivo::Divergencia)), ["m"]);
+    let pergunta = so(&r, Motivo::Divergencia).id.clone();
+    aplicar(&mut e, &r);
+    let depois = avaliar(&e);
+    assert!(depois.acoes.is_empty());
+    assert_eq!(so(&depois, Motivo::Divergencia).id, pergunta);
+    e.respondidas.insert(pergunta);
+    assert_eq!(avaliar(&e), Rodada::default());
+
+    // Batendo, não há divergência.
+    e.respondidas.clear();
+    e.ocorrencias[0].pago_informado = Some(Centavos(10_000));
+    assert!(avaliar(&e).perguntas.is_empty());
+}
+
+#[test]
+fn uma_sugestao_pendente_nao_bloqueia_o_vigia() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    e.ocorrencias[0].sugestao_de_conciliacao = true;
+    e.conciliacoes.push(Conciliacao {
+        ocorrencia: id("luz", 11),
+        movimento: "m".into(),
+        valor: Centavos(10_000),
+        data: data(11, 10),
+        confirmada: false,
+    });
+    assert_eq!(avaliar(&e).acoes.len(), 1);
+}
+
+// ------------------------------------------------------------------ regra 9: rascunho
+
+#[test]
+fn rascunho_nunca_age_e_pergunta_uma_vez_com_o_pre_teste() {
+    let mut e = caso_da_luz();
+    e.vigias[0].vigias[0].estado = EstadoDoVigia::Rascunho;
+    e.ocorrencias.push(ocorrencia("luz", 12, 10, 10_000));
+    e.movimentos = vec![
+        debito("velho", 10, 9, 10_000, "ENERGIA EXEMPLO"),
+        debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO"),
+    ];
+    e.historico = vec![Paga {
+        ocorrencia: id("luz", 10),
+        vencimento: data(10, 10),
+        movimento: "velho".into(),
+        valor: Centavos(10_000),
+        data: data(10, 9),
+    }];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    let p = so(&r, Motivo::Rascunho);
+    let teste = p.pre_teste.as_ref().expect("pré-teste");
+    assert_eq!((teste.meses, teste.achados, teste.empates), (1, 1, 0));
+    assert!(teste.certeiro());
+
+    // Sem ocorrência no ciclo de hoje, nem pergunta.
+    e.ocorrencias = vec![ocorrencia("luz", 12, 10, 10_000)];
+    assert!(avaliar(&e).perguntas.is_empty());
+}
+
+// ------------------------------------------------------ regra 10: o desfeito não volta
+
+#[test]
+fn o_par_recusado_e_ignorado() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    e.recusas.push(Recusa {
+        recorrente: "luz".into(),
+        ocorrencia: Some(id("luz", 11)),
+        achado: "m".into(),
+    });
+    assert_eq!(avaliar(&e), Rodada::default());
+}
+
+// ------------------------------------------------------------------- regra 11: sem dono
+
+#[test]
+fn sem_dono_e_o_financeiro_que_nenhum_vigia_reivindica() {
+    let mut e = caso_da_luz();
+    e.vigias[0]
+        .vigias
+        .push(de_documento("d1", "boleto", "energia exemplo", None));
+    e.inicio = Some(data(11, 1));
+    let mut alheio = documento("alheio", "boleto", 5_000, 11, 3);
+    alheio.favorecido = Some("Gas Exemplo".into());
+    let mut antigo = alheio.clone();
+    antigo.sha256 = "antigo".into();
+    antigo.data = Some(data(10, 3));
+    let mut sem_padrao = documento("foto", "", 0, 11, 3);
+    sem_padrao.valor = None;
+    sem_padrao.favorecido = None;
+    sem_padrao.canal_filtrado = true;
+    let mut ruido = sem_padrao.clone();
+    ruido.sha256 = "ruido".into();
+    ruido.canal_filtrado = false;
+    e.documentos = vec![
+        documento("dono", "boleto", 10_000, 11, 3),
+        alheio,
+        antigo,
+        sem_padrao,
+        ruido,
+    ];
+    let r = avaliar(&e);
+    let sem_dono: Vec<&str> = r
+        .perguntas
+        .iter()
+        .filter(|p| p.motivo == Motivo::SemDono)
+        .flat_map(chaves)
+        .collect();
+    assert_eq!(sem_dono, ["alheio", "foto"]);
+}
+
+// --------------------------------------------------------------- regra 12: comprovante
+
+#[test]
+fn comprovante_sem_debito_vincula_e_informa_e_boleto_so_vincula() {
+    let mut e = caso_da_luz();
+    e.vigias = vec![vigias(
+        "luz",
+        vec![
+            banco("v1", "energia exemplo", faixa(9_000, 11_000)),
+            de_documento("c", "comprovante", "energia exemplo", None),
+            de_documento("b", "boleto", "energia exemplo", None),
+        ],
+    )];
+    e.documentos = vec![
+        documento("boleto", "boleto", 10_000, 11, 2),
+        documento("comp", "comprovante", 10_000, 11, 9),
+    ];
+    let r = avaliar(&e);
+    assert_eq!(
+        r.acoes,
+        [
+            Acao::Vincular {
+                ocorrencia: id("luz", 11),
+                sha256: "comp".into(),
+                vigia: "c".into(),
+                informar: Some((Centavos(10_000), data(11, 9))),
+            },
+            Acao::Vincular {
+                ocorrencia: id("luz", 11),
+                sha256: "boleto".into(),
+                vigia: "b".into(),
+                informar: None,
+            },
+        ]
+    );
+    assert!(r.perguntas.is_empty());
+    aplicar(&mut e, &r);
+    assert_eq!(avaliar(&e), Rodada::default());
+
+    // Chega o débito: o banco concilia, sem divergência.
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    let r = avaliar(&e);
+    assert_eq!(r.acoes.len(), 1);
+    assert!(r.perguntas.is_empty());
+}
+
+#[test]
+fn comprovante_junto_do_debito_nao_informa_pagamento() {
+    let mut e = caso_da_luz();
+    e.vigias[0]
+        .vigias
+        .push(de_documento("c", "comprovante", "energia exemplo", None));
+    e.movimentos = vec![debito("m", 11, 10, 10_000, "ENERGIA EXEMPLO")];
+    e.documentos = vec![documento("comp", "comprovante", 10_000, 11, 10)];
+    let r = avaliar(&e);
+    assert!(
+        matches!(r.acoes[1], Acao::Vincular { informar: None, .. }),
+        "{:?}",
+        r.acoes
+    );
+}
+
+#[test]
+fn documento_fora_da_faixa_ou_em_dobro_vira_pergunta() {
+    let mut e = caso_da_luz();
+    e.vigias = vec![vigias(
+        "luz",
+        vec![de_documento(
+            "b",
+            "boleto",
+            "energia exemplo",
+            faixa(9_000, 11_000),
+        )],
+    )];
+    e.documentos = vec![documento("caro", "boleto", 30_000, 11, 2)];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert_eq!(chaves(so(&r, Motivo::ForaDaFaixa)), ["caro"]);
+
+    e.documentos = vec![
+        documento("um", "boleto", 10_000, 11, 2),
+        documento("dois", "boleto", 10_000, 11, 3),
+    ];
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert_eq!(chaves(so(&r, Motivo::Empate)), ["um", "dois"]);
+}
+
+// -------------------------------------------------------------- pré-teste e rascunhos
+
+fn pagas(valores: &[(u8, i64)]) -> (Vec<Paga>, Vec<MovimentoDoExtrato>) {
+    valores
+        .iter()
+        .map(|&(mes, valor)| {
+            let mut m = debito(&format!("m{mes}"), mes, 9, valor, "PIX ENVIADO");
+            m.contraparte = Some("Fulana de Tal".into());
+            (
+                Paga {
+                    ocorrencia: id("diarista", mes),
+                    vencimento: data(mes, 10),
+                    movimento: m.movimento.clone(),
+                    valor: Centavos(valor),
+                    data: m.data,
+                },
+                m,
+            )
+        })
+        .unzip()
+}
+
+#[test]
+fn rascunho_exige_dois_pagamentos_e_da_folga_de_dez_por_cento_ou_cinco_reais() {
+    let (historico, movimentos) = pagas(&[(9, 20_000)]);
+    assert!(rascunhos_do_historico(&historico, &movimentos).is_empty());
+
+    let (historico, movimentos) = pagas(&[(9, 2_000), (10, 20_000)]);
+    let rascunho = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    assert_eq!(rascunho.estado, EstadoDoVigia::Rascunho);
+    assert_eq!(rascunho.faixa, faixa(1_500, 22_000));
+    let Procura::Banco { conta, quem } = &rascunho.procura else {
+        panic!("é do banco");
+    };
+    assert_eq!(conta.as_deref(), Some("BANCO · 1"));
+    assert_eq!(
+        quem.nome.as_deref(),
+        Some("fulana de tal"),
+        "nome antes de texto"
+    );
+    assert_eq!(quem.texto, None);
+    assert!(rascunho.motivo_de_invalidez().is_none());
+}
+
+#[test]
+fn rascunho_prefere_o_documento_e_cai_no_texto_quando_so_ha_descricao() {
+    let (historico, mut movimentos) = pagas(&[(9, 2_000), (10, 2_000)]);
+    for m in &mut movimentos {
+        m.contraparte_doc = Some("123.456.789-01".into());
+    }
+    let r = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    let quem = r.procura.quem();
+    assert_eq!(
+        (quem.doc.as_deref(), &quem.nome),
+        (Some("12345678901"), &None)
+    );
+    assert!(!format!("{r:?}").contains("12345678901"), "o Debug esconde");
+
+    for (n, m) in movimentos.iter_mut().enumerate() {
+        m.contraparte_doc = None;
+        m.contraparte = None;
+        m.descricao = format!("PGTO ACADEMIA EXEMPLO 00{n}");
+    }
+    let r = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    assert_eq!(
+        r.procura.quem().texto.as_deref(),
+        Some("pgto academia exemplo")
+    );
+
+    // Só palavras genéricas em comum: não há o que procurar.
+    for (n, m) in movimentos.iter_mut().enumerate() {
+        m.descricao = format!("PIX ENVIADO {n}");
+    }
+    assert!(rascunhos_do_historico(&historico, &movimentos).is_empty());
+}
+
+#[test]
+fn pre_teste_conta_achados_empates_e_meses_que_faltaram() {
+    let (historico, mut movimentos) = pagas(&[(8, 2_000), (9, 2_000), (10, 2_000)]);
+    let vigia = rascunhos_do_historico(&historico, &movimentos).remove(0);
+    let tudo = pre_testar(&vigia, &historico, &movimentos);
+    assert_eq!((tudo.meses, tudo.achados, tudo.empates), (3, 3, 0));
+
+    let mut gemeo = movimentos[1].clone();
+    gemeo.movimento = "gemeo".into();
+    movimentos.push(gemeo);
+    movimentos[2].contraparte = Some("Outra Pessoa".into());
+    let teste = pre_testar(&vigia, &historico, &movimentos);
+    assert_eq!((teste.meses, teste.achados, teste.empates), (3, 1, 1));
+    assert_eq!(teste.faltaram, [comp(10)]);
+    assert!(!teste.certeiro());
+}

@@ -59,6 +59,7 @@ fn movimento(
         tipo: tipo.into(),
         contraparte: None,
         contraparte_doc: None,
+        cnpj_do_comerciante: None,
     }
 }
 

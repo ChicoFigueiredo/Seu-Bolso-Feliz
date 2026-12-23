@@ -242,6 +242,7 @@ mod testes {
             tipo: "debito".into(),
             contraparte: Some("Fulana de Tal".into()),
             contraparte_doc: doc.map(Into::into),
+            cnpj_do_comerciante: None,
         }
     }
 

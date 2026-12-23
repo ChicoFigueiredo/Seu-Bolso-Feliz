@@ -45,6 +45,7 @@ impl Extrato {
             tipo: if valor > 0 { "credito" } else { "debito" }.to_owned(),
             contraparte: None,
             contraparte_doc: None,
+            cnpj_do_comerciante: None,
         });
     }
 }

@@ -33,6 +33,7 @@ mod projecao;
 mod resumo;
 mod rotulo;
 mod servico;
+mod vigia;
 
 pub use banco::{Banco, VERSAO_DO_ESQUEMA};
 pub use modelo::FABRICA_NOME_DO_MODELO;
@@ -49,6 +50,12 @@ pub use servico::hub::{
 };
 pub use servico::ordens_do_hub::{ESTADO_NOVA, OrdemDoHub, OrigemDaOrdem};
 pub use servico::propostas_do_hub::PropostaDoHubRegistrada;
+pub use vigia::{
+    Acao, Achado, ColetaDaFonte, DocumentoAchado, EntradaDaRodada, EstadoDoVigia, Faixa,
+    LuzDaProva, Luzes, Motivo, Paga, Pergunta, PreTeste, Procura, Quem, Recusa, Rodada, Vigia,
+    VigiasDoCompromisso, Vinculo, avaliar, id_da_pergunta, luzes_da_ocorrencia, pre_testar,
+    rascunhos_do_historico, vigentes,
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -537,6 +544,9 @@ pub struct MovimentoDoExtrato {
     /// O CPF/CNPJ da contraparte, às vezes formatado. Dado pessoal: nunca vai a log.
     #[serde(default)]
     pub contraparte_doc: Option<String>,
+    /// O CNPJ do estabelecimento, numa compra no cartão. Dado pessoal: nunca vai a log.
+    #[serde(default)]
+    pub cnpj_do_comerciante: Option<String>,
 }
 
 /// Uma conciliação gravada da ocorrência, com o movimento do extrato quando ele ainda aparece

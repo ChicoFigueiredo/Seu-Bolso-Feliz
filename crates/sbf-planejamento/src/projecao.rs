@@ -415,6 +415,17 @@ impl Ocorrencia {
         maior_pago(self.pago_informado, self.conciliado)
     }
 
+    /// Venceu antes do início do acompanhamento e não foi adiada (spec 19 §3.5): sai de
+    /// atraso, de "falta pagar", do livre e dos vigias. Continua consultável no ciclo dela.
+    pub fn cortada(&self, inicio: Option<crate::Data>) -> bool {
+        inicio.is_some_and(|i| self.vencimento < i)
+            && self.vencimento == self.vencimento_original
+            && !matches!(
+                self.estado,
+                EstadoDaOcorrencia::EmAtraso | EstadoDaOcorrencia::Adiada
+            )
+    }
+
     pub fn suprimida(&self) -> bool {
         matches!(
             self.estado,
