@@ -448,8 +448,14 @@ pub(super) fn rodar(s: &mut PlanejamentoSqlite, hoje: Data) -> Resultado<ResumoD
         perguntas: u32::try_from(rodada.perguntas.len()).unwrap_or(u32::MAX),
         ..ResumoDaRodada::default()
     };
-    let nome =
-        |id: &IdOcorrencia| ocorrencia_de(&e, id).map_or_else(String::new, |o| o.nome.clone());
+    // O compromisso sem vigia também recebe o comprovante do débito dele (regra 13).
+    let nomes: HashMap<String, String> = s
+        .banco
+        .conexao()
+        .prepare("SELECT id, nome FROM recorrentes WHERE excluido IS NULL")?
+        .query_map([], |l| Ok((l.get(0)?, l.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    let nome = |id: &IdOcorrencia| nomes.get(&id.recorrente).cloned().unwrap_or_default();
 
     type DoBanco = Vec<(String, Centavos, Data)>;
     let mut por_ocorrencia: BTreeMap<&IdOcorrencia, (DoBanco, &str)> = BTreeMap::new();
@@ -508,6 +514,9 @@ pub(super) fn rodar(s: &mut PlanejamentoSqlite, hoje: Data) -> Resultado<ResumoD
         let Some(d) = e.documentos.iter().find(|d| d.sha256 == *sha256) else {
             continue;
         };
+        if !nomes.contains_key(&ocorrencia.recorrente) {
+            continue;
+        }
         let tx = s.banco.conexao_mut().transaction()?;
         let feito = vincular(
             &tx,

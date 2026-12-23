@@ -20,6 +20,8 @@
 //! 10. **O que foi desfeito não volta.**
 //! 11. **Sem dono**: documento financeiro que nenhum vigia reivindicou.
 //! 12. **Comprovante sem o débito**: vincula e informa o pagamento.
+//! 13. **Comprovante de um débito já conhecido** (mesmo valor, até um dia de diferença, um só
+//!     movimento assim) não é Sem dono: é a prova dele, e vai para a ocorrência do movimento.
 //!
 //! Nenhum CPF, CNPJ, valor ou nome vai a log: o `Debug` de [`Quem`] esconde o documento.
 
@@ -1292,8 +1294,9 @@ pub fn avaliar(entrada: &EntradaDaRodada) -> Rodada {
         }
     }
 
+    let provas = comprovantes_de_debito(e, &mut rodada);
     perguntas_de_rascunho(e, &mut rodada.perguntas);
-    sem_dono(e, &mut rodada.perguntas);
+    sem_dono(e, &provas, &mut rodada.perguntas);
     rodada.perguntas.retain(|p| !e.respondidas.contains(&p.id));
     let mut vistas = HashSet::new();
     rodada.perguntas.retain(|p| vistas.insert(p.id.clone()));
@@ -1336,8 +1339,112 @@ fn perguntas_de_rascunho(e: &EntradaDaRodada, perguntas: &mut Vec<Pergunta>) {
     }
 }
 
+/// Regra 13: liga à ocorrência do débito o comprovante que o prova e devolve os documentos
+/// que, por provarem um débito, não são Sem dono. Cada movimento prova um documento só.
+fn comprovantes_de_debito(e: &EntradaDaRodada, rodada: &mut Rodada) -> HashSet<String> {
+    // Os documentos que a rodada já liga ou pergunta.
+    let mut tratados: HashSet<&str> = e.vinculados.iter().map(|v| v.sha256.as_str()).collect();
+    for a in &rodada.acoes {
+        if let Acao::Vincular { sha256, .. } = a {
+            tratados.insert(sha256);
+        }
+    }
+    for p in &rodada.perguntas {
+        tratados.extend(p.achados.iter().map(Achado::chave));
+    }
+    let mut documentos: Vec<&DocumentoAchado> = e
+        .documentos
+        .iter()
+        .filter(|d| d.comprova_pagamento && !tratados.contains(d.sha256.as_str()))
+        .collect();
+    documentos.sort_by(|a, b| a.sha256.cmp(&b.sha256));
+
+    let mut tomados: HashSet<&str> = HashSet::new();
+    let mut ocorrencias: HashSet<IdOcorrencia> = e
+        .vinculados
+        .iter()
+        .filter(|v| v.comprova)
+        .filter_map(|v| v.ocorrencia.clone())
+        .collect();
+    for a in &rodada.acoes {
+        if let Acao::Vincular {
+            ocorrencia, sha256, ..
+        } = a
+            && e.documentos
+                .iter()
+                .any(|d| d.sha256 == *sha256 && d.comprova_pagamento)
+        {
+            ocorrencias.insert(ocorrencia.clone());
+        }
+    }
+    let mut provas = HashSet::new();
+    let mut ligacoes = Vec::new();
+    for d in documentos {
+        let (Some(valor), Some(data)) = (d.valor, d.data) else {
+            continue;
+        };
+        let mut debitos = e.movimentos.iter().filter(|m| {
+            m.valor.0 < 0
+                && m.valor.0.unsigned_abs() == valor.0.unsigned_abs()
+                && m.data.dias_ate(data).abs() <= 1
+        });
+        let (Some(m), None) = (debitos.next(), debitos.next()) else {
+            continue;
+        };
+        // A conciliação que já existe ou a que esta rodada vai fazer.
+        let dono = e
+            .conciliacoes
+            .iter()
+            .filter(|c| c.confirmada && c.movimento == m.movimento)
+            .map(|c| (c.ocorrencia.clone(), "debito".to_owned()))
+            .chain(rodada.acoes.iter().filter_map(|a| match a {
+                Acao::Conciliar {
+                    ocorrencia,
+                    movimento,
+                    vigia,
+                    ..
+                } if *movimento == m.movimento => Some((ocorrencia.clone(), vigia.clone())),
+                _ => None,
+            }))
+            .min_by(|a, b| a.0.cmp(&b.0));
+        let Some((ocorrencia, vigia)) = dono else {
+            // Acompanha o movimento quando ele achar dono.
+            if tomados.insert(&m.movimento) {
+                provas.insert(d.sha256.clone());
+            }
+            continue;
+        };
+        // Um vigia de documento de outro compromisso o reivindica: não se decide aqui.
+        let mut reivindicam = e
+            .vigias
+            .iter()
+            .filter(|v| v.vigias.iter().any(|v| identidade_do_documento(v, d)))
+            .map(|v| v.recorrente.as_str())
+            .peekable();
+        let alheio =
+            reivindicam.peek().is_some() && !reivindicam.any(|r| r == ocorrencia.recorrente);
+        if alheio
+            || recusado(e, &ocorrencia, &d.sha256)
+            || ocorrencias.contains(&ocorrencia)
+            || !tomados.insert(&m.movimento)
+        {
+            continue;
+        }
+        ocorrencias.insert(ocorrencia.clone());
+        provas.insert(d.sha256.clone());
+        ligacoes.push(Acao::Vincular {
+            ocorrencia,
+            sha256: d.sha256.clone(),
+            vigia,
+            informar: None,
+        });
+    }
+    rodada.acoes.extend(ligacoes);
+    provas
+}
+
 /// Regra 11.
-fn sem_dono(e: &EntradaDaRodada, perguntas: &mut Vec<Pergunta>) {
+fn sem_dono(e: &EntradaDaRodada, provas: &HashSet<String>, perguntas: &mut Vec<Pergunta>) {
     let ligados: HashSet<&str> = e.vinculados.iter().map(|v| v.sha256.as_str()).collect();
     for d in &e.documentos {
         let financeiro = d.valor.is_some() || d.vencimento.is_some() || d.comprova_pagamento;
@@ -1354,7 +1461,12 @@ fn sem_dono(e: &EntradaDaRodada, perguntas: &mut Vec<Pergunta>) {
             .iter()
             .flat_map(|v| v.vigias.iter())
             .any(|v| identidade_do_documento(v, d));
-        if interessa && !antes && !reivindicado && !ligados.contains(d.sha256.as_str()) {
+        if interessa
+            && !antes
+            && !reivindicado
+            && !provas.contains(&d.sha256)
+            && !ligados.contains(d.sha256.as_str())
+        {
             perguntas.push(pergunta(
                 Motivo::SemDono,
                 None,

@@ -879,3 +879,79 @@ fn pre_teste_conta_achados_empates_e_meses_que_faltaram() {
     assert_eq!(teste.faltaram, [comp(10)]);
     assert!(!teste.certeiro());
 }
+
+/// Regra 13: o débito de 45,00 em 09/11 e o comprovante dele, sem vigia que o reivindique.
+fn caso_do_comprovante() -> EntradaDaRodada {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m1", 11, 9, 4_500, "PIX ENVIADO LOJA EXEMPLO")];
+    e.documentos = vec![documento("aaa", "comprovante", 4_500, 11, 10)];
+    e
+}
+
+#[test]
+fn comprovante_de_debito_conciliado_vai_para_a_ocorrencia_dele() {
+    let mut e = caso_do_comprovante();
+    e.conciliacoes = vec![Conciliacao {
+        ocorrencia: id("outro", 11),
+        movimento: "m1".into(),
+        valor: Centavos(4_500),
+        data: data(11, 9),
+        confirmada: true,
+    }];
+    let r = avaliar(&e);
+    assert_eq!(
+        r.acoes,
+        vec![Acao::Vincular {
+            ocorrencia: id("outro", 11),
+            sha256: "aaa".into(),
+            vigia: "debito".into(),
+            informar: None,
+        }]
+    );
+    assert!(!motivos(&r).contains(&Motivo::SemDono));
+    aplicar(&mut e, &r);
+    let de_novo = avaliar(&e);
+    assert!(de_novo.acoes.is_empty());
+    assert!(!motivos(&de_novo).contains(&Motivo::SemDono));
+}
+
+#[test]
+fn comprovante_de_debito_sem_dono_nao_vira_pergunta() {
+    let e = caso_do_comprovante();
+    let r = avaliar(&e);
+    assert!(r.acoes.is_empty());
+    assert!(!motivos(&r).contains(&Motivo::SemDono), "{:?}", motivos(&r));
+}
+
+#[test]
+fn dois_debitos_iguais_ou_um_distante_deixam_o_comprovante_sem_dono() {
+    let mut e = caso_do_comprovante();
+    e.movimentos
+        .push(debito("m2", 11, 10, 4_500, "PIX ENVIADO LOJA EXEMPLO"));
+    assert!(motivos(&avaliar(&e)).contains(&Motivo::SemDono));
+    let mut e = caso_do_comprovante();
+    e.movimentos = vec![debito("m1", 11, 8, 4_500, "PIX ENVIADO LOJA EXEMPLO")];
+    assert!(motivos(&avaliar(&e)).contains(&Motivo::SemDono));
+}
+
+#[test]
+fn um_debito_prova_um_comprovante_so() {
+    let mut e = caso_do_comprovante();
+    e.documentos
+        .push(documento("bbb", "comprovante", 4_500, 11, 9));
+    let r = avaliar(&e);
+    assert_eq!(chaves(so(&r, Motivo::SemDono)), vec!["bbb"]);
+}
+
+#[test]
+fn comprovante_acompanha_o_movimento_que_a_rodada_concilia() {
+    let mut e = caso_da_luz();
+    e.movimentos = vec![debito("m1", 11, 9, 10_000, "PIX ENERGIA EXEMPLO")];
+    e.documentos = vec![documento("aaa", "comprovante", 10_000, 11, 9)];
+    let r = avaliar(&e);
+    assert!(r.acoes.iter().any(|a| matches!(
+        a,
+        Acao::Vincular { ocorrencia, informar: None, .. } if *ocorrencia == id("luz", 11)
+    )));
+    assert!(!motivos(&r).contains(&Motivo::SemDono));
+}
