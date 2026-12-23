@@ -3,6 +3,7 @@
 //!
 //! Reimportar nunca mexe no que o usuário decidiu (`decidido_por = 'usuario'`).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension as _, Transaction, params};
@@ -206,9 +207,10 @@ fn reclassificar(
         },
         titular,
     );
-    // Sem saber quem é o titular, o que já foi reconhecido como dele não volta a ser gasto.
+    // O que já foi reconhecido como movimento entre contas próprias não volta a ser receita ou
+    // gasto só porque o nome que veio no extrato não é conhecido.
     let tipo = match c.tipo {
-        None if titular.vazio() && atual == "transferencia_interna" => atual.clone(),
+        None if atual == "transferencia_interna" => return Ok(false),
         None => original.clone(),
         Some(t) => t.to_owned(),
     };
@@ -223,6 +225,45 @@ fn reclassificar(
     Ok(true)
 }
 
+/// A descrição e a contraparte do que já é transferência interna.
+fn transferencias_internas(t: &Transaction<'_>) -> Resultado<Vec<(String, String)>> {
+    let mut q = t.prepare(
+        "SELECT coalesce(descricao_original, ''),
+                coalesce(nullif(supplier_name_raw, ''), contraparte, '')
+           FROM registro
+          WHERE external_ref LIKE 'pluggy:%' AND tipo = 'transferencia_interna'",
+    )?;
+    let linhas = q
+        .query_map([], |l| Ok((l.get(0)?, l.get(1)?)))?
+        .collect::<Result<_, _>>()?;
+    Ok(linhas)
+}
+
+/// Classifica os registros do lote, aprendendo antes os apelidos do titular. Repete enquanto
+/// a própria rodada ensinar um nome novo, para a seguinte não ter o que mudar.
+fn classificar_o_lote(
+    t: &Transaction<'_>,
+    ids: &[i64],
+    titular: &mut Titular,
+    usuario: &str,
+) -> Resultado<u64> {
+    let mut mudados = HashSet::new();
+    let mut primeira = true;
+    loop {
+        let internas = transferencias_internas(t)?;
+        let aprendeu = titular.aprender(internas.iter().map(|(d, f)| (d.as_str(), f.as_str())));
+        if !primeira && !aprendeu {
+            return Ok(mudados.len() as u64);
+        }
+        primeira = false;
+        for &id in ids {
+            if reclassificar(t, id, titular, usuario)? {
+                mudados.insert(id);
+            }
+        }
+    }
+}
+
 /// Grava o lote e a varredura numa transação. Com `simular`, desfaz no fim: as contagens
 /// são as de verdade e nada muda.
 ///
@@ -231,7 +272,7 @@ fn reclassificar(
 pub fn gravar(
     conexao: &mut Connection,
     lote: &Lote<'_>,
-    titular: &Titular,
+    titular: &mut Titular,
     simular: bool,
 ) -> Resultado<Contagem> {
     let usuario = decidido_pelo_usuario(conexao)?;
@@ -242,6 +283,7 @@ pub fn gravar(
         [FONTE],
     )?;
     let mut c = Contagem::default();
+    let mut ids = Vec::with_capacity(lote.registros.len());
     for r in lote.registros {
         let (id, novo) = gravar_registro(&t, r, usuario)?;
         if novo {
@@ -264,8 +306,9 @@ pub fn gravar(
         )?;
         c.contrapartes += u64::from(r.contraparte.is_some());
         c.parcelas += u64::from(gravar_parcela(&t, id, r)?);
-        c.classificados += u64::from(reclassificar(&t, id, titular, usuario)?);
+        ids.push(id);
     }
+    c.classificados = classificar_o_lote(&t, &ids, titular, usuario)?;
     for f in lote.faturas {
         garantir_ciclo(&t, &f.ciclo)?;
         t.execute(

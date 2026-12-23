@@ -293,3 +293,46 @@ fn credencial_recusada_e_prazo_nao_gravam() {
     assert!(f.pedidos.borrow().is_empty());
     assert_eq!(c.texto("SELECT CAST(count(*) AS TEXT) FROM varredura"), "0");
 }
+
+/// Um registro que o inventário já tinha como transferência entre contas próprias.
+fn ja_interno(c: &Cenario, id: &str, descricao: &str) {
+    c.executar(&format!(
+        "INSERT OR IGNORE INTO fonte (id, tipo, descricao) VALUES ('conexao:pluggy', 'conexao', 'x');
+         INSERT INTO registro (external_ref, fonte_id, tipo, tipo_original, data, data_tipo,
+           valor_centavos, descricao_original, extraido_por, estado)
+         VALUES ('pluggy:txn_{id}', 'conexao:pluggy', 'transferencia_interna', 'credito',
+           '2026-03-01', 'pagamento', 100, '{descricao}', 'pluggy-sync', 'extraido')"
+    ));
+}
+
+#[test]
+fn apelido_aprendido_vale_para_o_novo_e_o_que_era_interno_nao_regride() {
+    let c = cenario();
+    ja_interno(&c, "v1", "Pix recebido de Fufu Sobrenome");
+    ja_interno(&c, "v2", "Transferencia enviada para Fufu Sobrenome");
+    ja_interno(&c, "so-um", "Pix recebido de Ciclana Sobrenome");
+    let mut f = api();
+    f.respostas.insert(
+        "/v2/transactions?cc".into(),
+        json!({"results": [
+            {"id": "novo", "type": "CREDIT", "amount": 10, "date": "2026-03-10",
+             "description": "Pix recebido de Fufu Sobrenome"},
+            {"id": "homonimo", "type": "CREDIT", "amount": 10, "date": "2026-03-10",
+             "description": "Pix recebido de Ciclana Sobrenome"},
+            {"id": "so-um", "type": "CREDIT", "amount": 1, "date": "2026-03-01",
+             "description": "Pix recebido de Ciclana Sobrenome"}]}),
+    );
+    c.rodar(&f, "2026-03-21", &Opcoes::default()).unwrap();
+    let tipo = |id: &str| {
+        c.texto(&format!(
+            "SELECT tipo FROM registro WHERE external_ref = 'pluggy:txn_{id}'"
+        ))
+    };
+    assert_eq!(tipo("novo"), "transferencia_interna");
+    assert_eq!(tipo("homonimo"), "credito", "um registro só não ensina");
+    assert_eq!(tipo("so-um"), "transferencia_interna", "já era, fica");
+    let antes = c.linhas();
+    let r = c.rodar(&f, "2026-03-21", &Opcoes::default()).unwrap();
+    assert_eq!((r.contagem.novos, r.contagem.classificados), (0, 0));
+    assert_eq!(c.linhas(), antes);
+}

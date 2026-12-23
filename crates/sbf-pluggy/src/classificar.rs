@@ -5,9 +5,12 @@
 //!   aparecem e se anulam. `investimento` fica para produto fora das contas (CDB, fundo).
 //! - Fatura de cartão paga: o lado da conta e o do cartão viram `pagamento_fatura`; o gasto já
 //!   está nas compras.
-//! - Transferência para o próprio titular é `transferencia_interna` nos dois lados.
+//! - Transferência para o próprio titular é `transferencia_interna` nos dois lados. Além do
+//!   dono que o banco informa, valem os apelidos aprendidos do que o inventário já reconhece
+//!   (veja [`Titular::aprender`]).
 //! - IOF, juros, multa e tarifa seguem como estão: são custo.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 use regex::Regex;
@@ -26,6 +29,14 @@ macro_rules! regexes {
 
 fn casa(r: &Option<Regex>, texto: &str) -> bool {
     r.as_ref().is_some_and(|r| r.is_match(texto))
+}
+
+/// Tira todas as ocorrências.
+fn tirar_todos(r: &Option<Regex>, texto: &str) -> String {
+    match r {
+        Some(r) => r.replace_all(texto, " ").into_owned(),
+        None => texto.to_owned(),
+    }
 }
 
 /// Tira a primeira ocorrência.
@@ -53,7 +64,44 @@ pub fn limpar(texto: &str) -> String {
 
 /// Como reconhecer o próprio titular.
 #[derive(Debug, Default)]
-pub struct Titular(Vec<Regex>);
+pub struct Titular {
+    padroes: Vec<Regex>,
+    /// Os sobrenomes dos donos (ou, sem dono, dos `padroes`), para aprender apelidos.
+    sobrenomes: HashSet<String>,
+    aprendidos: HashSet<String>,
+}
+
+/// Quantas transferências internas com o mesmo nome para ele valer como apelido.
+const MINIMO_PARA_APRENDER: usize = 2;
+
+/// As palavras de um nome que servem de sobrenome: sem o primeiro, partículas e sufixos.
+fn sobrenomes_de<'a>(palavras: impl Iterator<Item = &'a str>) -> impl Iterator<Item = String> {
+    palavras
+        .skip(1)
+        .filter(|p| {
+            p.len() > 2 && !["DAS", "DOS", "NETO", "FILHO", "JUNIOR", "SOBRINHO"].contains(p)
+        })
+        .map(str::to_owned)
+}
+
+/// O nome que a descrição (já limpa) de uma transferência entre pessoas traz: "Pix recebido de
+/// X", "Transferência enviada para X". Sem nome na descrição, vale o `fornecedor` (a
+/// contraparte). `None` para o que não é Pix nem transferência (poupança, aplicação...).
+fn nome_na_transferencia(desc: &str, fornecedor: &str) -> Option<String> {
+    if !casa(&TRANSFERENCIA, desc) {
+        return None;
+    }
+    let resto = tirar(
+        &PARA_OU_DE,
+        contraparte(&tirar(&PIX_SEM_DESTINO, desc.to_owned())),
+    );
+    let nome = if resto.is_empty() {
+        fornecedor.to_owned()
+    } else {
+        resto
+    };
+    (!nome.is_empty() && !casa(&SO_BANCO, &nome)).then_some(nome)
+}
 
 impl Titular {
     /// Os `padroes` do `pluggy.json` (sobre o nome limpo, inteiro) mais os donos que o banco
@@ -69,9 +117,11 @@ impl Titular {
         for p in padroes {
             todos.push(Regex::new(&format!("^(?:{p})$")).map_err(|_| "titular inválido")?);
         }
+        let mut sobrenomes = HashSet::new();
         for dono in donos {
             let nome = limpar(dono);
             let palavras: Vec<&str> = nome.split(' ').collect();
+            sobrenomes.extend(sobrenomes_de(palavras.iter().copied()));
             if let [primeiro, .., ultimo] = palavras.as_slice() {
                 let p = format!(
                     r"^{}(?:\s+\w+)*\s+{}$",
@@ -81,18 +131,49 @@ impl Titular {
                 todos.extend(Regex::new(&p));
             }
         }
-        Ok(Self(todos))
+        if sobrenomes.is_empty() {
+            for p in padroes {
+                // Tira os escapes (`\s`, `\w`) e fica com as palavras.
+                let sem = tirar_todos(&ESCAPE, p);
+                sobrenomes.extend(sobrenomes_de(
+                    sem.split(|c: char| !c.is_alphabetic())
+                        .filter(|w| !w.is_empty()),
+                ));
+            }
+        }
+        Ok(Self {
+            padroes: todos,
+            sobrenomes,
+            aprendidos: HashSet::new(),
+        })
     }
 
-    #[must_use]
-    pub fn vazio(&self) -> bool {
-        self.0.is_empty()
+    /// Aprende apelidos com os movimentos `(descrição, contraparte)` que **já** são
+    /// transferência interna: o nome precisa aparecer em ao menos dois e ter um sobrenome do
+    /// titular. Devolve se aprendeu algum nome novo.
+    pub fn aprender<'a>(&mut self, internos: impl IntoIterator<Item = (&'a str, &'a str)>) -> bool {
+        let mut vistos: HashMap<String, usize> = HashMap::new();
+        for (descricao, fornecedor) in internos {
+            if let Some(nome) = nome_na_transferencia(&limpar(descricao), &limpar(fornecedor)) {
+                *vistos.entry(nome).or_default() += 1;
+            }
+        }
+        let antes = self.aprendidos.len();
+        for (nome, vezes) in vistos {
+            if vezes >= MINIMO_PARA_APRENDER
+                && !self.e(&nome)
+                && nome.split(' ').any(|p| self.sobrenomes.contains(p))
+            {
+                self.aprendidos.insert(nome);
+            }
+        }
+        self.aprendidos.len() > antes
     }
 
     /// O nome (já limpo) é do titular?
     #[must_use]
     pub fn e(&self, nome_limpo: &str) -> bool {
-        self.0.iter().any(|r| r.is_match(nome_limpo))
+        self.aprendidos.contains(nome_limpo) || self.padroes.iter().any(|r| r.is_match(nome_limpo))
     }
 }
 
@@ -113,6 +194,10 @@ pub struct Classificacao {
 }
 
 regexes! {
+    TRANSFERENCIA = r"^(?:PIX (?:ENVIADO|RECEBIDO)|TRANSFERENCIA (?:ENVIADA|RECEBIDA))\b";
+    PIX_SEM_DESTINO = r"^PIX (?:ENVIADO|RECEBIDO)$";
+    PARA_OU_DE = r"^(?:PARA|DE)\s+";
+    ESCAPE = r"\\.";
     CONTRAPARTE = r"^(?:PIX (?:RECEBIDO|ENVIADO)(?: C6)? (?:DE|PARA)|TRANSFERENCIA (?:ENVIADA|RECEBIDA)(?: PELO PIX)?)[\s|]*";
     GENERICA = r"^(?:PIX (?:ENVIADO|RECEBIDO)$|(?:DEB|CRED) PIX |COMPRA CARTAO DEBITO$|COMPRA NO DEBITO$|DEBITO DE CARTAO$|DEB AUT$|PAG BOLETO IBC$|PAGAMENTO DE BOLETO$|PAGAMENTO BOLETO\b|PAGAMENTO EFETUADO$|TRANSFERENCIA (?:ENVIADA|RECEBIDA)(?: PELO PIX)?$|CHEQUE |SAQUE |DEPOSITO )";
     SO_BANCO = r"^(?:CAIXA ECONOMICA FEDERAL|BANCO .*|NU PAGAMENTOS.*|PAYPAL DO BRASIL.*|CAIXA CARTOES.*)$";
@@ -268,9 +353,14 @@ pub fn classificar(m: Movimento<'_>, titular: &Titular) -> Classificacao {
     if casa(&INVESTIMENTO, &desc) {
         return interno("investimento");
     }
-    if [contraparte(&desc).as_str(), forn.as_str()]
-        .iter()
-        .any(|c| !c.is_empty() && titular.e(c))
+    let na_transferencia = nome_na_transferencia(&desc, &forn).unwrap_or_default();
+    if [
+        contraparte(&desc).as_str(),
+        na_transferencia.as_str(),
+        forn.as_str(),
+    ]
+    .iter()
+    .any(|c| !c.is_empty() && titular.e(c))
     {
         return interno("transferencia_interna");
     }
@@ -433,7 +523,33 @@ mod testes {
             assert_eq!(tipo(desc, forn, -1), None, "{desc}");
         }
         assert!(Titular::novo(&["(".to_owned()], []).is_err());
-        assert!(Titular::novo(&[], ["Umnome"]).expect("um nome só").vazio());
+        assert!(
+            !Titular::novo(&[], ["Umnome"])
+                .expect("um nome só")
+                .e("UMNOME")
+        );
+    }
+
+    #[test]
+    fn apelido_se_aprende_com_duas_transferencias_e_um_sobrenome() {
+        let mut t = titular();
+        let apelido = ("Pix recebido de Fufu Sobrenome", "");
+        assert!(!t.aprender([apelido]), "um só não basta");
+        assert!(!t.aprender([
+            ("Pix enviado para Beltrana Outra", ""),
+            ("Pix enviado para Beltrana Outra", ""),
+            ("APLICACAO POUPANCA", "Fifi Sobrenome"),
+            ("APLICACAO POUPANCA", "Fifi Sobrenome"),
+        ]));
+        assert!(t.aprender([apelido, ("Transferência enviada para Fufu Sobrenome", "")]));
+        assert!(t.e("FUFU SOBRENOME"));
+        assert!(!t.e("BELTRANA OUTRA") && !t.e("FIFI SOBRENOME"));
+        // Sem nome na descrição vale a contraparte; sem dono, o sobrenome vem do pluggy.json.
+        let mut so_config =
+            Titular::novo(&[r"APELIDO\s+SOBRENOME".to_owned()], []).expect("titular");
+        let generico = ("Pix enviado", "Fufu Sobrenome");
+        assert!(so_config.aprender([generico, generico]));
+        assert!(so_config.e("FUFU SOBRENOME"));
     }
 
     #[test]

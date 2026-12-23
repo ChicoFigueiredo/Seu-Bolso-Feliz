@@ -281,7 +281,7 @@ pub fn coletar(
         .iter()
         .filter_map(|(i, f)| mapa::fatura(f, &v.contas[*i].0))
         .collect();
-    let titular = Titular::novo(
+    let mut titular = Titular::novo(
         &config.titular,
         v.contas.iter().filter_map(|(c, _)| c.owner.as_deref()),
     )
@@ -302,7 +302,7 @@ pub fn coletar(
             interrompida: falhas > 0,
             pasta: guardado.as_deref(),
         },
-        &titular,
+        &mut titular,
         opcoes.simular,
     )?;
     Ok(Resumo {
