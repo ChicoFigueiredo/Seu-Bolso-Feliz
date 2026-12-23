@@ -29,6 +29,8 @@ const LARGURA_DA_PROVA: f32 = 380.0;
 const ENTRE_COLUNAS: f32 = 26.0;
 const ALTURA_DA_LINHA: f32 = 46.0;
 const LARGURA_MAXIMA: f32 = 1280.0;
+/// A parte da altura da janela que a faixa verde pode ocupar.
+const FRACAO_DA_FAIXA: f32 = 0.45;
 
 /// O que a tela guarda entre quadros, além do [`EstadoDoControle`].
 #[derive(Debug, Default)]
@@ -364,6 +366,9 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
     let mut do_aviso = None;
     Frame::new().fill(p.hero_fundo).show(ui, |ui| {
         ui.set_width(ui.available_width());
+        let topo = ui.cursor().top();
+        // A faixa não passa desta altura, para a planilha aparecer.
+        let teto = ui.ctx().content_rect().height() * FRACAO_DA_FAIXA;
         ui.add_space(14.0);
         coluna(ui, |ui| {
             ui.horizontal(|ui| {
@@ -424,6 +429,7 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
                     saldo: vm.saldo,
                     saldo_de: vm.saldo_de,
                     selecionada: estado.selecionada.as_ref(),
+                    altura_maxima: teto - (ui.cursor().top() - topo) - 10.0,
                 },
             );
         });
@@ -460,7 +466,8 @@ fn avisos(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) -> Option<IdOcorrencia> {
 
 fn manchete_e_total(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) {
     let largura = ui.available_width();
-    let tamanho = (ui.ctx().content_rect().width() * 0.042).clamp(32.0, 50.0);
+    let janela = ui.ctx().content_rect().size();
+    let tamanho = (janela.x * 0.042).min(janela.y * 0.046).clamp(30.0, 50.0);
     let lado_a_lado = largura >= 620.0;
     let da_manchete = if lado_a_lado {
         (largura - 270.0).min(tamanho * 12.4)
