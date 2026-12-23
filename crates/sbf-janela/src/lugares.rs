@@ -16,12 +16,12 @@ use sbf_inventario::consulta::Area;
 use crate::app::AppSbf;
 use crate::areas;
 use crate::navegacao::Destino;
+use crate::sem_dono_ui;
 use crate::tema;
 
 /// A rota da Oficina.
 pub const ROTA_DA_OFICINA: &str = "oficina";
 /// A rota da lista Sem dono (a tela é de quem cuida do Decidir).
-pub const ROTA_SEM_DONO: &str = "sem-dono";
 /// A rota da tela Ciclo.
 pub const ROTA_DO_CICLO: &str = "controle";
 
@@ -58,7 +58,7 @@ impl Lugar {
     pub fn rota(self) -> String {
         match self {
             Lugar::Ciclo => ROTA_DO_CICLO.to_owned(),
-            Lugar::SemDono => ROTA_SEM_DONO.to_owned(),
+            Lugar::SemDono => sem_dono_ui::ROTA.to_owned(),
             Lugar::Dinheiro => Destino::Area(Area::ContasECartoes).rota(),
             Lugar::Oficina => ROTA_DA_OFICINA.to_owned(),
         }
@@ -90,7 +90,7 @@ pub fn aba_do_dinheiro(area: Area) -> Option<Area> {
 pub fn lugar_da_rota(rota: &str) -> Lugar {
     match rota {
         ROTA_DO_CICLO => return Lugar::Ciclo,
-        ROTA_SEM_DONO => return Lugar::SemDono,
+        sem_dono_ui::ROTA => return Lugar::SemDono,
         _ => {}
     }
     let area = match Destino::da_rota(rota) {
@@ -166,7 +166,7 @@ fn enxuto(casca: &mut Casca<AppSbf>, ui: &mut Ui) {
 pub(crate) fn e_um_lugar(rota: &str) -> bool {
     match Destino::da_rota(rota) {
         Some(Destino::Area(a)) => aba_do_dinheiro(a).is_some(),
-        _ => matches!(rota, ROTA_DO_CICLO | ROTA_DA_OFICINA | ROTA_SEM_DONO),
+        _ => matches!(rota, ROTA_DO_CICLO | ROTA_DA_OFICINA | sem_dono_ui::ROTA),
     }
 }
 
@@ -185,7 +185,7 @@ fn barra_do_alto(casca: &mut Casca<AppSbf>, ui: &mut Ui, rect: Rect) {
     let ctx = ui.ctx().clone();
     let p = tema::paleta(&ctx);
     let atual = lugar_da_rota(casca.estado.historico.atual().como_texto());
-    let sem_dono = casca.app.contagem_sem_dono();
+    let sem_dono = casca.app.janela().sem_dono();
     let (aviso, selo) = (
         casca.app.barra.aviso_de_disco.clone(),
         casca.app.barra.selo.clone(),
@@ -205,7 +205,9 @@ fn barra_do_alto(casca: &mut Casca<AppSbf>, ui: &mut Ui, rect: Rect) {
     logo(ui, p.hero_texto, p.ouro, p.hero_fundo);
     ui.add_space(8.0);
     for l in Lugar::TODOS {
-        let contagem = (l == Lugar::SemDono).then_some(sem_dono).flatten();
+        let contagem = (l == Lugar::SemDono)
+            .then(|| usize::try_from(sem_dono).unwrap_or(usize::MAX))
+            .filter(|n| *n > 0);
         if botao_de_lugar(ui, l, l == atual, contagem).clicked() {
             bancada_casca::abrir(&ctx, l.rota());
         }

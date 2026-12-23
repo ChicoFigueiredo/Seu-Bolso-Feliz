@@ -89,8 +89,6 @@ pub struct AppSbf {
     /// com isso a faixa verde do Ciclo encosta na barra de cima.
     pub(crate) topo_da_casca: f32,
     pub(crate) topo_da_pagina: Option<f32>,
-    /// A contagem de Sem dono, lida uma vez por geração do planejamento.
-    sem_dono: Option<(u64, usize)>,
     /// O painel lateral do arranjo enxuto: a aba escolhida e se a pessoa o fechou.
     lateral_ativa: Option<PainelDoDock>,
     lateral_fechada: bool,
@@ -236,7 +234,6 @@ impl AppSbf {
             desenhou: false,
             topo_da_casca: 0.0,
             topo_da_pagina: None,
-            sem_dono: None,
             lateral_ativa: None,
             lateral_fechada: false,
         }
@@ -378,31 +375,6 @@ impl AppSbf {
     /// A janela (estado da interface), para testes e para o integrador.
     pub fn janela(&self) -> std::cell::RefMut<'_, Janela> {
         self.janela.borrow_mut()
-    }
-
-    /// Quantas perguntas Sem dono esperam (a etiqueta da barra). `None` sem planejamento.
-    pub fn contagem_sem_dono(&mut self) -> Option<usize> {
-        let j = self.janela.get_mut();
-        let hoje = j.hoje_do_controle();
-        let geracao = j.controle.geracao();
-        if let Some((g, n)) = self.sem_dono
-            && g == geracao
-        {
-            return Some(n);
-        }
-        let n = j
-            .planejamento
-            .as_ref()?
-            .0
-            .perguntas(hoje)
-            .map(|p| {
-                p.iter()
-                    .filter(|p| p.motivo == sbf_planejamento::Motivo::SemDono)
-                    .count()
-            })
-            .unwrap_or(0);
-        self.sem_dono = Some((geracao, n));
-        Some(n)
     }
 
     /// A Oficina é a tela da [`Janela`] mais o que é desta máquina: o estado, o chaveiro, a

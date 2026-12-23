@@ -52,14 +52,17 @@ const DA_CASCA: [(&str, &str); 5] = [
 
 impl AppSbf {
     fn indice(&mut self) -> Indice {
-        let perguntas = {
-            let j = self.janela.get_mut();
-            let hoje = j.hoje_do_controle();
-            j.planejamento
-                .as_ref()
-                .filter(|_| j.controle.ciclo.decidir_disponivel)
-                .and_then(|p| p.0.perguntas(hoje).ok())
-                .map_or(0, |p| p.len())
+        // As mesmas condições da faixa do Ciclo para "Decidir" e "Coletar agora".
+        let (perguntas, pode_coletar) = {
+            let ciclo = &self.janela.get_mut().controle.ciclo;
+            (
+                if ciclo.decidir_disponivel {
+                    ciclo.ronda.perguntas
+                } else {
+                    0
+                },
+                ciclo.coletar_disponivel,
+            )
         };
         let mut acoes: Vec<(String, String)> = bancada_casca::AppCasca::acoes(self)
             .into_iter()
@@ -87,7 +90,7 @@ impl AppSbf {
             compromissos,
             telas: telas(),
             acoes,
-            pode_coletar: j.oficina.ligada(),
+            pode_coletar,
             tem_rita: self.barra_unica.rita.ligada(),
             perguntas,
         }
@@ -255,11 +258,8 @@ impl AppSbf {
             }
             Alvo::Coletar => {
                 let j = self.janela.get_mut();
-                let (texto, erro) = match j.oficina.coletar() {
-                    Ok(()) => ("Coleta pedida.".to_owned(), false),
-                    Err(e) => (e, true),
-                };
-                j.mensagem = Some(crate::janela::Mensagem { texto, erro });
+                j.pedir(Pedido::Controle(PedidoDoControle::ColetarAgora));
+                self.processar(ctx);
             }
             Alvo::Decidir => {
                 let j = self.janela.get_mut();

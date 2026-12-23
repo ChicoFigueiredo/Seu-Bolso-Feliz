@@ -13,18 +13,14 @@ use sbf_worker::estado::EstadoDaFonte;
 
 use crate::ciclo::{self, LinhaDoCiclo, Luz};
 use crate::ciclo_ui;
+use crate::controle_ui::PedidoDoControle;
+use crate::navegacao::Pedido;
 use crate::tema;
 
 /// A porta da Oficina para o que o worker sabe das fontes.
 pub trait FontesDaOficina {
     /// O estado de cada fonte, pelo id (`pluggy`, `gmail:<id>`, `celular`...).
     fn fontes(&self) -> BTreeMap<String, EstadoDaFonte>;
-
-    /// Pede ao worker que colete já.
-    ///
-    /// # Errors
-    /// O pedido não pôde ser gravado.
-    fn pedir_coleta(&self) -> Result<(), String>;
 }
 
 /// As fontes do worker local: `worker-estado.json` na pasta de dados.
@@ -36,10 +32,6 @@ pub struct FontesDoWorker {
 impl FontesDaOficina for FontesDoWorker {
     fn fontes(&self) -> BTreeMap<String, EstadoDaFonte> {
         sbf_worker::estado::fontes(&self.pasta)
-    }
-
-    fn pedir_coleta(&self) -> Result<(), String> {
-        sbf_worker::estado::pedir_coleta(&self.pasta).map_err(|e| e.to_string())
     }
 }
 
@@ -77,10 +69,6 @@ impl FontesDaOficina for FontesFicticias {
             ("gmail:pessoal".to_owned(), boa(2)),
             ("celular".to_owned(), boa(49)),
         ])
-    }
-
-    fn pedir_coleta(&self) -> Result<(), String> {
-        Ok(())
     }
 }
 
@@ -246,7 +234,6 @@ pub struct Oficina {
     porta: Option<Box<dyn FontesDaOficina>>,
     lidas: Option<(Instant, BTreeMap<String, EstadoDaFonte>)>,
     vigias: Option<(u64, Data, Vec<LinhaDeVigia>)>,
-    aviso: Option<String>,
 }
 
 impl std::fmt::Debug for Oficina {
@@ -261,28 +248,9 @@ impl std::fmt::Debug for Oficina {
 const RELEITURA: Duration = Duration::from_secs(3);
 
 impl Oficina {
-    /// Há quem colete?
-    pub fn ligada(&self) -> bool {
-        self.porta.is_some()
-    }
-
     pub fn ligar(&mut self, porta: Box<dyn FontesDaOficina>) {
         self.porta = Some(porta);
         self.lidas = None;
-    }
-
-    /// Pede a coleta e guarda o que responder à pessoa.
-    pub fn coletar(&mut self) -> Result<(), String> {
-        let r = match &self.porta {
-            Some(p) => p.pedir_coleta(),
-            None => Err("Não há worker ligado a esta janela.".to_owned()),
-        };
-        self.aviso = Some(match &r {
-            Ok(()) => "Coleta pedida. O worker começa em instantes.".to_owned(),
-            Err(e) => format!("Não deu para pedir a coleta: {e}"),
-        });
-        self.lidas = None;
-        r
     }
 
     fn fontes(&mut self) -> &BTreeMap<String, EstadoDaFonte> {
@@ -385,7 +353,8 @@ pub(crate) fn desenhar(
     ui: &mut Ui,
     oficina: &mut Oficina,
     vigias: Option<&[LinhaDeVigia]>,
-) -> Option<IdOcorrencia> {
+    pode_coletar: bool,
+) -> Option<Escolha> {
     let p = tema::paleta(ui.ctx());
     ui.label(
         RichText::new("Oficina")
@@ -407,25 +376,24 @@ pub(crate) fn desenhar(
     if linhas.is_empty() {
         ui.label(RichText::new("Nenhuma fonte coletou ainda.").color(p.tinta_suave));
     }
-    let mut coletar = false;
+    let botao = pode_coletar.then_some("Coletar");
+    let mut escolha = None;
     for f in &linhas {
         let luz = if f.cega {
             Luz::Cega { dias: None }
         } else {
             Luz::Achou
         };
-        coletar |= item(ui, luz, &f.nome, &f.situacao, Some("Coletar"));
+        if item(ui, luz, &f.nome, &f.situacao, botao) {
+            escolha = Some(Escolha::Coletar);
+        }
     }
     ui.separator();
-    if ui.button("Coletar agora").clicked() || coletar {
-        let _ = oficina.coletar();
-    }
-    if let Some(a) = &oficina.aviso {
-        ui.label(RichText::new(a).color(p.tinta_suave));
+    if pode_coletar && ui.button("Coletar agora").clicked() {
+        escolha = Some(Escolha::Coletar);
     }
 
     secao(ui, "Vigias");
-    let mut ajustar = None;
     match vigias {
         None => {
             ui.label(RichText::new("O planejamento não está ligado.").color(p.tinta_suave));
@@ -438,7 +406,7 @@ pub(crate) fn desenhar(
                     l.frases.join(" · ")
                 };
                 if item(ui, l.banco, &l.nome, &texto, Some("Ajustar")) {
-                    ajustar = Some(l.id.clone());
+                    escolha = Some(Escolha::Ajustar(l.id.clone()));
                 }
             }
         }
@@ -473,7 +441,13 @@ pub(crate) fn desenhar(
     acervo.push(("Perguntar", "perguntar".to_owned()));
     acervo.push(("Pontos de atenção", "pontos".to_owned()));
     atalhos(ui, &acervo);
-    ajustar
+    escolha
+}
+
+/// O que a pessoa pediu na Oficina.
+pub(crate) enum Escolha {
+    Coletar,
+    Ajustar(IdOcorrencia),
 }
 
 impl crate::janela::Janela {
@@ -486,10 +460,15 @@ impl crate::janela::Janela {
                 .vigias(pl.0.as_ref(), geracao, hoje, || self.linhas_de_agora())
                 .to_vec()
         });
-        let ajustar = desenhar(ui, &mut oficina, vigias.as_deref());
+        let pode_coletar = self.controle.ciclo.coletar_disponivel;
+        let escolha = desenhar(ui, &mut oficina, vigias.as_deref(), pode_coletar);
         self.oficina = oficina;
-        if let Some(id) = ajustar {
-            self.abrir_no_ciclo(ui.ctx(), id);
+        match escolha {
+            Some(Escolha::Coletar) => self
+                .pedidos
+                .push(Pedido::Controle(PedidoDoControle::ColetarAgora)),
+            Some(Escolha::Ajustar(id)) => self.abrir_no_ciclo(ui.ctx(), id),
+            None => {}
         }
     }
 }
@@ -584,11 +563,10 @@ mod testes {
     }
 
     #[test]
-    fn sem_porta_coletar_diz_por_que() {
+    fn a_oficina_mostra_as_quatro_fontes_inventadas() {
         let mut o = Oficina::default();
-        assert!(o.coletar().is_err());
+        assert!(o.fontes().is_empty());
         o.ligar(Box::new(FontesFicticias::novas(AGORA)));
-        assert_eq!(o.coletar(), Ok(()));
         assert_eq!(o.fontes().len(), 4);
     }
 }
