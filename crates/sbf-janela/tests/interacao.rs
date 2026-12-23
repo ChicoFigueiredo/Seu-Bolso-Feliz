@@ -233,3 +233,44 @@ fn sem_dono_abre_o_decidir_no_item_e_o_clique_responde() {
     assert_eq!(b.respondidas(), None);
     assert_eq!(b.casca.app.janela().sem_dono(), 1);
 }
+
+#[test]
+fn ligar_a_um_e_compromisso_novo_abrem_por_cima_e_respondem() {
+    let mut b = Banco::novo();
+    b.clicar("Sem dono");
+    b.clicar("Decidir");
+    b.clicar("3. Ligar a um que já existe");
+    b.clicar("Água, ");
+    assert_eq!(b.respondidas(), Some(1), "ligou");
+    assert_eq!(b.casca.app.janela().sem_dono(), 1);
+
+    b.clicar("Sair");
+    b.clicar("Decidir");
+    b.clicar("2. Compromisso que se repete");
+    b.clicar("Criar compromisso");
+    assert_eq!(b.respondidas(), Some(1), "criou com o que o documento diz");
+    assert_eq!(b.casca.app.janela().sem_dono(), 0);
+    b.tecla(Key::Z);
+    assert_eq!(b.casca.app.janela().sem_dono(), 1, "o desfazer devolve");
+}
+
+#[test]
+fn ajustar_antes_vai_a_prova_com_o_vigia_em_edicao_e_salva() {
+    let mut b = Banco::novo();
+    b.clicar("Decidir 5 perguntas");
+    for _ in 0..5 {
+        if b.procurar("2. Ajustar antes").is_some() {
+            break;
+        }
+        b.tecla(Key::Space);
+    }
+    b.clicar("2. Ajustar antes");
+    assert_eq!(b.respondidas(), None, "o Decidir fechou");
+    assert_eq!(b.selecionada().as_deref(), Some("rec_academia"));
+    b.clicar("Salvar vigia");
+    assert!(b.procurar("Salvar vigia").is_none(), "a edição fechou");
+    assert!(
+        b.procurar("Decidir 4 perguntas").is_some(),
+        "salvar ativou o vigia: o rascunho saiu da fila"
+    );
+}

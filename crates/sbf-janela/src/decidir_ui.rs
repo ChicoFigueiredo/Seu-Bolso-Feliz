@@ -1004,9 +1004,12 @@ fn caixa_de_cima(
             }
             ui.add_space(8.0);
             let procurado = busca.to_lowercase();
+            // O mínimo igual ao máximo: senão a caixa cresce aos poucos, quadro a quadro.
+            let altura = (ctx.content_rect().height() - 260.0).max(160.0);
             ScrollArea::vertical()
                 .id_salt("decidir-ligar")
-                .max_height((ctx.content_rect().height() - 260.0).max(160.0))
+                .max_height(altura)
+                .min_scrolled_height(altura)
                 .show(ui, |ui| {
                     let mut achou = false;
                     for (id, rotulo) in abertas
@@ -1038,9 +1041,11 @@ fn caixa_de_cima(
             ui.set_width(560.0);
             crate::componentes::titulo(ui, "Compromisso novo", 17.0);
             dialogo.atualizar_previa(plan, hoje);
+            let altura = (ctx.content_rect().height() - 330.0).max(180.0);
             ScrollArea::vertical()
                 .id_salt("decidir-novo")
-                .max_height((ctx.content_rect().height() - 330.0).max(180.0))
+                .max_height(altura)
+                .min_scrolled_height(altura)
                 .show(ui, |ui| controle_ui::formulario_do_compromisso(ui, dialogo));
             ui.add_space(8.0);
             ui.separator();
