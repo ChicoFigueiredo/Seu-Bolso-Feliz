@@ -11,6 +11,8 @@ use crate::tema::{self, Paleta};
 const PLOT: f32 = 172.0;
 /// O passo entre dois pontos do mesmo dia.
 const PASSO_DO_PONTO: f32 = 15.0;
+/// A largura em que o saldo de agora aparece antes da queda do que já venceu.
+const DEGRAU_DE_HOJE: f32 = 9.0;
 /// A margem de cada lado, para o primeiro e o último ponto caberem.
 const BORDA: f32 = 14.0;
 
@@ -23,6 +25,8 @@ pub struct Grafico<'a> {
     pub linhas: &'a [LinhaDoCiclo],
     /// `None`: sem saldo, ou o ciclo não contém hoje; só os pontos.
     pub saldos: Option<&'a [Centavos]>,
+    /// O saldo das contas agora: o rótulo de hoje. O que já venceu cai logo depois dele.
+    pub saldo: Option<Centavos>,
     /// A coleta mais velha do saldo, quando passa de um dia: a linha vai tracejada.
     pub saldo_de: Option<Data>,
     pub selecionada: Option<&'a IdOcorrencia>,
@@ -172,8 +176,13 @@ fn traco(
     texto: &dyn Fn(Pos2, Align2, &str, Color32) -> Rect,
 ) {
     let pintor = ui.painter_at(rect.expand(2.0));
-    let maior = saldos.iter().map(|s| s.0).max().unwrap_or(0).max(1) as f32;
-    let menor = saldos.iter().map(|s| s.0).min().unwrap_or(0) as f32;
+    let n = usize::try_from(g.inicio.dias_ate(g.hoje))
+        .unwrap_or(0)
+        .min(saldos.len() - 1);
+    let agora = g.saldo.unwrap_or(saldos[n]);
+    let todos = || saldos.iter().chain([&agora]).map(|s| s.0);
+    let maior = todos().max().unwrap_or(0).max(1) as f32;
+    let menor = todos().min().unwrap_or(0) as f32;
     // Folga para o rótulo de hoje em cima e para o zero não colar no fundo.
     let mx = maior * 1.04;
     let mn = menor.min(-maior * 0.06);
@@ -195,8 +204,24 @@ fn traco(
         } else {
             com_alfa(p.hero_texto, 36)
         };
+        // O dia de hoje começa com o saldo de agora.
+        let x0 = if de == n { x0 + DEGRAU_DE_HOJE } else { x0 };
         if x1 > x0 {
             pintor.rect_filled(Rect::from_two_pos(pos2(x0, topo), pos2(x1, zero)), 0.0, cor);
+        }
+        if (de..ate).contains(&n) && agora != saldos[n] {
+            let xh = px(n);
+            let cor = if agora.0 < 0 {
+                p.ouro
+            } else {
+                com_alfa(p.hero_texto, 36)
+            };
+            let topo = y(agora.0 as f32).round();
+            pintor.rect_filled(
+                Rect::from_two_pos(pos2(xh, topo), pos2(xh + DEGRAU_DE_HOJE, zero)),
+                0.0,
+                cor,
+            );
         }
         de = ate;
     }
@@ -210,7 +235,13 @@ fn traco(
     for (d, v) in saldos.iter().enumerate().skip(1) {
         let anterior = y(saldos[d - 1].0 as f32);
         linha.push(pos2(px(d), anterior));
-        linha.push(pos2(px(d), y(v.0 as f32)));
+        if d == n && agora != *v {
+            linha.push(pos2(px(d), y(agora.0 as f32)));
+            linha.push(pos2(px(d) + DEGRAU_DE_HOJE, y(agora.0 as f32)));
+            linha.push(pos2(px(d) + DEGRAU_DE_HOJE, y(v.0 as f32)));
+        } else {
+            linha.push(pos2(px(d), y(v.0 as f32)));
+        }
     }
     linha.dedup();
     let traco = Stroke::new(2.5, p.hero_texto);
@@ -221,16 +252,13 @@ fn traco(
     }
 
     // Hoje.
-    let n = usize::try_from(g.inicio.dias_ate(g.hoje))
-        .unwrap_or(0)
-        .min(saldos.len() - 1);
     let xh = px(n);
     pintor.vline(
         xh,
         (rect.top() + 2.0)..=(rect.top() + PLOT + 8.0),
         Stroke::new(2.0, p.ouro),
     );
-    let mut rotulo = format!("hoje, {}", ciclo::reais(saldos[n]));
+    let mut rotulo = format!("hoje, {}", ciclo::reais(agora));
     if let Some(d) = g.saldo_de {
         rotulo.push_str(&format!(" (saldo de {})", ciclo::dia_mes(d)));
     }

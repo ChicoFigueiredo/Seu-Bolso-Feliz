@@ -60,6 +60,8 @@ pub(crate) struct VmDoCiclo {
     pub hoje: Data,
     pub linhas: Vec<LinhaDoCiclo>,
     pub saldos: Option<Vec<sbf_planejamento::Centavos>>,
+    /// O que as contas têm agora, antes do que ainda vai sair.
+    pub saldo: Option<sbf_planejamento::Centavos>,
     pub saldo_de: Option<Data>,
     pub manchete: String,
     /// As frases de baixo da manchete, cada uma com a linha a que leva.
@@ -129,6 +131,7 @@ pub(crate) fn montar_vm(
         hoje,
         saldo_de: ciclo::saldo_velho(&c.resumo.disponivel_agora, hoje),
         saldos,
+        saldo,
         manchete,
         linhas,
     }
@@ -418,6 +421,7 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
                     hoje: vm.hoje,
                     linhas: &vm.linhas,
                     saldos: vm.saldos.as_deref(),
+                    saldo: vm.saldo,
                     saldo_de: vm.saldo_de,
                     selecionada: estado.selecionada.as_ref(),
                 },
