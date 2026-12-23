@@ -496,6 +496,130 @@ pub enum ResultadoDaAcao {
 }
 
 /// Falha do plano (não é recusa: a ação não foi nem avaliada).
+/// Por que um vigia pergunta (spec 19 §5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MotivoDaDecisao {
+    Empate,
+    ForaDaFaixa,
+    Divergencia,
+    SemDono,
+    Rascunho,
+}
+
+/// Um candidato de uma pergunta. Não há campo para CPF, CNPJ, conta nem texto de documento.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AchadoDoHub {
+    /// Chave opaca, com a qual a resposta volta.
+    pub chave: String,
+    pub documento: bool,
+    /// O favorecido (ou a descrição do banco); a Tela mascara.
+    pub quem: Option<String>,
+    pub data: Option<Data>,
+    pub valor: Option<i64>,
+}
+
+/// Uma ocorrência em aberto à qual um documento sem dono pode ser ligado.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LigavelDoHub {
+    pub ocorrencia: String,
+    pub nome: String,
+    pub vencimento: Data,
+    pub previsto: Option<i64>,
+}
+
+/// Como o vigia em rascunho teria se saído nos meses já pagos.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PreTesteDoHub {
+    pub meses: u32,
+    pub achados: u32,
+    pub empates: u32,
+}
+
+/// Uma pergunta dos vigias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DecisaoDoHub {
+    pub id: String,
+    pub motivo: MotivoDaDecisao,
+    pub ocorrencia: Option<String>,
+    pub compromisso: Option<String>,
+    pub vencimento: Option<Data>,
+    pub previsto: Option<i64>,
+    pub informado: Option<i64>,
+    pub achados: Vec<AchadoDoHub>,
+    /// O texto ou nome que o vigia procura (nunca o documento).
+    pub procura: Option<String>,
+    pub pre_teste: Option<PreTesteDoHub>,
+    /// Só no Sem dono: os grupos para um compromisso novo.
+    pub grupos: Vec<String>,
+    /// Só no Sem dono: a quem ligar.
+    pub ligaveis: Vec<LigavelDoHub>,
+    pub mais_ligaveis: bool,
+}
+
+/// Uma resposta dada pelo celular que ainda se desfaz.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RespondidaDoHub {
+    pub pergunta: String,
+    pub alteracao: String,
+    pub resumo: String,
+}
+
+/// O que há para decidir.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DecisoesDoHub {
+    pub perguntas: Vec<DecisaoDoHub>,
+    pub respondidas: Vec<RespondidaDoHub>,
+}
+
+/// A resposta tocada no celular.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RespostaDoHub {
+    Escolher {
+        achado: String,
+    },
+    Nenhum,
+    SoNesteMes {
+        achado: String,
+    },
+    AlargarFaixa {
+        achado: String,
+    },
+    NaoE,
+    ValeOBanco,
+    ValeOInformado,
+    NovoUnico {
+        nome: String,
+        grupo: String,
+    },
+    NovoRepetido {
+        nome: String,
+        grupo: String,
+        anual: bool,
+    },
+    LigarA {
+        ocorrencia: String,
+    },
+    NaoEMeu,
+    Ativar,
+    Descartar,
+}
+
+/// A ação `decidir`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeDecidir {
+    pub acao_id: String,
+    pub pergunta: String,
+    pub resposta: RespostaDoHub,
+    pub hoje: Data,
+}
+
+/// A ação `desfazer-decisao`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcaoDeDesfazerDecisao {
+    pub acao_id: String,
+    pub alteracao: String,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ErroDoPlano {
     /// O planejamento não pôde ser aberto ou lido agora.
@@ -543,6 +667,33 @@ pub trait PlanoDoHub: Send {
     /// # Errors
     /// [`ErroDoPlano`] se não deu para avaliar.
     fn desfazer_pagamento(&mut self, a: AcaoDeDesfazer) -> Result<ResultadoDaAcao, ErroDoPlano>;
+
+    /// As perguntas dos vigias e o que o celular respondeu. Sem vigias, nada.
+    fn decisoes(&self, hoje: Data) -> Result<DecisoesDoHub, ErroDoPlano> {
+        let _ = hoje;
+        Ok(DecisoesDoHub::default())
+    }
+
+    /// Responde uma pergunta.
+    fn decidir(&mut self, a: AcaoDeDecidir) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
+
+    /// Desfaz uma resposta dada pelo celular.
+    fn desfazer_decisao(
+        &mut self,
+        a: AcaoDeDesfazerDecisao,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        let _ = a;
+        Ok(ResultadoDaAcao::Recusada {
+            motivo: MotivoDaRecusa::NaoSuportada,
+            mensagem: String::new(),
+        })
+    }
 
     /// Pausa o compromisso da ocorrência daqui para frente (mesma garantia de idempotência e
     /// conferência da revisão). Um plano que não sabe pausar recusa com `NaoSuportada`.

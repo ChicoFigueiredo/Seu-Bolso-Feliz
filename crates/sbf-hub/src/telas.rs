@@ -15,6 +15,7 @@ use sha2::{Digest, Sha256};
 
 use sbf_livro::{Ciclo, Data, DiaDeCorte};
 
+use crate::decidir::{TELA_DECIDIR, telas_das_decisoes};
 use crate::despacho::{ACAO_DESFAZER_PAUSA, ACAO_PAGUEI_MARCADOS, ACAO_PAUSAR, ACAO_RETOMAR};
 use crate::formato::{brl, cortar, dia_mes, dia_mes_ano, hora_minuto, iso_utc};
 use crate::plano::{
@@ -252,7 +253,7 @@ fn so_seguro(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
 }
 
-fn hash16(id: &str) -> String {
+pub(crate) fn hash16(id: &str) -> String {
     Sha256::digest(id.as_bytes())
         .iter()
         .take(8)
@@ -360,7 +361,7 @@ fn item_da_lista(l: &LinhaDoHub, secao: Secao) -> Value {
     })
 }
 
-fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
+pub(crate) fn cabecalho(titulo: &str, c: Carimbo) -> Map<String, Value> {
     let mut m = Map::new();
     m.insert("schemaVersion".into(), json!(1));
     m.insert("title".into(), json!(cortar(&mascarar_texto(titulo), 80)));
@@ -763,6 +764,20 @@ pub fn tela_do_ciclo_com(
     hoje: Data,
     c: Carimbo,
 ) -> Value {
+    tela_do_ciclo_decidindo(v, painel, 0, lugar, hoje, c)
+}
+
+/// Como [`tela_do_ciclo_com`], e com a linha "N para decidir" quando há perguntas dos vigias. Ela
+/// só aparece no card do ciclo corrente (`lugar.home`).
+#[must_use]
+pub fn tela_do_ciclo_decidindo(
+    v: &VisaoDoCiclo,
+    painel: &PainelDaRita,
+    para_decidir: usize,
+    lugar: LugarNoCarrossel,
+    hoje: Data,
+    c: Carimbo,
+) -> Value {
     let t = totais(v, hoje);
     let band = if t.em_atraso > 0 {
         "critical"
@@ -795,8 +810,16 @@ pub fn tela_do_ciclo_com(
             "type": "text", "id": "entradas", "style": "caption",
             "text": cortar(&texto_das_entradas(&v.entradas), 300),
         }),
-        campo_de_ordem_do_ciclo(&v.ciclo),
     ];
+    if lugar.home && para_decidir > 0 {
+        componentes.push(json!({"type": "list", "id": "l-decidir", "items": [{
+            "id": TELA_DECIDIR,
+            "title": format!("{para_decidir} para decidir"),
+            "status": "attention",
+            "screenId": TELA_DECIDIR,
+        }]}));
+    }
+    componentes.push(campo_de_ordem_do_ciclo(&v.ciclo));
     componentes.extend(secao_da_rita(painel));
 
     let mut truncou = 0usize;
@@ -1159,6 +1182,7 @@ pub fn telas_da_janela(
         .collect();
     ciclos
         .sort_by_key(|x| std::cmp::Reverse((ordem_do_ciclo(x) - ordem_do_ciclo(&corrente)).abs()));
+    let decisoes = plano.decisoes(hoje)?;
     let mut detalhes: Vec<(String, Value)> = Vec::new();
     let mut cards: Vec<(String, Value)> = Vec::new();
     for ciclo in ciclos {
@@ -1183,21 +1207,22 @@ pub fn telas_da_janela(
         };
         cards.push((
             id_da_tela_do_ciclo(&ciclo),
-            tela_do_ciclo_com(&v, painel, lugar, hoje, c),
+            tela_do_ciclo_decidindo(&v, painel, decisoes.perguntas.len(), lugar, hoje, c),
         ));
     }
     let mut out = detalhes;
+    out.extend(telas_das_decisoes(&decisoes, c));
     out.push((TELA_PROPOSTAS.to_owned(), tela_propostas(painel, c)));
     out.extend(cards);
     Ok(out)
 }
 
 /// Um texto da Rita ou do plano: sempre mascarado e cortado.
-fn texto_seguro(t: &str, max: usize) -> String {
+pub(crate) fn texto_seguro(t: &str, max: usize) -> String {
     cortar(&mascarar_texto(t), max)
 }
 
-fn texto_do_componente(id: &str, texto: &str, estilo: Option<&str>) -> Value {
+pub(crate) fn texto_do_componente(id: &str, texto: &str, estilo: Option<&str>) -> Value {
     let mut c = json!({"type": "text", "id": id, "text": texto});
     if let Some(e) = estilo {
         c["style"] = json!(e);

@@ -11,6 +11,7 @@
 //! | [`privacidade`] | a máscara de texto livre (CPF, telefone, e-mail, chave e ID do Pix) |
 //! | [`formato`] | "R$ 1.234,56", datas e horas de São Paulo, instantes |
 //! | [`telas`] | os cards por ciclo e os detalhes (JSON do contrato do SDK 0.8), funções puras |
+//! | [`decidir`] | as Telas das perguntas dos vigias (spec 19 §7) |
 //! | [`manifesto`] | o manifesto do plugin e o ícone |
 //! | [`cliente`] | o cliente M2M do Gateway (HTTP síncrono) |
 //! | [`despacho`] | a ação do Gateway vira chamada ao plano e resultado em português |
@@ -21,6 +22,7 @@
 //! Privacidade (D10): nenhuma Tela, alerta ou log leva CPF, CNPJ, conta, chave nem ID do Pix.
 
 pub mod cliente;
+pub mod decidir;
 pub mod despacho;
 pub mod envio;
 pub mod falso;
@@ -35,12 +37,14 @@ pub mod telas;
 
 pub use envio::{EnvioParaGravar, ErroDoRecebimento, RecebedorDeEnvios};
 pub use plano::{
-    AUTOR_HUB, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerPausa, AcaoDeEscolher,
-    AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados, AcaoDeOrdem, AcaoDePausar,
-    AcaoDeProposta, AcaoDeRetomar, AplicadaDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha,
-    LimitesDosCiclos, LinhaDoHub, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub, OrdemRecenteDoHub,
-    PagamentoDoHub, PainelDaRita, PausaDaLinha, PerguntaDoHub, PlanoDoHub, PropostaDoHub,
-    ProvaDoHub, RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
+    AUTOR_HUB, AcaoDeDecidir, AcaoDeDesfazer, AcaoDeDesfazerDaRita, AcaoDeDesfazerDecisao,
+    AcaoDeDesfazerPausa, AcaoDeEscolher, AcaoDeExatas, AcaoDeInformar, AcaoDeInformarMarcados,
+    AcaoDeOrdem, AcaoDePausar, AcaoDeProposta, AcaoDeRetomar, AchadoDoHub, AplicadaDoHub,
+    DecisaoDoHub, DecisoesDoHub, EntradasDoHub, ErroDoPlano, EstadoDaLinha, LigavelDoHub,
+    LimitesDosCiclos, LinhaDoHub, MotivoDaDecisao, MotivoDaRecusa, NaturezaDaLinha, OpcaoDoHub,
+    OrdemRecenteDoHub, PagamentoDoHub, PainelDaRita, PausaDaLinha, PerguntaDoHub, PlanoDoHub,
+    PreTesteDoHub, PropostaDoHub, ProvaDoHub, RascunhoDoHub, RespondidaDoHub, RespostaDoHub,
+    ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
 pub use ponte::{
     Atendimento, Config, Credenciais, EnvioRegistrado, EstadoDaPonte, Ponte, ProcessadorDeOrdens,
