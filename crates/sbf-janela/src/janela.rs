@@ -146,6 +146,9 @@ pub struct Janela {
     pub ligacoes: Ligacoes,
     /// "Hoje" em `AAAA-MM-DD` (o ciclo atual sai daqui). Fixável para teste.
     pub hoje: String,
+    /// O dia que a tela Ciclo considera hoje, quando difere do resto (a demonstração do
+    /// ciclo tem a sua data). `None` vale [`Janela::hoje`].
+    pub hoje_do_ciclo: Option<sbf_planejamento::Data>,
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
@@ -306,6 +309,7 @@ impl Janela {
             tema: tema::TEMA_PADRAO.to_owned(),
             ligacoes: Ligacoes::default(),
             hoje: hoje_em_sao_paulo(),
+            hoje_do_ciclo: None,
             na_casca: false,
             ferramentas: None,
             previas: crate::previa::Previas::nova(),
@@ -413,7 +417,7 @@ impl Janela {
     pub fn ligar_planejamento(&mut self, planejamento: Box<dyn sbf_planejamento::Planejamento>) {
         self.planejamento = Some(crate::controle_ui::PlanejamentoLigado(planejamento));
         self.ligacoes.planejamento = true;
-        let hoje = self.hoje_como_data();
+        let hoje = self.hoje_do_controle();
         self.controle = crate::controle_ui::EstadoDoControle::novo(hoje);
         self.rotulos_geracao = None;
         self.atualizar_rotulos();
@@ -442,6 +446,11 @@ impl Janela {
     pub fn hoje_como_data(&self) -> sbf_planejamento::Data {
         sbf_planejamento::Data::de_iso(&self.hoje)
             .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo)
+    }
+
+    /// O hoje do planejamento.
+    pub fn hoje_do_controle(&self) -> sbf_planejamento::Data {
+        self.hoje_do_ciclo.unwrap_or_else(|| self.hoje_como_data())
     }
 
     /// O Controle mensal está no centro?
@@ -1211,10 +1220,12 @@ impl Janela {
                 }
             }
             Destino::AreaFutura("controle") if self.planejamento.is_some() => {
+                let hoje = self.hoje_do_ciclo.unwrap_or_else(|| {
+                    sbf_planejamento::Data::de_iso(&hoje)
+                        .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo)
+                });
                 if let Some(pl) = self.planejamento.as_ref() {
-                    let hoje = sbf_planejamento::Data::de_iso(&hoje)
-                        .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo);
-                    crate::controle_ui::area(ui, pl.0.as_ref(), &mut self.controle, hoje, pedidos);
+                    crate::ciclo_ui::area(ui, pl.0.as_ref(), &mut self.controle, hoje, pedidos);
                 }
             }
             Destino::AreaFutura(crate::contas_ui::ROTA) if self.planejamento.is_some() => {
@@ -1266,9 +1277,8 @@ impl Janela {
     pub fn dock_ui(&mut self, ui: &mut Ui, consulta: &dyn Consulta, painel: PainelDoDock) {
         // No Controle mensal, o Detalhe é o da linha escolhida na grade.
         if painel == PainelDoDock::Detalhe && self.controle_no_centro() {
+            let hoje = self.hoje_do_controle();
             if let Some(pl) = self.planejamento.as_ref() {
-                let hoje = sbf_planejamento::Data::de_iso(&self.hoje)
-                    .unwrap_or_else(sbf_planejamento::Data::hoje_em_sao_paulo);
                 crate::controle_ui::detalhe_no_dock(
                     ui,
                     pl.0.as_ref(),
@@ -1564,7 +1574,7 @@ impl Janela {
     /// Os diálogos das Ações que pedem dados (corrigir, rejeitar, sinalizar, novo lote).
     pub fn dialogos_ui(&mut self, ctx: &Context, consulta: &dyn Consulta) {
         if let Some(pl) = self.planejamento.as_ref() {
-            let hoje = self.hoje_como_data();
+            let hoje = self.hoje_do_controle();
             crate::controle_ui::desenhar_dialogo(
                 ctx,
                 pl.0.as_ref(),
@@ -2227,7 +2237,7 @@ impl Janela {
             }
             _ => {}
         }
-        let hoje = self.hoje_como_data();
+        let hoje = self.hoje_do_controle();
         let ligador = self.ligador_de_salario();
         // As regras de reconhecimento e o extrato: o favorecido de um Pix concilia por elas.
         let regras = self.regras.fonte().cloned();
@@ -2257,6 +2267,98 @@ impl Janela {
             };
         match pedido {
             P::Recarregar => controle.recarregar(),
+            P::JaPaguei { ocorrencia, valor } => {
+                let r = plan.aplicar(
+                    Alteracao::InformarPagamento {
+                        ocorrencia,
+                        valor,
+                        data: hoje,
+                        prova: None,
+                        ordem: None,
+                        origem: sbf_planejamento::OrigemDoPagamento::Manual,
+                    },
+                    Autor::Usuario,
+                );
+                let id = r.as_ref().ok().map(|r| r.alteracao_id.clone());
+                if terminar(
+                    controle,
+                    r,
+                    "Pago informado. Fica a conferir até cair no banco.",
+                ) {
+                    controle.desfazivel = id.into_iter().collect();
+                }
+            }
+            P::DesfazerLigacao { ocorrencia } => {
+                let conciliados: Vec<String> = plan
+                    .conciliacoes_da_ocorrencia(&ocorrencia)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|c| c.conciliacao.confirmada)
+                    .map(|c| c.conciliacao.movimento)
+                    .collect();
+                let alteracoes: Vec<Alteracao> = if conciliados.is_empty() {
+                    plan.pagamentos_informados(&ocorrencia)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|p| Alteracao::DesfazerPagamento { pagamento: p.id })
+                        .collect()
+                } else {
+                    conciliados
+                        .iter()
+                        .map(|movimento| Alteracao::Desconciliar {
+                            ocorrencia: ocorrencia.clone(),
+                            movimento: movimento.clone(),
+                        })
+                        .collect()
+                };
+                let mut ids = Vec::new();
+                let mut erro = None;
+                for a in alteracoes {
+                    match plan.aplicar(a, Autor::Usuario) {
+                        Ok(r) => ids.push(r.alteracao_id),
+                        Err(e) => {
+                            erro = Some(mensagem_de_erro(&e));
+                            break;
+                        }
+                    }
+                }
+                // Uma regra consolidada que conciliou sozinha volta a ser ativa (D4).
+                if !ids.is_empty()
+                    && let Some(mut catalogo) = regras.as_ref().and_then(|f| f.catalogo.lock().ok())
+                {
+                    for m in &conciliados {
+                        sbf_reconhecimento::favorecido::desfeito(&mut catalogo, m);
+                    }
+                }
+                controle.recarregar();
+                controle.mensagem = Some(match erro {
+                    Some(e) => (e, true),
+                    None if ids.is_empty() => ("Não há o que desfazer.".to_owned(), true),
+                    None => (
+                        "Desfeito. O vigia não refaz esta ligação.".to_owned(),
+                        false,
+                    ),
+                });
+                controle.desfazivel = ids;
+            }
+            P::Desfazer(ids) => {
+                let mut r = Ok(());
+                for id in ids.iter().rev() {
+                    if let Err(e) = plan.desfazer(id, Autor::Usuario) {
+                        r = Err(e);
+                        break;
+                    }
+                }
+                controle.recarregar();
+                controle.mensagem = Some(match r {
+                    Ok(()) => ("Voltou como estava.".to_owned(), false),
+                    Err(e) => (mensagem_de_erro(&e), true),
+                });
+            }
+            // Só chegam com o botão ligado pela integração.
+            P::ColetarAgora | P::Decidir | P::AjustarVigia { .. } => {
+                controle.mensagem = Some(("Isto ainda não está ligado.".to_owned(), true));
+            }
             P::FecharDialogo => controle.dialogo = None,
             P::Acao(A::Propostas) => controle.abrir_lateral(AbaLateral::Propostas),
             P::Acao(A::AdicionarCompromisso) => {

@@ -12,7 +12,6 @@ use std::time::{Duration, Instant};
 use sbf_planejamento::Filtro;
 use serde::{Deserialize, Serialize};
 
-use crate::controle::ModoDoPeriodo;
 use crate::controle_ui::AbaDoDetalhe;
 use crate::padroes_visiveis::{AbaDosPadroes, FiltroDePadroes};
 
@@ -30,14 +29,12 @@ fn verdadeiro() -> bool {
 /// O jeito que o Controle mensal foi deixado.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PreferenciasDoControle {
-    /// Os cartões do resumo (ligado por padrão).
-    #[serde(default = "verdadeiro")]
+    /// Os cartões do resumo (desligados por padrão: a faixa do ciclo os substitui).
+    #[serde(default, rename = "resumo_no_ciclo")]
     pub resumo_aberto: bool,
     /// A faixa "Em atraso de antes" aberta (por padrão, sim).
     #[serde(default = "verdadeiro")]
     pub atrasadas_abertas: bool,
-    #[serde(default)]
-    pub modo: ModoDoPeriodo,
     #[serde(default)]
     pub filtro: Filtro,
     /// As chaves dos grupos e subgrupos recolhidos, em ordem (para comparar).
@@ -51,9 +48,8 @@ pub struct PreferenciasDoControle {
 impl Default for PreferenciasDoControle {
     fn default() -> Self {
         Self {
-            resumo_aberto: true,
+            resumo_aberto: false,
             atrasadas_abertas: true,
-            modo: ModoDoPeriodo::default(),
             filtro: Filtro::default(),
             recolhidos: Vec::new(),
             aba_do_detalhe: AbaDoDetalhe::default(),
@@ -399,7 +395,6 @@ mod testes {
             controle: PreferenciasDoControle {
                 resumo_aberto: false,
                 atrasadas_abertas: false,
-                modo: ModoDoPeriodo::MesCivil,
                 filtro: Filtro::EmAtraso,
                 recolhidos: vec!["g:Lar".into(), "s:Lar:Moradia".into()],
                 aba_do_detalhe: AbaDoDetalhe::Vigencia,
@@ -470,8 +465,7 @@ mod testes {
         );
         // O padrão abre com cartões e faixa ligados, no ciclo, sem filtro.
         let d = PreferenciasDaJanela::default().controle;
-        assert!(d.resumo_aberto && d.atrasadas_abertas);
-        assert_eq!(d.modo, ModoDoPeriodo::Ciclo);
+        assert!(!d.resumo_aberto && d.atrasadas_abertas);
         assert_eq!(d.filtro, Filtro::Todos);
     }
 

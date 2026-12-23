@@ -81,6 +81,8 @@ pub struct AppSbf {
     textos: Textos,
     /// As preferências da casca lidas do arquivo, à espera de o integrador aplicá-las.
     casca_a_aplicar: Option<Preferencias>,
+    /// Já passou um quadro (antes disso a casca ainda lê os painéis para as preferências).
+    desenhou: bool,
 }
 
 impl std::fmt::Debug for AppSbf {
@@ -98,6 +100,8 @@ const PREFIXO_TEMA: &str = "exibir.tema.";
 
 /// O Botão da Notificação do Controle que recarrega a grade (linha mudada por fora).
 const BOTAO_RECARREGAR_CONTROLE: &str = "controle.recarregar";
+/// O Botão "Desfazer" da Notificação: o prefixo, seguido dos ids das alterações.
+const BOTAO_DESFAZER_CONTROLE: &str = "controle.desfazer:";
 
 /// O id (egui) do painel lateral que a casca desenha.
 const ID_DA_LATERAL: &str = "casca.dock";
@@ -181,6 +185,7 @@ impl AppSbf {
             tema_atual: tema::TEMA_PADRAO.to_owned(),
             textos: Textos::pt_br(),
             casca_a_aplicar: None,
+            desenhou: false,
         }
     }
 
@@ -274,6 +279,13 @@ impl AppSbf {
             let mut n = Notificacao::nova("Controle", tom(erro), texto.clone());
             if erro && texto.contains("recarregue") {
                 n = n.botao(BOTAO_RECARREGAR_CONTROLE, "Recarregar");
+            }
+            let ids = std::mem::take(&mut j.controle.desfazivel);
+            if !erro && !ids.is_empty() {
+                n = n.botao(
+                    format!("{BOTAO_DESFAZER_CONTROLE}{}", ids.join(",")),
+                    "Desfazer",
+                );
             }
             bancada_casca::notificar(ctx, n);
         }
@@ -663,10 +675,7 @@ impl AppCasca for AppSbf {
             let mut painel_ids: Vec<String> = Vec::new();
             let mut ribbon_ids: Vec<&str> = Vec::new();
             if aba == Aba::Exibir {
-                painel_ids = PainelDoDock::TODOS
-                    .iter()
-                    .map(|p| ids::painel(id_do_painel(*p)))
-                    .collect();
+                painel_ids = self.paineis().iter().map(|p| ids::painel(&p.id)).collect();
                 ribbon_ids = vec![
                     ids::RIBBON_CLASSICO,
                     ids::RIBBON_SIMPLES,
@@ -958,11 +967,13 @@ impl AppCasca for AppSbf {
             janela,
             consulta,
             vistas_flutuantes,
+            desenhou,
             ..
         } = self;
         let janela = janela.get_mut();
         match local {
             Local::Centro => {
+                *desenhou = true;
                 janela.desenhar_destino(ui, consulta.as_ref(), &destino, None);
                 janela.dialogos_ui(&ctx, consulta.as_ref());
                 janela.ferramentas_ui(&ctx);
@@ -981,6 +992,21 @@ impl AppCasca for AppSbf {
     }
 
     fn paineis(&self) -> Vec<PainelDock> {
+        // A tela Ciclo tem a sua Prova: o dock só aparece nela quando o Reconhecimento ou a
+        // Rita foram chamados. Lista vazia não desmonta o dock, só não o desenha.
+        let aberto = |p| {
+            self.paineis_visiveis
+                .get(id_do_painel(p))
+                .copied()
+                .unwrap_or(false)
+        };
+        if self.desenhou
+            && self.janela.borrow().controle_no_centro()
+            && !aberto(PainelDoDock::Reconhecimento)
+            && !aberto(PainelDoDock::Rita)
+        {
+            return Vec::new();
+        }
         PainelDoDock::TODOS
             .into_iter()
             .map(|p| {
@@ -1333,10 +1359,16 @@ impl AppCasca for AppSbf {
     }
 
     fn ao_responder_notificacao(&mut self, _ctx: &egui::Context, resposta: Resposta) {
-        if let TipoResposta::Botao(id) = resposta.tipo
-            && id == BOTAO_RECARREGAR_CONTROLE
-        {
+        let TipoResposta::Botao(id) = resposta.tipo else {
+            return;
+        };
+        if id == BOTAO_RECARREGAR_CONTROLE {
             self.janela.get_mut().controle.recarregar();
+        } else if let Some(ids) = id.strip_prefix(BOTAO_DESFAZER_CONTROLE) {
+            let ids = ids.split(',').map(str::to_owned).collect();
+            self.janela
+                .get_mut()
+                .controle_pedido(crate::controle_ui::PedidoDoControle::Desfazer(ids));
         }
     }
 

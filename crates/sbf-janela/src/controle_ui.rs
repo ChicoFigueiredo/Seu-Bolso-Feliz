@@ -13,7 +13,6 @@ use egui::{
     Align, Color32, CornerRadius, FontId, Frame, Id, Layout, Margin, RichText, ScrollArea, Sense,
     Stroke, Ui,
 };
-use egui_extras::{Column, TableBuilder};
 use sbf_inventario::consulta::Consulta;
 use sbf_planejamento::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Competencia, Composicao, Conciliacao, Controle,
@@ -22,14 +21,15 @@ use sbf_planejamento::{
     Proposta, Recorrente, Simulacao,
 };
 
+use crate::ciclo::Luz;
+use crate::ciclo_ui::{self, EstadoDoCiclo, VmDoCiclo};
 use crate::componentes;
 use crate::compromisso::{
     FormularioDeCompromisso, FrequenciaEscolhida, NaturezaEscolhida, PrazoEscolhido,
 };
 use crate::controle::{
     self, AcaoDoControle, AlvoDoDialogo, AtualDaVersao, Cartao, ContextoDaLinha, EscopoEscolhido,
-    Formulario, Grade, GrupoVm, ModoDoPeriodo, Navegador, PROXIMAS_DE_INICIO, SubgrupoVm,
-    Subtotais, Tom, competencia_texto, data_texto, reais,
+    Formulario, Grade, Navegador, PROXIMAS_DE_INICIO, Tom, competencia_texto, data_texto, reais,
 };
 use crate::formato;
 use crate::icones;
@@ -89,6 +89,24 @@ pub enum PedidoDoControle {
     ConfirmarProposta(String),
     RecusarProposta(String, String),
     Recarregar,
+    /// "Já paguei": informa o pagamento de hoje, com Desfazer na Notificação.
+    JaPaguei {
+        ocorrencia: IdOcorrencia,
+        valor: sbf_planejamento::Centavos,
+    },
+    /// "Não é este, desfazer": desfaz a conciliação ou o pagamento informado.
+    DesfazerLigacao {
+        ocorrencia: IdOcorrencia,
+    },
+    /// Desfaz alterações do histórico (o Botão da Notificação).
+    Desfazer(Vec<String>),
+    /// Coleta as fontes agora. A integração liga; sem isso o botão não aparece.
+    ColetarAgora,
+    /// Abre as perguntas dos vigias.
+    Decidir,
+    AjustarVigia {
+        recorrente: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,13 +168,15 @@ struct ChaveDoCache {
     geracao: u64,
 }
 
-struct CacheDoControle {
+pub(crate) struct CacheDoControle {
     chave: ChaveDoCache,
-    controle: Result<Controle, String>,
-    grade: Grade,
-    cartoes: Vec<Cartao>,
+    pub(crate) controle: Result<Controle, String>,
+    pub(crate) grade: Grade,
+    pub(crate) cartoes: Vec<Cartao>,
     /// As linhas de entrada cujas rubricas não batem com o digitado, com o texto do aviso.
-    avisos: HashMap<IdOcorrencia, String>,
+    pub(crate) avisos: HashMap<IdOcorrencia, String>,
+    /// O ciclo pronto para a tela (só quando a leitura deu certo).
+    pub(crate) ciclo: Option<VmDoCiclo>,
 }
 
 /// Uma proposta com o texto em português e o efeito simulado.
@@ -175,22 +195,26 @@ struct DetalheEmCache {
     dados: Result<DadosDoDetalhe, String>,
 }
 
-struct DadosDoDetalhe {
+pub(crate) struct DadosDoDetalhe {
+    /// Como o compromisso é reconhecido no extrato.
+    pub(crate) assinatura: Option<Assinatura>,
+    /// A luz do banco dos cinco meses anteriores (mês e luz).
+    pub(crate) anteriores: Vec<(u8, Luz)>,
     recorrente: Option<Recorrente>,
     proximas: Vec<Ocorrencia>,
     historico: Vec<EntradaDoHistorico>,
     excecoes: Vec<sbf_planejamento::ExcecaoGravada>,
     composicao: Option<Composicao>,
     /// Os documentos ligados só a esta ocorrência.
-    docs_da_ocorrencia: Vec<DocumentoVinculado>,
+    pub(crate) docs_da_ocorrencia: Vec<DocumentoVinculado>,
     /// Os ligados ao compromisso inteiro.
     docs_do_compromisso: Vec<DocumentoVinculado>,
     /// A conciliação à espera de confirmação, se houver.
-    sugestao: Option<Conciliacao>,
+    pub(crate) sugestao: Option<Conciliacao>,
     /// Os movimentos do extrato que podem pagar esta ocorrência, do melhor ao pior.
     candidatos: Vec<MovimentoCandidato>,
     /// As conciliações gravadas desta ocorrência, com o movimento do extrato.
-    conciliacoes: Vec<sbf_planejamento::ConciliacaoComMovimento>,
+    pub(crate) conciliacoes: Vec<sbf_planejamento::ConciliacaoComMovimento>,
     /// Os pagamentos informados vivos desta ocorrência (o pago informado é a soma deles).
     pagamentos: Vec<sbf_planejamento::PagamentoInformado>,
 }
@@ -252,14 +276,17 @@ pub struct EstadoDoControle {
     /// Mensagem no topo: o texto e se é erro.
     pub mensagem: Option<(String, bool)>,
     geracao: u64,
-    recolhidos: HashSet<String>,
+    pub(crate) recolhidos: HashSet<String>,
     proximas_meses: u16,
-    ir_para_aberto: bool,
-    ir_para_ano: i32,
-    ir_para_mes: u8,
-    ir_para_erro: Option<String>,
-    atrasadas_abertas: bool,
+    pub(crate) ir_para_ano: i32,
+    pub(crate) ir_para_mes: u8,
+    pub(crate) ir_para_erro: Option<String>,
+    pub(crate) atrasadas_abertas: bool,
     pub resumo_aberto: bool,
+    /// A tela Ciclo: ronda, o que está ligado e o painel flutuante.
+    pub ciclo: EstadoDoCiclo,
+    /// As alterações que a próxima Notificação oferece desfazer.
+    pub desfazivel: Vec<String>,
     /// O diálogo de criar compromisso.
     pub novo: Option<NovoDialogo>,
     /// O seletor de "Anexar documento".
@@ -280,7 +307,8 @@ pub struct EstadoDoControle {
     selecao_da_previa: Option<IdOcorrencia>,
     motivos_de_recusa: std::collections::HashMap<String, String>,
     recusando: Option<String>,
-    cache: Option<CacheDoControle>,
+    /// `Rc` porque a tela Ciclo desenha a partir dele enquanto altera o resto do estado.
+    pub(crate) cache: Option<std::rc::Rc<CacheDoControle>>,
     detalhe: Option<DetalheEmCache>,
     propostas: Option<(u64, Vec<VmDaProposta>)>,
     /// Quantos itens de Para resolver do planejamento estão abertos (geração em que foi lido).
@@ -315,12 +343,13 @@ impl EstadoDoControle {
             geracao: 0,
             recolhidos: HashSet::new(),
             proximas_meses: PROXIMAS_DE_INICIO,
-            ir_para_aberto: false,
             ir_para_ano: a.ano,
             ir_para_mes: a.mes,
             ir_para_erro: None,
             atrasadas_abertas: true,
-            resumo_aberto: true,
+            resumo_aberto: false,
+            ciclo: EstadoDoCiclo::default(),
+            desfazivel: Vec::new(),
             novo: None,
             anexar: None,
             documento_em_previa: None,
@@ -357,21 +386,16 @@ impl EstadoDoControle {
         PreferenciasDoControle {
             resumo_aberto: self.resumo_aberto,
             atrasadas_abertas: self.atrasadas_abertas,
-            modo: self.navegador.modo,
             filtro: self.filtro,
             recolhidos,
             aba_do_detalhe: self.aba_do_detalhe,
         }
     }
 
-    /// Restaura o que foi guardado. O modo muda o período mostrado, que continua cobrindo
-    /// o mesmo ponto no tempo.
+    /// Restaura o que foi guardado.
     pub fn aplicar_preferencias(&mut self, p: &PreferenciasDoControle) {
         self.resumo_aberto = p.resumo_aberto;
         self.atrasadas_abertas = p.atrasadas_abertas;
-        if self.navegador.modo != p.modo {
-            self.navegador.trocar_modo(p.modo);
-        }
         self.filtro = p.filtro;
         self.recolhidos = p.recolhidos.iter().cloned().collect();
         self.aba_do_detalhe = p.aba_do_detalhe;
@@ -380,6 +404,18 @@ impl EstadoDoControle {
     /// Abre ou fecha o painel lateral.
     pub fn abrir_lateral(&mut self, aba: AbaLateral) {
         self.lateral = Some(aba);
+    }
+
+    /// A linha escolhida no modelo da tela Ciclo.
+    pub(crate) fn linha_do_ciclo(&self) -> Option<&crate::ciclo::LinhaDoCiclo> {
+        let id = self.selecionada.as_ref()?;
+        let vm = self.cache.as_ref()?.ciclo.as_ref()?;
+        vm.linhas.iter().find(|l| &l.id == id)
+    }
+
+    /// O detalhe lido para a linha escolhida.
+    pub(crate) fn dados_do_detalhe(&self) -> Option<&DadosDoDetalhe> {
+        self.detalhe.as_ref()?.dados.as_ref().ok()
     }
 
     /// A linha escolhida, se ainda está no que se vê.
@@ -447,7 +483,7 @@ impl EstadoDoControle {
         }
     }
 
-    fn garantir_cache(&mut self, plan: &dyn Planejamento, hoje: Data) {
+    pub(crate) fn garantir_cache(&mut self, plan: &dyn Planejamento, hoje: Data) {
         self.navegador.atualizar_hoje(hoje);
         let chave = ChaveDoCache {
             periodo: self.navegador.periodo(),
@@ -467,6 +503,9 @@ impl EstadoDoControle {
             Ok(c) => (controle::montar_grade(c), controle::cartoes(c, hoje)),
             Err(_) => (Grade::default(), Vec::new()),
         };
+        let ciclo = controle.as_ref().ok().map(|c| {
+            ciclo_ui::montar_vm(plan, c, chave.periodo.inicio(), chave.periodo.fim(), hoje)
+        });
         let mut avisos = HashMap::new();
         let mut do_cartao: Vec<(String, String)> = Vec::new();
         if let Ok(c) = &controle {
@@ -488,16 +527,17 @@ impl EstadoDoControle {
             }
         }
         controle::avisar_nos_cartoes(&mut cartoes, &do_cartao);
-        self.cache = Some(CacheDoControle {
+        self.cache = Some(std::rc::Rc::new(CacheDoControle {
             chave,
             controle,
             grade,
             cartoes,
             avisos,
-        });
+            ciclo,
+        }));
     }
 
-    fn garantir_selecao(&mut self, plan: &dyn Planejamento) {
+    pub(crate) fn garantir_selecao(&mut self, plan: &dyn Planejamento) {
         // A prévia do documento vale para a linha em que foi aberta.
         if self.selecao_da_previa != self.selecionada {
             self.documento_em_previa = None;
@@ -518,7 +558,7 @@ impl EstadoDoControle {
         self.selecao = Some((id, self.geracao, r));
     }
 
-    fn garantir_lateral(&mut self, plan: &dyn Planejamento, hoje: Data) {
+    pub(crate) fn garantir_lateral(&mut self, plan: &dyn Planejamento, hoje: Data) {
         if self.lateral == Some(AbaLateral::Arquivados)
             && self
                 .arquivados
@@ -554,7 +594,7 @@ impl EstadoDoControle {
 
     /// Lê o detalhe da linha escolhida (uma vez por escolha, por geração e por janela de
     /// próximas ocorrências).
-    fn garantir_detalhe(&mut self, plan: &dyn Planejamento, hoje: Data) {
+    pub(crate) fn garantir_detalhe(&mut self, plan: &dyn Planejamento, hoje: Data) {
         let Some(id) = self.selecionada.clone() else {
             return;
         };
@@ -576,11 +616,11 @@ impl EstadoDoControle {
         }
     }
 
-    fn n_para_resolver(&self) -> usize {
+    pub(crate) fn n_para_resolver(&self) -> usize {
         self.para_resolver.map_or(0, |(_, n)| n)
     }
 
-    fn n_propostas(&self) -> usize {
+    pub(crate) fn n_propostas(&self) -> usize {
         self.propostas.as_ref().map_or(0, |(_, v)| {
             v.iter()
                 .filter(|p| p.proposta.estado == EstadoDaProposta::Pendente)
@@ -643,7 +683,24 @@ fn carregar_detalhe(
         .conciliacoes_da_ocorrencia(ocorrencia)
         .unwrap_or_default();
     let pagamentos = plan.pagamentos_informados(ocorrencia).unwrap_or_default();
+    let assinatura = plan.assinatura(id).ok().flatten();
+    let anteriores = plan
+        .proximas(id, ocorrencia.competencia.somar_meses(-5), 5, hoje)
+        .unwrap_or_default()
+        .iter()
+        .filter(|o| o.id.competencia < ocorrencia.competencia)
+        .map(|o| {
+            let luz = if o.conciliado.is_some() || o.pago_informado.is_some() {
+                Luz::Achou
+            } else {
+                Luz::Procurando
+            };
+            (o.id.competencia.mes, luz)
+        })
+        .collect();
     Ok(DadosDoDetalhe {
+        assinatura,
+        anteriores,
         sugestao,
         candidatos,
         conciliacoes,
@@ -664,85 +721,6 @@ pub fn mensagem_de_erro(e: &ErroDoPlanejamento) -> String {
         ErroDoPlanejamento::VersaoVelha { .. } => "A linha mudou, recarregue.".to_owned(),
         outro => outro.to_string(),
     }
-}
-
-// ---------------------------------------------------------------------------------------
-// A grade como lista de itens (testável)
-// ---------------------------------------------------------------------------------------
-
-/// Uma linha visual da grade.
-#[derive(Debug, Clone, PartialEq)]
-pub enum ItemDaGrade<'a> {
-    Grupo {
-        grupo: &'a GrupoVm,
-        recolhido: bool,
-    },
-    Subgrupo {
-        grupo: &'a GrupoVm,
-        sub: &'a SubgrupoVm,
-        recolhido: bool,
-    },
-    Linha {
-        ocorrencia: &'a Ocorrencia,
-        /// 1 = direto no grupo; 2 = dentro de um subgrupo.
-        nivel: u8,
-    },
-    Subtotal(&'a GrupoVm),
-    Total(&'a Subtotais),
-}
-
-pub fn chave_do_grupo(g: &GrupoVm) -> String {
-    format!("g:{}", g.nome)
-}
-
-pub fn chave_do_subgrupo(g: &GrupoVm, s: &SubgrupoVm) -> String {
-    format!("s:{}/{}", g.nome, s.nome.as_deref().unwrap_or_default())
-}
-
-/// Achata a grade nos itens que se veem, respeitando o que está recolhido.
-pub fn itens_da_grade<'a>(grade: &'a Grade, recolhidos: &HashSet<String>) -> Vec<ItemDaGrade<'a>> {
-    let mut v = Vec::new();
-    for g in &grade.grupos {
-        let recolhido = recolhidos.contains(&chave_do_grupo(g));
-        v.push(ItemDaGrade::Grupo {
-            grupo: g,
-            recolhido,
-        });
-        if recolhido {
-            continue;
-        }
-        for s in &g.subgrupos {
-            match &s.nome {
-                None => {
-                    for o in &s.linhas {
-                        v.push(ItemDaGrade::Linha {
-                            ocorrencia: o,
-                            nivel: 1,
-                        });
-                    }
-                }
-                Some(_) => {
-                    let rec = recolhidos.contains(&chave_do_subgrupo(g, s));
-                    v.push(ItemDaGrade::Subgrupo {
-                        grupo: g,
-                        sub: s,
-                        recolhido: rec,
-                    });
-                    if !rec {
-                        for o in &s.linhas {
-                            v.push(ItemDaGrade::Linha {
-                                ocorrencia: o,
-                                nivel: 2,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-        v.push(ItemDaGrade::Subtotal(g));
-    }
-    v.push(ItemDaGrade::Total(&grade.total));
-    v
 }
 
 // ---------------------------------------------------------------------------------------
@@ -1055,262 +1033,6 @@ pub(crate) fn texto_pequeno(ui: &mut Ui, t: impl Into<String>) {
     ui.label(RichText::new(t.into()).size(11.5).color(p.tinta_suave));
 }
 
-// ---------------------------------------------------------------------------------------
-// A área
-// ---------------------------------------------------------------------------------------
-
-/// Desenha o Controle mensal inteiro.
-pub fn area(
-    ui: &mut Ui,
-    plan: &dyn Planejamento,
-    estado: &mut EstadoDoControle,
-    hoje: Data,
-    pedidos: &mut Vec<Pedido>,
-) {
-    estado.garantir_cache(plan, hoje);
-    estado.garantir_selecao(plan);
-    estado.garantir_lateral(plan, hoje);
-    estado.garantir_detalhe(plan, hoje);
-    let p = tema::paleta(ui.ctx());
-
-    if estado.lateral.is_some() {
-        egui::Panel::right("controle-lateral")
-            .resizable(true)
-            .default_size(400.0)
-            .min_size(320.0)
-            .frame(
-                Frame::new()
-                    .fill(p.superficie_1)
-                    .inner_margin(Margin::same(10)),
-            )
-            .show(ui, |ui| lateral(ui, plan, estado, hoje, pedidos));
-    }
-
-    teclado(ui, estado);
-    let altura_total = ui.available_height();
-    let y0 = ui.cursor().top();
-    ScrollArea::vertical()
-        .id_salt("controle-pagina")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            cabecalho(ui, estado, pedidos);
-            mensagem(ui, estado);
-            ui.add_space(6.0);
-            let cache = estado.cache.take();
-            if let Some(c) = &cache {
-                match &c.controle {
-                    Err(e) => {
-                        componentes::aviso(ui, "error", e, TomCasca::Perigo);
-                    }
-                    Ok(controle) => {
-                        if estado.resumo_aberto {
-                            cartoes(ui, &c.cartoes);
-                            ui.add_space(6.0);
-                        }
-                        faixa_de_atrasadas(ui, estado, controle, pedidos);
-                        // A grade ocupa o que sobra da janela (e nunca menos que o mínimo).
-                        let usado = ui.cursor().top() - y0;
-                        let altura = (altura_total - usado - 12.0).max(280.0);
-                        grade(ui, estado, c, altura, pedidos);
-                    }
-                }
-            }
-            estado.cache = cache;
-        });
-}
-
-/// Setas movem a escolha; Esc limpa. Só quando ninguém está digitando.
-fn teclado(ui: &mut Ui, estado: &mut EstadoDoControle) {
-    if ui.ctx().egui_wants_keyboard_input() || estado.dialogo.is_some() {
-        return;
-    }
-    let (baixo, cima) = ui.input(|i| {
-        (
-            i.key_pressed(egui::Key::ArrowDown) && !i.modifiers.alt,
-            i.key_pressed(egui::Key::ArrowUp) && !i.modifiers.alt,
-        )
-    });
-    if !(baixo || cima) {
-        return;
-    }
-    let Some(c) = estado.cache.as_ref() else {
-        return;
-    };
-    let ids: Vec<IdOcorrencia> = c.grade.linhas().map(|o| o.id.clone()).collect();
-    if ids.is_empty() {
-        return;
-    }
-    let atual = estado
-        .selecionada
-        .as_ref()
-        .and_then(|s| ids.iter().position(|i| i == s));
-    let novo = match (atual, baixo) {
-        (None, _) => 0,
-        (Some(i), true) => (i + 1).min(ids.len() - 1),
-        (Some(i), false) => i.saturating_sub(1),
-    };
-    estado.selecionada = Some(ids[novo].clone());
-}
-
-fn cabecalho(ui: &mut Ui, estado: &mut EstadoDoControle, pedidos: &mut Vec<Pedido>) {
-    let p = tema::paleta(ui.ctx());
-    ui.horizontal_wrapped(|ui| {
-        componentes::titulo(ui, "Controle mensal", 20.0);
-        if estado.navegador.e_projecao() {
-            componentes::selo(ui, "projeção", p.info_sutil, p.info).on_hover_text(
-                "Este período ainda não começou: o que se vê nasce das regras, não de fatos.",
-            );
-        }
-        ui.separator();
-        let modo = estado.navegador.modo;
-        for m in [ModoDoPeriodo::Ciclo, ModoDoPeriodo::MesCivil] {
-            if ui.selectable_label(modo == m, m.rotulo()).clicked() {
-                estado.navegador.trocar_modo(m);
-            }
-        }
-        ui.separator();
-        let anterior = estado.navegador.pode_anterior();
-        if componentes::botao_icone(ui, "chevron_left", "Período anterior", anterior).clicked() {
-            estado.navegador.anterior();
-        }
-        ui.label(RichText::new(estado.navegador.rotulo()).strong());
-        let proximo = estado.navegador.pode_proximo();
-        if componentes::botao_icone(ui, "chevron_right", "Próximo período", proximo).clicked() {
-            estado.navegador.proximo();
-        }
-        if ui
-            .add_enabled(!estado.navegador.contem_hoje(), egui::Button::new("Hoje"))
-            .on_hover_text("Volta ao período de hoje")
-            .clicked()
-        {
-            estado.navegador.ir_para_hoje();
-        }
-        if ui
-            .selectable_label(estado.ir_para_aberto, "Ir para…")
-            .on_hover_text("Qualquer mês dos próximos 360")
-            .clicked()
-        {
-            estado.ir_para_aberto = !estado.ir_para_aberto;
-            let a = estado.navegador.ancora();
-            estado.ir_para_ano = a.ano;
-            estado.ir_para_mes = a.mes;
-            estado.ir_para_erro = None;
-        }
-    });
-    if estado.ir_para_aberto {
-        ui.horizontal_wrapped(|ui| {
-            let rotulo = match estado.navegador.modo {
-                ModoDoPeriodo::Ciclo => "Mês em que o ciclo começa",
-                ModoDoPeriodo::MesCivil => "Mês",
-            };
-            ui.label(rotulo);
-            egui::ComboBox::from_id_salt("controle-ir-mes")
-                .selected_text(format!("{:02}", estado.ir_para_mes))
-                .width(60.0)
-                .show_ui(ui, |ui| {
-                    for m in 1..=12u8 {
-                        ui.selectable_value(&mut estado.ir_para_mes, m, format!("{m:02}"));
-                    }
-                });
-            ui.add(egui::DragValue::new(&mut estado.ir_para_ano).range(1990..=2100));
-            if ui.button("Ir").clicked() {
-                match Competencia::nova(estado.ir_para_ano, estado.ir_para_mes) {
-                    Some(c) => match estado.navegador.ir_para(c) {
-                        Ok(()) => {
-                            estado.ir_para_aberto = false;
-                            estado.ir_para_erro = None;
-                        }
-                        Err(e) => estado.ir_para_erro = Some(e),
-                    },
-                    None => estado.ir_para_erro = Some("Mês inválido.".into()),
-                }
-            }
-            if let Some(e) = &estado.ir_para_erro {
-                ui.colored_label(tema::paleta(ui.ctx()).perigo, e);
-            }
-        });
-    }
-    ui.add_space(4.0);
-    ui.horizontal_wrapped(|ui| {
-        ui.add(
-            egui::TextEdit::singleline(&mut estado.busca)
-                .hint_text("Buscar por nome, conta ou centro")
-                .desired_width(240.0),
-        );
-        let rotulo = |f: Filtro| match f {
-            Filtro::Todos => "Todos",
-            Filtro::APagar => "A pagar",
-            Filtro::EmAtraso => "Em atraso",
-            Filtro::Pagos => "Pagos",
-            Filtro::SemComprovante => "Sem comprovante",
-            Filtro::SemValor => "Sem valor",
-            Filtro::PausadosECancelados => "Pausados e cancelados",
-        };
-        egui::ComboBox::from_id_salt("controle-filtro")
-            .selected_text(format!("Filtro: {}", rotulo(estado.filtro)))
-            .show_ui(ui, |ui| {
-                for f in [
-                    Filtro::Todos,
-                    Filtro::APagar,
-                    Filtro::EmAtraso,
-                    Filtro::Pagos,
-                    Filtro::SemComprovante,
-                    Filtro::SemValor,
-                    Filtro::PausadosECancelados,
-                ] {
-                    ui.selectable_value(&mut estado.filtro, f, rotulo(f));
-                }
-            });
-        ui.separator();
-        let n = estado.n_propostas();
-        let rot = if n > 0 {
-            format!("Propostas do Claude ({n})")
-        } else {
-            "Propostas do Claude".to_owned()
-        };
-        if ui
-            .selectable_label(estado.lateral == Some(AbaLateral::Propostas), rot)
-            .clicked()
-        {
-            estado.lateral = toggle(estado.lateral, AbaLateral::Propostas);
-        }
-        if ui
-            .selectable_label(estado.lateral == Some(AbaLateral::Arquivados), "Arquivados")
-            .clicked()
-        {
-            estado.lateral = toggle(estado.lateral, AbaLateral::Arquivados);
-        }
-        let n_resolver = estado.n_para_resolver();
-        if n_resolver > 0 {
-            ui.separator();
-            let p = tema::paleta(ui.ctx());
-            ui.label(RichText::new(format!("Para resolver ({n_resolver})")).color(p.aviso))
-                .on_hover_text(
-                    "Você disse que não pagou, mas o banco diz que pagou. Nada foi desfeito.",
-                );
-        }
-        ui.separator();
-        ui.checkbox(&mut estado.resumo_aberto, "Cartões do resumo");
-        ui.separator();
-        let def = controle::definicao(AcaoDoControle::AdicionarCompromisso);
-        if ui
-            .button(format!("{}  {}", icones::texto(def.icone), def.rotulo))
-            .on_hover_text(format!("{} ({})", def.dica, atalho_em_texto(def)))
-            .clicked()
-        {
-            pedidos.push(Pedido::Controle(PedidoDoControle::Acao(def.id)));
-        }
-    });
-}
-
-fn toggle(atual: Option<AbaLateral>, alvo: AbaLateral) -> Option<AbaLateral> {
-    if atual == Some(alvo) {
-        None
-    } else {
-        Some(alvo)
-    }
-}
-
 pub(crate) fn mensagem(ui: &mut Ui, estado: &mut EstadoDoControle) {
     let Some((texto, erro)) = estado.mensagem.clone() else {
         return;
@@ -1339,7 +1061,7 @@ pub fn cartoes_por_linha(largura: f32) -> usize {
 
 const LARGURA_MINIMA: f32 = 128.0;
 
-fn cartoes(ui: &mut Ui, v: &[Cartao]) {
+pub(crate) fn cartoes(ui: &mut Ui, v: &[Cartao]) {
     let p = tema::paleta(ui.ctx());
     let por_linha = cartoes_por_linha(ui.available_width());
     let largura = ((ui.available_width() - 8.0 * (por_linha as f32 - 1.0)) / por_linha as f32)
@@ -1406,354 +1128,7 @@ fn cartoes(ui: &mut Ui, v: &[Cartao]) {
         });
 }
 
-fn faixa_de_atrasadas(
-    ui: &mut Ui,
-    estado: &mut EstadoDoControle,
-    c: &Controle,
-    _pedidos: &mut Vec<Pedido>,
-) {
-    if c.atrasadas_de_antes.is_empty() {
-        return;
-    }
-    let p = tema::paleta(ui.ctx());
-    let total: sbf_planejamento::Centavos = c
-        .atrasadas_de_antes
-        .iter()
-        .filter_map(controle::falta)
-        .sum();
-    Frame::new()
-        .fill(p.perigo_sutil)
-        .stroke(Stroke::new(1.0, p.perigo))
-        .corner_radius(CornerRadius::same(6))
-        .inner_margin(Margin::symmetric(10, 6))
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(icones::icone_cor("error", 16.0, p.perigo));
-                ui.label(
-                    RichText::new(format!(
-                        "Em atraso de antes · {} · {}",
-                        c.atrasadas_de_antes.len(),
-                        reais(total)
-                    ))
-                    .strong()
-                    .color(p.perigo),
-                );
-                let rot = if estado.atrasadas_abertas {
-                    "Recolher"
-                } else {
-                    "Mostrar"
-                };
-                if ui.small_button(rot).clicked() {
-                    estado.atrasadas_abertas = !estado.atrasadas_abertas;
-                }
-                texto_pequeno(ui, "Continuam devidas; vêm de períodos anteriores.");
-            });
-            if estado.atrasadas_abertas {
-                for o in c.atrasadas_de_antes.iter().take(3) {
-                    let sel = estado.selecionada.as_ref() == Some(&o.id);
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        let t = format!(
-                            "{}   venceu em {}   falta {}",
-                            o.nome,
-                            data_texto(o.vencimento),
-                            controle::falta(o).map_or("sem valor".to_owned(), reais),
-                        );
-                        if ui.selectable_label(sel, t).clicked() {
-                            estado.selecionada = Some(o.id.clone());
-                        }
-                    });
-                }
-                if c.atrasadas_de_antes.len() > 3 {
-                    ui.horizontal(|ui| {
-                        ui.add_space(22.0);
-                        texto_pequeno(
-                            ui,
-                            format!(
-                                "… e mais {}. Use o filtro Em atraso para ver todas.",
-                                c.atrasadas_de_antes.len() - 3
-                            ),
-                        );
-                    });
-                }
-            }
-        });
-    ui.add_space(8.0);
-}
-
-// ---------------------------------------------------------------------------------------
-// Grade
-// ---------------------------------------------------------------------------------------
-
-const COLUNAS: [&str; 10] = [
-    "Origem",
-    "Nome",
-    "Vencimento",
-    "Previsto",
-    "Pago informado",
-    "Conciliado",
-    "Falta",
-    "Estado",
-    "Conta",
-    "Centro",
-];
-
-fn altura_do_item(i: &ItemDaGrade<'_>) -> f32 {
-    match i {
-        ItemDaGrade::Grupo { .. } => 28.0,
-        ItemDaGrade::Subgrupo { .. } => 24.0,
-        ItemDaGrade::Linha { .. } => 32.0,
-        ItemDaGrade::Subtotal(g) => 14.0 * g.total.partes_do_previsto().len().max(1) as f32 + 10.0,
-        ItemDaGrade::Total(t) => 14.0 * t.partes_do_previsto().len().max(1) as f32 + 12.0,
-    }
-}
-
-fn numero(ui: &mut Ui, t: impl Into<String>, cor: Color32) {
-    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-        ui.label(RichText::new(t.into()).color(cor));
-    });
-}
-
-fn dinheiro_ou_traco(ui: &mut Ui, v: Option<sbf_planejamento::Centavos>) {
-    let p = tema::paleta(ui.ctx());
-    match v {
-        Some(v) => numero(ui, reais(v), p.tinta),
-        None => numero(ui, "—", p.tinta_desabilitada),
-    }
-}
-
-fn subtotais_em_colunas(
-    row: &mut egui_extras::TableRow<'_, '_>,
-    t: &Subtotais,
-    titulo: &str,
-    forte: bool,
-    p: &Paleta,
-) {
-    let p = *p;
-    row.col(|_| {});
-    row.col(|ui| {
-        let r = RichText::new(titulo).color(p.tinta);
-        ui.label(if forte { r.strong() } else { r.size(12.5) });
-    });
-    row.col(|_| {});
-    row.col(|ui| {
-        ui.with_layout(Layout::top_down(Align::Max), |ui| {
-            let partes = t.partes_do_previsto();
-            if partes.is_empty() {
-                ui.label(RichText::new("—").color(p.tinta_desabilitada));
-            }
-            for (nome, v) in partes {
-                ui.label(RichText::new(format!("{nome} {}", reais(v))).size(12.0));
-            }
-            if t.sem_valor > 0 {
-                ui.label(
-                    RichText::new(format!("{} sem valor", t.sem_valor))
-                        .size(11.0)
-                        .color(p.aviso),
-                );
-            }
-        });
-    });
-    row.col(|ui| {
-        numero(ui, reais(t.pago_informado), p.tinta);
-    });
-    row.col(|ui| {
-        numero(ui, reais(t.conciliado), p.tinta);
-    });
-    row.col(|ui| {
-        numero(ui, reais(t.falta), p.tinta);
-    });
-    for _ in 0..3 {
-        row.col(|_| {});
-    }
-}
-
-fn grade(
-    ui: &mut Ui,
-    estado: &mut EstadoDoControle,
-    c: &CacheDoControle,
-    altura: f32,
-    pedidos: &mut Vec<Pedido>,
-) {
-    let p = tema::paleta(ui.ctx());
-    let projecao = estado.navegador.e_projecao();
-    if c.grade.grupos.is_empty() {
-        ui.add_space(16.0);
-        ui.vertical_centered(|ui| {
-            ui.label(icones::icone_cor("calendar_month", 36.0, p.tinta_suave));
-            ui.label(
-                RichText::new("Nenhuma linha neste período com esse filtro.").color(p.tinta_suave),
-            );
-        });
-        return;
-    }
-    let itens = itens_da_grade(&c.grade, &estado.recolhidos);
-    let alturas: Vec<f32> = itens.iter().map(altura_do_item).collect();
-    let mut alternar: Option<String> = None;
-    let mut escolhida: Option<IdOcorrencia> = None;
-    let mut pedir: Vec<AcaoDoControle> = Vec::new();
-    let contexto_base = estado.selecionada.clone();
-    let selecionada_ctx: Vec<(AcaoDoControle, Result<(), String>)> = {
-        let ctx = estado.contexto();
-        crate::controle::ACOES_DO_CONTROLE
-            .iter()
-            .map(|d| (d.id, controle::disponibilidade(d.id, &ctx)))
-            .collect()
-    };
-    let _ = &contexto_base;
-    let larguras = [82.0, 210.0, 98.0, 132.0, 98.0, 98.0, 90.0, 122.0, 80.0];
-    let ancho = ui.available_width();
-    ui.allocate_ui_with_layout(
-        egui::vec2(ancho, altura + 30.0),
-        Layout::top_down(Align::Min),
-        |ui| {
-            ui.set_clip_rect(ui.clip_rect().intersect(ui.max_rect()));
-            let mut construtor = TableBuilder::new(ui)
-                .id_salt("controle-grade")
-                .striped(false)
-                .resizable(true)
-                .sense(Sense::click())
-                .cell_layout(Layout::left_to_right(Align::Center))
-                .auto_shrink([false, false])
-                .max_scroll_height(altura);
-            for (i, l) in larguras.iter().enumerate() {
-                let col = if matches!(i, 3..=6) {
-                    Column::initial(*l).at_least(60.0).clip(true)
-                } else {
-                    Column::initial(*l).at_least(48.0).clip(true)
-                };
-                construtor = construtor.column(col);
-            }
-            construtor = construtor.column(Column::remainder().at_least(60.0).clip(true));
-            construtor
-                .header(26.0, |mut cab| {
-                    for (i, rotulo) in COLUNAS.iter().enumerate() {
-                        cab.col(|ui| {
-                            let r = RichText::new(*rotulo)
-                                .strong()
-                                .size(12.5)
-                                .color(p.tinta_suave);
-                            if matches!(i, 3..=6) {
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(r);
-                                });
-                            } else {
-                                ui.label(r);
-                            }
-                        });
-                    }
-                })
-                .body(|corpo| {
-                    corpo.heterogeneous_rows(alturas.iter().copied(), |mut row| {
-                        let item = &itens[row.index()];
-                        match item {
-                            ItemDaGrade::Grupo { grupo, recolhido } => {
-                                row.col(|ui| {
-                                    let ic = if *recolhido {
-                                        "chevron_right"
-                                    } else {
-                                        "expand_more"
-                                    };
-                                    ui.label(icones::icone_cor(ic, 18.0, p.tinta_suave));
-                                });
-                                row.col(|ui| {
-                                    ui.label(RichText::new(&grupo.nome).strong().size(14.0));
-                                    ui.label(
-                                        RichText::new(format!("{} linhas", grupo.total.linhas))
-                                            .size(11.5)
-                                            .color(p.tinta_suave),
-                                    );
-                                });
-                                for _ in 2..COLUNAS.len() {
-                                    row.col(|_| {});
-                                }
-                                let r = row.response();
-                                if r.clicked() {
-                                    alternar = Some(chave_do_grupo(grupo));
-                                }
-                            }
-                            ItemDaGrade::Subgrupo {
-                                grupo,
-                                sub,
-                                recolhido,
-                            } => {
-                                row.col(|ui| {
-                                    ui.add_space(10.0);
-                                    let ic = if *recolhido {
-                                        "chevron_right"
-                                    } else {
-                                        "expand_more"
-                                    };
-                                    ui.label(icones::icone_cor(ic, 16.0, p.tinta_suave));
-                                });
-                                row.col(|ui| {
-                                    ui.label(
-                                        RichText::new(sub.nome.as_deref().unwrap_or_default())
-                                            .strong()
-                                            .color(p.tinta_suave),
-                                    );
-                                    texto_pequeno(ui, format!("{} linhas", sub.total.linhas));
-                                });
-                                for _ in 2..COLUNAS.len() {
-                                    row.col(|_| {});
-                                }
-                                if row.response().clicked() {
-                                    alternar = Some(chave_do_subgrupo(grupo, sub));
-                                }
-                            }
-                            ItemDaGrade::Linha {
-                                ocorrencia: o,
-                                nivel,
-                            } => {
-                                let sel = estado.selecionada.as_ref() == Some(&o.id);
-                                row.set_selected(sel);
-                                linha(
-                                    &mut row,
-                                    o,
-                                    *nivel,
-                                    projecao,
-                                    c.avisos.get(&o.id).map(String::as_str),
-                                    &p,
-                                );
-                                let r = row.response();
-                                if r.clicked() || r.secondary_clicked() {
-                                    escolhida = Some(o.id.clone());
-                                }
-                                r.context_menu(|ui| {
-                                    menu_da_linha(ui, &selecionada_ctx, &mut pedir);
-                                });
-                            }
-                            ItemDaGrade::Subtotal(g) => {
-                                subtotais_em_colunas(
-                                    &mut row,
-                                    &g.total,
-                                    &format!("Subtotal · {}", g.nome),
-                                    false,
-                                    &p,
-                                );
-                            }
-                            ItemDaGrade::Total(t) => {
-                                subtotais_em_colunas(&mut row, t, "Total do período", true, &p);
-                            }
-                        }
-                    });
-                });
-        },
-    );
-    if let Some(k) = alternar
-        && !estado.recolhidos.remove(&k)
-    {
-        estado.recolhidos.insert(k);
-    }
-    if let Some(id) = escolhida {
-        estado.selecionada = Some(id);
-    }
-    for a in pedir {
-        pedidos.push(Pedido::Controle(PedidoDoControle::Acao(a)));
-    }
-}
-
-fn menu_da_linha(
+pub(crate) fn menu_da_linha(
     ui: &mut Ui,
     disp: &[(AcaoDoControle, Result<(), String>)],
     pedir: &mut Vec<AcaoDoControle>,
@@ -1796,130 +1171,11 @@ pub fn atalho_em_texto(d: &controle::DefinicaoDoControle) -> String {
     s
 }
 
-fn linha(
-    row: &mut egui_extras::TableRow<'_, '_>,
-    o: &Ocorrencia,
-    nivel: u8,
-    projecao: bool,
-    aviso: Option<&str>,
-    p: &Paleta,
-) {
-    let p = *p;
-    let suprimida = controle::suprimida(o.estado)
-        || o.estado == sbf_planejamento::EstadoDaOcorrencia::Dispensada;
-    let cor_do_texto = if suprimida {
-        p.tinta_desabilitada
-    } else {
-        p.tinta
-    };
-    row.col(|ui| {
-        let (rotulo, icone) = controle::origem(o, projecao);
-        let r = ui
-            .horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                ui.label(icones::icone_cor(icone, 14.0, p.tinta_suave));
-                ui.label(RichText::new(rotulo).size(12.0).color(p.tinta_suave));
-            })
-            .response;
-        r.on_hover_text(controle::origem_dica(o, projecao));
-    });
-    row.col(|ui| {
-        ui.add_space(f32::from(nivel) * 12.0);
-        let mut nome = o.nome.clone();
-        if let Some((n, t)) = o.parcela {
-            nome.push_str(&format!(" ({n}/{t})"));
-        }
-        ui.add(egui::Label::new(RichText::new(nome).color(cor_do_texto)).truncate());
-        if matches!(o.natureza, Natureza::DentroDaFatura) {
-            componentes::selo(ui, "no cartão", p.info_sutil, p.info)
-                .on_hover_text("Compra no cartão: o caixa sai pela fatura, que já está no plano. Não soma nas saídas.");
-        }
-        if o.sugestao_de_conciliacao {
-            componentes::selo(ui, "conciliar?", p.aviso_sutil, p.aviso).on_hover_text(
-                "Há um lançamento do banco que parece pagar esta linha. Confirme a conciliação.",
-            );
-        }
-        if o.prazo_desconhecido {
-            ui.label(icones::icone_cor("help", 14.0, p.aviso))
-                .on_hover_text("Prazo desconhecido: projetado até o horizonte, como estimativa.");
-        }
-    });
-    row.col(|ui| {
-        let v = controle::vencimento(o);
-        let r = ui
-            .vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                ui.label(RichText::new(&v.principal).color(cor_do_texto));
-                if let Some(s) = &v.secundario {
-                    ui.label(RichText::new(s).size(11.0).color(p.tinta_suave));
-                }
-            })
-            .response;
-        if let Some(d) = v.dica {
-            r.on_hover_text(d);
-        }
-    });
-    row.col(|ui| match o.previsto {
-        None => {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                componentes::selo(ui, "sem valor", p.aviso_sutil, p.aviso)
-                    .on_hover_text("O valor ainda não é conhecido. Não conta como zero.");
-            });
-        }
-        Some(v) => {
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let mut t = RichText::new(reais(v)).color(cor_do_texto);
-                if projecao || o.certeza == sbf_planejamento::Certeza::Estimado {
-                    t = t.italics();
-                }
-                let r = ui.label(t);
-                if o.certeza == sbf_planejamento::Certeza::Estimado {
-                    ui.label(RichText::new("est.").size(10.5).color(p.tinta_suave));
-                    r.on_hover_text("Valor estimado, não confirmado.");
-                }
-                if let Some(a) = aviso {
-                    triangulo_de_aviso(ui, a);
-                }
-            });
-        }
-    });
-    row.col(|ui| dinheiro_ou_traco(ui, o.pago_informado));
-    row.col(|ui| dinheiro_ou_traco(ui, o.conciliado));
-    row.col(|ui| {
-        let f = controle::falta(o);
-        match (f, o.previsto) {
-            (Some(f), _) if f.0 > 0 => numero(ui, reais(f), p.tinta),
-            (Some(_), _) => numero(ui, reais(sbf_planejamento::Centavos::ZERO), p.tinta_suave),
-            _ => numero(ui, "—", p.tinta_desabilitada),
-        }
-    });
-    row.col(|ui| selo_do_estado(ui, o.estado));
-    row.col(|ui| {
-        ui.add(
-            egui::Label::new(RichText::new(o.conta.as_deref().unwrap_or("—")).size(12.0))
-                .truncate(),
-        );
-    });
-    row.col(|ui| {
-        ui.add(
-            egui::Label::new(RichText::new(o.centro.as_deref().unwrap_or("—")).size(12.0))
-                .truncate(),
-        );
-    });
-}
-
 // ---------------------------------------------------------------------------------------
 // Painel lateral
 // ---------------------------------------------------------------------------------------
 
-fn lateral(
-    ui: &mut Ui,
-    plan: &dyn Planejamento,
-    estado: &mut EstadoDoControle,
-    hoje: Data,
-    pedidos: &mut Vec<Pedido>,
-) {
-    let _ = (plan, hoje);
+pub(crate) fn lateral(ui: &mut Ui, estado: &mut EstadoDoControle, pedidos: &mut Vec<Pedido>) {
     ui.horizontal(|ui| {
         for (a, rot) in [
             (AbaLateral::Propostas, "Propostas"),
@@ -2232,7 +1488,12 @@ enum EfeitoDoDetalhe {
     RevisarContracheque(String),
 }
 
-fn detalhe_ui(ui: &mut Ui, estado: &mut EstadoDoControle, hoje: Data, pedidos: &mut Vec<Pedido>) {
+pub(crate) fn detalhe_ui(
+    ui: &mut Ui,
+    estado: &mut EstadoDoControle,
+    hoje: Data,
+    pedidos: &mut Vec<Pedido>,
+) {
     let p = tema::paleta(ui.ctx());
     let Some(sel) = estado.linha_selecionada().cloned() else {
         ui.add_space(6.0);
@@ -3744,55 +3005,6 @@ mod testes {
     }
 
     #[test]
-    fn itens_respeitam_o_recolhido() {
-        let (e, _) = estado_e_servico();
-        let g = &e.cache.as_ref().unwrap().grade;
-        let todos = itens_da_grade(g, &HashSet::new());
-        let linhas = todos
-            .iter()
-            .filter(|i| matches!(i, ItemDaGrade::Linha { .. }))
-            .count();
-        assert_eq!(linhas, g.linhas().count());
-        assert!(matches!(todos.last(), Some(ItemDaGrade::Total(_))));
-        // Recolher o primeiro grupo some com as linhas dele, mas deixa o cabeçalho.
-        let primeiro = &g.grupos[0];
-        let mut rec = HashSet::new();
-        rec.insert(chave_do_grupo(primeiro));
-        let menos = itens_da_grade(g, &rec);
-        let linhas_menos = menos
-            .iter()
-            .filter(|i| matches!(i, ItemDaGrade::Linha { .. }))
-            .count();
-        assert_eq!(linhas - linhas_menos, primeiro.linhas().count());
-        assert!(matches!(
-            menos[0],
-            ItemDaGrade::Grupo {
-                recolhido: true,
-                ..
-            }
-        ));
-        // Cada grupo termina no subtotal, e o total fecha tudo.
-        let subtotais = todos
-            .iter()
-            .filter(|i| matches!(i, ItemDaGrade::Subtotal(_)))
-            .count();
-        assert_eq!(subtotais, g.grupos.len());
-    }
-
-    #[test]
-    fn recolher_subgrupo_esconde_so_as_linhas_dele() {
-        let (e, _) = estado_e_servico();
-        let g = &e.cache.as_ref().unwrap().grade;
-        let lar = g.grupos.iter().find(|x| x.nome == "Lar").unwrap();
-        let sub = lar.subgrupos.iter().find(|s| s.nome.is_some()).unwrap();
-        let mut rec = HashSet::new();
-        rec.insert(chave_do_subgrupo(lar, sub));
-        let v = itens_da_grade(g, &rec);
-        let total = itens_da_grade(g, &HashSet::new());
-        assert_eq!(total.len() - v.len(), sub.linhas.len());
-    }
-
-    #[test]
     fn dialogo_de_editar_tem_previa_antes_de_aplicar() {
         let (mut e, s) = estado_e_servico();
         e.selecionar_recorrente("rec_internet");
@@ -4175,12 +3387,12 @@ mod testes {
     #[test]
     fn preferencias_do_controle_vao_e_voltam() {
         let (mut e, _) = estado_e_servico();
-        e.resumo_aberto = false;
+        e.resumo_aberto = true;
         e.atrasadas_abertas = false;
-        e.navegador.trocar_modo(ModoDoPeriodo::MesCivil);
         e.filtro = Filtro::SemValor;
         let g = e.cache.as_ref().unwrap().grade.grupos[0].clone();
-        e.recolhidos.insert(chave_do_grupo(&g));
+        e.recolhidos
+            .insert(crate::ciclo_ui::chave_das_provadas(&g.nome));
         let p = e.preferencias();
         // Vai para o arquivo e volta numa janela nova.
         let pasta = tempfile::tempdir().unwrap();
@@ -4193,13 +3405,15 @@ mod testes {
         .unwrap();
         let lidas = crate::preferencias_da_janela::PreferenciasDaJanela::carregar(&arquivo);
         let mut novo = EstadoDoControle::novo(hoje());
-        assert!(novo.resumo_aberto && novo.atrasadas_abertas);
+        assert!(!novo.resumo_aberto && novo.atrasadas_abertas);
         novo.aplicar_preferencias(&lidas.controle);
-        assert!(!novo.resumo_aberto);
+        assert!(novo.resumo_aberto);
         assert!(!novo.atrasadas_abertas);
-        assert_eq!(novo.navegador.modo, ModoDoPeriodo::MesCivil);
         assert_eq!(novo.filtro, Filtro::SemValor);
-        assert!(novo.recolhidos.contains(&chave_do_grupo(&g)));
+        assert!(
+            novo.recolhidos
+                .contains(&crate::ciclo_ui::chave_das_provadas(&g.nome))
+        );
         assert_eq!(novo.preferencias(), p);
     }
 
@@ -4255,6 +3469,79 @@ mod testes {
     // -----------------------------------------------------------------------------------
     // Conciliação com o extrato (contas, movimentos, assinatura, faixa do contracheque)
     // -----------------------------------------------------------------------------------
+
+    fn janela_do_ciclo() -> (crate::janela::Janela, Data) {
+        use crate::planejamento_ficticio::HOJE_DO_CICLO;
+        let h = Data::de_iso(HOJE_DO_CICLO).expect("data");
+        let mut j = crate::janela::Janela::nova();
+        j.hoje_do_ciclo = Some(h);
+        j.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(h)));
+        (j, h)
+    }
+
+    fn linha_do_ciclo(
+        j: &mut crate::janela::Janela,
+        h: Data,
+        id: &str,
+    ) -> crate::ciclo::LinhaDoCiclo {
+        let pl = j.planejamento.as_ref().expect("planejamento").0.as_ref();
+        j.controle.garantir_cache(pl, h);
+        let vm = j.controle.cache.as_ref().and_then(|c| c.ciclo.as_ref());
+        vm.expect("ciclo")
+            .linhas
+            .iter()
+            .find(|l| l.id.recorrente == id)
+            .cloned()
+            .expect("linha")
+    }
+
+    #[test]
+    fn a_tela_ciclo_da_demonstracao_prova_o_fim_do_dinheiro() {
+        let (mut j, h) = janela_do_ciclo();
+        let fatura = linha_do_ciclo(&mut j, h, "rec_fatura");
+        assert_eq!(fatura.banco, crate::ciclo::Luz::Cega { dias: Some(8) });
+        let musica = linha_do_ciclo(&mut j, h, "rec_musica");
+        assert!(musica.provada());
+        let vm = j
+            .controle
+            .cache
+            .as_ref()
+            .and_then(|c| c.ciclo.as_ref())
+            .expect("ciclo");
+        assert_eq!(
+            vm.manchete,
+            "O dinheiro acaba em 10 de janeiro, 5 dias antes do salário."
+        );
+    }
+
+    #[test]
+    fn ja_paguei_informa_e_o_desfazer_volta() {
+        let (mut j, h) = janela_do_ciclo();
+        let antes = linha_do_ciclo(&mut j, h, "rec_internet");
+        j.controle_pedido(PedidoDoControle::JaPaguei {
+            ocorrencia: antes.id.clone(),
+            valor: antes.a_pagar,
+        });
+        let paga = linha_do_ciclo(&mut j, h, "rec_internet");
+        assert!(paga.informado && paga.a_pagar.0 == 0);
+        let ids = std::mem::take(&mut j.controle.desfazivel);
+        assert_eq!(ids.len(), 1);
+        j.controle_pedido(PedidoDoControle::Desfazer(ids));
+        assert_eq!(linha_do_ciclo(&mut j, h, "rec_internet"), antes);
+    }
+
+    #[test]
+    fn nao_e_este_desfaz_a_conciliacao_e_o_desfazer_a_refaz() {
+        let (mut j, h) = janela_do_ciclo();
+        let antes = linha_do_ciclo(&mut j, h, "rec_musica");
+        j.controle_pedido(PedidoDoControle::DesfazerLigacao {
+            ocorrencia: antes.id.clone(),
+        });
+        assert!(!linha_do_ciclo(&mut j, h, "rec_musica").provada());
+        let ids = std::mem::take(&mut j.controle.desfazivel);
+        j.controle_pedido(PedidoDoControle::Desfazer(ids));
+        assert!(linha_do_ciclo(&mut j, h, "rec_musica").provada());
+    }
 
     fn janela_ligada() -> crate::janela::Janela {
         let mut j = crate::janela::Janela::nova();
