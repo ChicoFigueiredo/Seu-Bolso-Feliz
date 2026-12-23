@@ -33,6 +33,10 @@ use sbf_hub::plano::{
     PainelDaRita, PausaDaLinha, PerguntaDoHub, PlanoDoHub, PropostaDoHub, ProvaDoHub,
     RascunhoDoHub, ResultadoDaAcao, RitaDoHub, SituacaoDaOrdem, VisaoDoCiclo,
 };
+use sbf_hub::{
+    AcaoDeDecidir, AcaoDeDesfazerDecisao, AchadoDoHub, DecisaoDoHub, DecisoesDoHub, LigavelDoHub,
+    MotivoDaDecisao, PreTesteDoHub, RespondidaDoHub, RespostaDoHub,
+};
 use sbf_livro::{Ciclo, Data};
 use sbf_planejamento::{
     Autor, Centavos, ErroDoPlanejamento, EstadoDaOcorrencia, IdOcorrencia,
@@ -40,6 +44,7 @@ use sbf_planejamento::{
     PausadaDoHub as PausadaDoPlano, Planejamento, PlanejamentoSqlite, ProvaDoHub as ProvaDoPlano,
     ResultadoDoHub, TipoDeDocumento,
 };
+use sbf_planejamento::{EscolhaNoHub, Motivo, PerguntaDoVigiaNoHub};
 use sbf_rita::ordens::NaturezaDaProposta;
 use sbf_worker::config::Config;
 use sbf_worker::estado::{EstadoDoWorker, agora};
@@ -318,6 +323,73 @@ fn resultado_da_acao(r: ResultadoDoHub) -> ResultadoDaAcao {
     }
 }
 
+fn decisao_do_hub(q: PerguntaDoVigiaNoHub) -> DecisaoDoHub {
+    DecisaoDoHub {
+        id: q.id,
+        motivo: match q.motivo {
+            Motivo::Empate => MotivoDaDecisao::Empate,
+            Motivo::ForaDaFaixa => MotivoDaDecisao::ForaDaFaixa,
+            Motivo::Divergencia => MotivoDaDecisao::Divergencia,
+            Motivo::SemDono => MotivoDaDecisao::SemDono,
+            Motivo::Rascunho => MotivoDaDecisao::Rascunho,
+        },
+        ocorrencia: q.ocorrencia,
+        compromisso: q.compromisso,
+        vencimento: q.vencimento,
+        previsto: q.previsto.map(|c| c.0),
+        informado: q.informado.map(|c| c.0),
+        achados: q
+            .achados
+            .into_iter()
+            .map(|a| AchadoDoHub {
+                chave: a.chave,
+                documento: a.documento,
+                quem: a.quem,
+                data: a.data,
+                valor: a.valor.map(|c| c.0),
+            })
+            .collect(),
+        procura: q.procura,
+        pre_teste: q.pre_teste.map(|t| PreTesteDoHub {
+            meses: t.meses,
+            achados: t.achados,
+            empates: t.empates,
+        }),
+        grupos: q.grupos,
+        ligaveis: q
+            .ligaveis
+            .into_iter()
+            .map(|l| LigavelDoHub {
+                ocorrencia: l.ocorrencia,
+                nome: l.nome,
+                vencimento: l.vencimento,
+                previsto: l.previsto.map(|c| c.0),
+            })
+            .collect(),
+        mais_ligaveis: q.mais_ligaveis,
+    }
+}
+
+fn escolha_no_hub(r: RespostaDoHub) -> EscolhaNoHub {
+    match r {
+        RespostaDoHub::Escolher { achado } => EscolhaNoHub::Escolher { achado },
+        RespostaDoHub::Nenhum => EscolhaNoHub::Nenhum,
+        RespostaDoHub::SoNesteMes { achado } => EscolhaNoHub::SoNesteMes { achado },
+        RespostaDoHub::AlargarFaixa { achado } => EscolhaNoHub::AlargarFaixa { achado },
+        RespostaDoHub::NaoE => EscolhaNoHub::NaoE,
+        RespostaDoHub::ValeOBanco => EscolhaNoHub::ValeOBanco,
+        RespostaDoHub::ValeOInformado => EscolhaNoHub::ValeOInformado,
+        RespostaDoHub::NovoUnico { nome, grupo } => EscolhaNoHub::NovoUnico { nome, grupo },
+        RespostaDoHub::NovoRepetido { nome, grupo, anual } => {
+            EscolhaNoHub::NovoRepetido { nome, grupo, anual }
+        }
+        RespostaDoHub::LigarA { ocorrencia } => EscolhaNoHub::LigarA { ocorrencia },
+        RespostaDoHub::NaoEMeu => EscolhaNoHub::NaoEMeu,
+        RespostaDoHub::Ativar => EscolhaNoHub::Ativar,
+        RespostaDoHub::Descartar => EscolhaNoHub::Descartar,
+    }
+}
+
 fn id_da_ocorrencia(texto: &str) -> Option<IdOcorrencia> {
     IdOcorrencia::de_texto(texto)
 }
@@ -347,6 +419,45 @@ impl PlanoDoHub for PlanoDoHubSqlite {
                 outras_recebido: v.entradas.outras_recebido.0,
             },
         })
+    }
+
+    fn decisoes(&self, hoje: Data) -> Result<DecisoesDoHub, ErroDoPlano> {
+        let p = self.abrir()?;
+        Ok(DecisoesDoHub {
+            perguntas: p
+                .perguntas_para_o_hub(hoje)
+                .map_err(erro_do_plano)?
+                .into_iter()
+                .map(decisao_do_hub)
+                .collect(),
+            respondidas: p
+                .respondidas_no_hub()
+                .map_err(erro_do_plano)?
+                .into_iter()
+                .map(|r| RespondidaDoHub {
+                    pergunta: r.pergunta,
+                    alteracao: r.alteracao,
+                    resumo: r.resumo,
+                })
+                .collect(),
+        })
+    }
+
+    fn decidir(&mut self, a: AcaoDeDecidir) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .responder_do_hub(&a.acao_id, &a.pergunta, &escolha_no_hub(a.resposta), a.hoje)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
+    }
+
+    fn desfazer_decisao(
+        &mut self,
+        a: AcaoDeDesfazerDecisao,
+    ) -> Result<ResultadoDaAcao, ErroDoPlano> {
+        self.abrir()?
+            .desfazer_resposta_do_hub(&a.acao_id, &a.alteracao)
+            .map(resultado_da_acao)
+            .map_err(erro_do_plano)
     }
 
     fn limites_dos_ciclos(&self, hoje: Data) -> Result<LimitesDosCiclos, ErroDoPlano> {
@@ -1801,5 +1912,69 @@ mod testes {
         assert_eq!(l[4], "ponte: desconectada: credencial recusada");
         let parado = linhas_do_estado(&config, true, None, agora_s);
         assert_eq!(parado[4], "ponte: worker parado");
+    }
+
+    #[test]
+    fn um_empate_vira_decisao_responde_uma_vez_e_se_desfaz_pelo_adaptador() {
+        use sbf_hub::{AcaoDeDecidir, AcaoDeDesfazerDecisao, MotivoDaDecisao, RespostaDoHub};
+        use sbf_planejamento::{EstadoDoVigia, Procura, Quem, Vigia};
+
+        let (cofre, id) = cofre_com_diarista();
+        let p = plano(cofre.path());
+        assert!(
+            p.decisoes(HOJE).unwrap().perguntas.is_empty(),
+            "sem vigias, nada"
+        );
+
+        let mut s = PlanejamentoSqlite::novo(
+            Banco::abrir(cofre.path().join("planejamento.sqlite")).unwrap(),
+            Box::new(SemSaldos),
+        );
+        s.aplicar(
+            Alteracao::DefinirVigias {
+                recorrente: id,
+                desde: Competencia { ano: 2026, mes: 10 },
+                vigias: Some(vec![Vigia {
+                    id: "v1".into(),
+                    estado: EstadoDoVigia::Rascunho,
+                    procura: Procura::Banco {
+                        conta: None,
+                        quem: Quem {
+                            texto: Some("diarista exemplo".into()),
+                            ..Quem::default()
+                        },
+                    },
+                    faixa: None,
+                }]),
+            },
+            Autor::Usuario,
+        )
+        .unwrap();
+
+        let mut p = plano(cofre.path());
+        let d_ = p.decisoes(HOJE).unwrap();
+        assert_eq!(d_.perguntas.len(), 1);
+        assert_eq!(d_.perguntas[0].motivo, MotivoDaDecisao::Rascunho);
+        let acao = AcaoDeDecidir {
+            acao_id: "a1".into(),
+            pergunta: d_.perguntas[0].id.clone(),
+            resposta: RespostaDoHub::Ativar,
+            hoje: HOJE,
+        };
+        let r = p.decidir(acao.clone()).unwrap();
+        assert!(matches!(r, ResultadoDaAcao::Aplicada { .. }), "{r:?}");
+        let r = p.decidir(acao).unwrap();
+        assert!(matches!(r, ResultadoDaAcao::JaAplicada { .. }), "{r:?}");
+        let d_ = p.decisoes(HOJE).unwrap();
+        assert!(d_.perguntas.is_empty());
+        assert_eq!(d_.respondidas.len(), 1);
+        let r = p
+            .desfazer_decisao(AcaoDeDesfazerDecisao {
+                acao_id: "d1".into(),
+                alteracao: d_.respondidas[0].alteracao.clone(),
+            })
+            .unwrap();
+        assert!(matches!(r, ResultadoDaAcao::Aplicada { .. }), "{r:?}");
+        assert_eq!(p.decisoes(HOJE).unwrap().perguntas.len(), 1);
     }
 }
