@@ -14,6 +14,8 @@ struct Banco {
     casca: Casca<AppSbf>,
     hoje: Data,
     tempo: f64,
+    /// Quantas vezes a janela pediu perguntas, luzes ou a rodada.
+    leituras: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Os widgets com nome do último quadro, pela árvore de acessibilidade.
     nomes: Vec<(String, egui::Pos2)>,
 }
@@ -27,7 +29,10 @@ impl Banco {
         let hoje = Data::de_iso(HOJE_DO_CICLO).expect("data");
         let mut janela = Janela::nova();
         janela.hoje_do_ciclo = Some(hoje);
-        janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
+        let plano = PlanejamentoFicticio::do_ciclo(hoje);
+        let leituras = plano.contador_de_leituras();
+        janela.ligar_planejamento(Box::new(plano));
+        janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
         let mut app = AppSbf::novo(
             janela,
             Box::new(consulta),
@@ -44,6 +49,7 @@ impl Banco {
             casca,
             hoje,
             tempo: 0.0,
+            leituras,
             nomes: Vec::new(),
         };
         b.quadros(4);
@@ -276,4 +282,29 @@ fn com_o_decidir_aberto_ctrl_k_e_f10_nao_agem() {
     assert!(b.casca.app.janela().decidir.is_none());
     b.ctrl_k();
     assert!(b.casca.app.barra_unica.aberta());
+}
+
+#[test]
+fn quadros_parados_nao_releem_o_extrato() {
+    let mut b = Banco::novo();
+    let ler = |b: &Banco| b.leituras.load(std::sync::atomic::Ordering::Relaxed);
+    for lugar in Lugar::TODOS {
+        bancada_casca::abrir(&b.ctx, lugar.rota());
+        b.quadros(4);
+        let antes = ler(&b);
+        b.quadros(60);
+        assert_eq!(ler(&b), antes, "{lugar:?}");
+    }
+    // Com a barra aberta e com o Decidir, também não.
+    b.ctrl_k();
+    let antes = ler(&b);
+    b.quadros(60);
+    assert_eq!(ler(&b), antes, "barra");
+    b.ctrl_k();
+    b.casca.app.janela().abrir_decidir(None);
+    b.quadros(4);
+    let antes = ler(&b);
+    b.quadros(60);
+    assert_eq!(ler(&b), antes, "decidir");
+    assert!(antes > 0);
 }

@@ -16,6 +16,9 @@ pub use extrato::{
     CONTA_DO_NUBANK, CONTA_DO_SALARIO, CONTA_SEM_PAR, LIQUIDO_DO_SALARIO, TEXTO_DO_SALARIO,
 };
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use sbf_planejamento::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Cancelamento, Centavos, Certeza, Ciclo,
     Competencia, Composicao, Conciliacao, ContaDoPlanejamento, Controle, Data, DiaDeCorte,
@@ -64,6 +67,8 @@ pub struct PlanejamentoFicticio {
     hoje: Data,
     /// Os vigias, o que foi recusado a eles e os documentos que chegaram.
     vigias: vigias::EstadoDosVigias,
+    /// Quantas vezes perguntas, luzes ou a rodada foram pedidas (no real, leem o extrato).
+    leituras: Arc<AtomicUsize>,
 }
 
 /// O que o [`Planejamento::desfazer`] fictício sabe inverter.
@@ -103,8 +108,14 @@ fn versao(
 
 impl PlanejamentoFicticio {
     /// Sem compromisso nenhum: a base dos conjuntos de demonstração.
+    /// Para os testes de desempenho: o contador das leituras do extrato.
+    pub fn contador_de_leituras(&self) -> Arc<AtomicUsize> {
+        Arc::clone(&self.leituras)
+    }
+
     fn vazio(hoje: Data) -> Self {
         PlanejamentoFicticio {
+            leituras: Arc::default(),
             recorrentes: Vec::new(),
             grupos: Vec::new(),
             excecoes: Vec::new(),
@@ -1490,10 +1501,12 @@ impl Planejamento for PlanejamentoFicticio {
     }
 
     fn rodar_vigias(&mut self, hoje: Data) -> Resultado<sbf_planejamento::ResumoDaRodada> {
+        self.leituras.fetch_add(1, Ordering::Relaxed);
         self.rodar(hoje)
     }
 
     fn perguntas(&self, hoje: Data) -> Resultado<Vec<sbf_planejamento::Pergunta>> {
+        self.leituras.fetch_add(1, Ordering::Relaxed);
         Ok(self.perguntas_dos_vigias(hoje))
     }
 
@@ -1512,6 +1525,7 @@ impl Planejamento for PlanejamentoFicticio {
         periodo: &Periodo,
         hoje: Data,
     ) -> Resultado<Vec<(IdOcorrencia, sbf_planejamento::Luzes)>> {
+        self.leituras.fetch_add(1, Ordering::Relaxed);
         self.luzes_dos_vigias(periodo, hoje)
     }
 
