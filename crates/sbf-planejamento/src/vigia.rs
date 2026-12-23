@@ -32,7 +32,7 @@ use sha2::{Digest, Sha256};
 use crate::conciliacao::{Config, entra, normalizar};
 use crate::{
     Centavos, Competencia, Conciliacao, Data, EstadoDaOcorrencia, IdOcorrencia, MovimentoDoExtrato,
-    Natureza, Ocorrencia,
+    Natureza, NovoRecorrente, Ocorrencia,
 };
 
 /// Quantos dígitos visíveis um documento mascarado precisa ter para identificar alguém.
@@ -361,6 +361,64 @@ impl EntradaDaRodada {
     }
 }
 
+/// O que o usuário responde a uma [`Pergunta`] (spec 19 §5). "Ajustar antes" e "abrir a
+/// prova" são só da tela (quem ajusta grava `Alteracao::DefinirVigias`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "tipo", rename_all = "snake_case")]
+pub enum Resposta {
+    /// Empate: é este candidato. `achado` é o movimento ou o sha256.
+    Escolher { achado: String },
+    /// Empate: nenhum deles.
+    Nenhum,
+    /// Fora da faixa: "sim, só neste mês".
+    SoNesteMes { achado: String },
+    /// Fora da faixa: "sim, e alargue a faixa".
+    AlargarFaixa { achado: String },
+    /// Fora da faixa: "não é".
+    NaoE,
+    /// Divergência: desfaz o pago informado.
+    ValeOBanco,
+    /// Divergência: desfaz a conciliação.
+    ValeOInformado,
+    /// Sem dono: compromisso novo (uma vez só ou que se repete, pela frequência), com o
+    /// documento ligado; `vigiar` já monta o vigia de documento.
+    CompromissoNovo {
+        recorrente: Box<NovoRecorrente>,
+        vigiar: bool,
+    },
+    /// Sem dono: ligar a um compromisso que já existe.
+    LigarA { ocorrencia: IdOcorrencia },
+    /// Sem dono: "não é meu".
+    NaoEMeu,
+    /// Rascunho: ativar.
+    Ativar,
+    /// Rascunho: descartar.
+    Descartar,
+}
+
+/// Uma ligação que os vigias fizeram.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeitoPeloVigia {
+    /// Os ids no histórico, a principal primeiro (é a que se desfaz).
+    pub alteracoes: Vec<String>,
+    pub ocorrencia: IdOcorrencia,
+    /// O nome do compromisso.
+    pub nome: String,
+    pub valor: Option<Centavos>,
+    pub vigia: String,
+}
+
+/// O que uma rodada fez.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumoDaRodada {
+    pub conciliados: Vec<FeitoPeloVigia>,
+    pub vinculados: Vec<FeitoPeloVigia>,
+    /// O que não deu para gravar (sem valor nem nome).
+    pub falhas: Vec<String>,
+    /// Quantas perguntas a rodada deixou.
+    pub perguntas: u32,
+}
+
 // ---------------------------------------------------------------------------------------
 // Identidade
 // ---------------------------------------------------------------------------------------
@@ -381,7 +439,7 @@ fn contem_palavras(texto: &str, procurado: &str) -> bool {
 }
 
 /// Os dígitos de um documento, com `None` onde está mascarado.
-fn padrao_do_documento(texto: &str) -> Vec<Option<char>> {
+pub(crate) fn padrao_do_documento(texto: &str) -> Vec<Option<char>> {
     texto
         .chars()
         .filter_map(|c| match c {
@@ -626,7 +684,7 @@ fn usos(e: &EntradaDaRodada) -> Usos<'_> {
     u
 }
 
-fn do_banco<'a>(vigias: &'a [Vigia]) -> impl Iterator<Item = &'a Vigia> {
+fn do_banco(vigias: &[Vigia]) -> impl Iterator<Item = &Vigia> {
     vigias
         .iter()
         .filter(|v| matches!(v.procura, Procura::Banco { .. }))
@@ -653,6 +711,12 @@ fn faixa_dos(vigias: &[&Vigia]) -> Option<Faixa> {
 /// de um pagamento anterior).
 fn aberta_no_banco(o: &Ocorrencia, ja: i64, faixa: Option<Faixa>) -> bool {
     ja == 0 || faixa.is_some_and(|f| ja < f.de.0 && o.previsto.is_none_or(|p| ja < p.0.abs()))
+}
+
+/// Com este total conciliado, a ocorrência ainda espera o banco, pelos vigias dela?
+pub(crate) fn aberta_para_o_banco(o: &Ocorrencia, total: i64, vigias: &[Vigia]) -> bool {
+    let ativos: Vec<&Vigia> = ativos_do_banco(vigias).collect();
+    aberta_no_banco(o, total, faixa_dos(&ativos))
 }
 
 /// Uma ocorrência aberta com o que os vigias dela esperam.

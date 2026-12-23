@@ -16,6 +16,7 @@ pub(crate) mod hub;
 pub(crate) mod ordens_do_hub;
 pub(crate) mod propostas_do_hub;
 mod salario;
+mod vigias;
 
 use crate::banco::{
     self, Banco, Dados, agora_unix, carregar_dados, carregar_um, de_json, de_rfc3339, json,
@@ -30,9 +31,9 @@ use crate::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Centavos, Competencia, Composicao, Conciliacao,
     ContaDoPlanejamento, Controle, Data, DocumentoVinculado, EntradaDoHistorico,
     ErroDoPlanejamento, EstadoDaOcorrencia, EstadoDaProposta, Excecao, ExcecaoGravada, Filtro,
-    FonteDeMovimentos, FonteDeSaldos, Grupo, HORIZONTE_MESES, MovimentoCandidato, Natureza,
-    Ocorrencia, OrigemImportada, ParDeConta, Periodo, Planejamento, Proposta, Recibo, Recorrente,
-    Resultado, SemMovimentos, Simulacao, TotaisDoMes,
+    FonteDeColetas, FonteDeDocumentos, FonteDeMovimentos, FonteDeSaldos, Grupo, HORIZONTE_MESES,
+    MovimentoCandidato, Natureza, Ocorrencia, OrigemImportada, ParDeConta, Periodo, Planejamento,
+    Proposta, Recibo, Recorrente, Resultado, SemMovimentos, Simulacao, TotaisDoMes,
 };
 
 /// Quantos meses para trás o controle procura o que está em atraso.
@@ -47,6 +48,10 @@ pub struct PlanejamentoSqlite {
     pub saldos: Box<dyn FonteDeSaldos>,
     /// O extrato (a Pluggy no inventário); sem ele, nenhuma sugestão de conciliação.
     pub movimentos: Box<dyn FonteDeMovimentos>,
+    /// Os documentos que os vigias olham; sem a fonte, nenhum.
+    documentos: Option<Box<dyn FonteDeDocumentos>>,
+    /// Até quando cada fonte coletou; sem isso, nenhuma luz fica cega.
+    coletas: Option<Box<dyn FonteDeColetas>>,
     relogio: Box<dyn Fn() -> i64 + Send>,
     /// Quem executa o Cálculo dos Modelos de compromisso, e o cache dele.
     calculadora: Calculadora,
@@ -66,6 +71,8 @@ impl PlanejamentoSqlite {
             banco,
             saldos,
             movimentos: Box::new(SemMovimentos),
+            documentos: None,
+            coletas: None,
             relogio: Box::new(agora_unix),
             calculadora: Calculadora::nova(),
         }
@@ -95,6 +102,20 @@ impl PlanejamentoSqlite {
     #[must_use]
     pub fn com_movimentos(mut self, movimentos: Box<dyn FonteDeMovimentos>) -> PlanejamentoSqlite {
         self.movimentos = movimentos;
+        self
+    }
+
+    /// Liga os documentos do cofre, para os vigias de documento e o Sem dono.
+    #[must_use]
+    pub fn com_documentos(mut self, documentos: Box<dyn FonteDeDocumentos>) -> PlanejamentoSqlite {
+        self.documentos = Some(documentos);
+        self
+    }
+
+    /// Liga o estado das coletas, para a luz cega.
+    #[must_use]
+    pub fn com_coletas(mut self, coletas: Box<dyn FonteDeColetas>) -> PlanejamentoSqlite {
+        self.coletas = Some(coletas);
         self
     }
 
@@ -1102,6 +1123,40 @@ impl Planejamento for PlanejamentoSqlite {
 
     fn conciliacoes_do_compromisso(&self, recorrente: &str) -> Resultado<Vec<crate::Conciliacao>> {
         self.conciliacoes(recorrente)
+    }
+
+    fn vigias(&self, recorrente: &str) -> Resultado<Vec<crate::VigiasDoCompromisso>> {
+        banco::ler_vigias(self.banco.conexao(), Some(recorrente))
+    }
+
+    fn rodar_vigias(&mut self, hoje: Data) -> Resultado<crate::ResumoDaRodada> {
+        vigias::rodar(self, hoje)
+    }
+
+    fn perguntas(&self, hoje: Data) -> Resultado<Vec<crate::Pergunta>> {
+        vigias::perguntas(self, hoje)
+    }
+
+    fn responder(
+        &mut self,
+        pergunta: &str,
+        resposta: crate::Resposta,
+        hoje: Data,
+        autor: &Autor,
+    ) -> Resultado<Recibo> {
+        vigias::responder(self, pergunta, resposta, hoje, autor)
+    }
+
+    fn luzes(
+        &self,
+        periodo: &Periodo,
+        hoje: Data,
+    ) -> Resultado<Vec<(crate::IdOcorrencia, crate::Luzes)>> {
+        vigias::luzes(self, periodo, hoje)
+    }
+
+    fn propor_vigias(&mut self, hoje: Data) -> Resultado<Vec<crate::VigiasDoCompromisso>> {
+        vigias::propor(self, hoje)
     }
 
     fn baixas_pelo_contracheque(
