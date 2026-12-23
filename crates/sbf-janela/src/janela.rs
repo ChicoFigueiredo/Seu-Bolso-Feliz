@@ -205,6 +205,7 @@ pub struct Janela {
     ronda: Option<Box<dyn crate::ronda::RondaDosVigias>>,
     /// O último resumo lido e quando: a porta lê um arquivo, não a cada quadro.
     ronda_lida: Option<(std::time::Instant, Option<crate::ronda::ResumoDaRonda>)>,
+    rodada_vista: Option<u64>,
     /// O arrastar de arquivos para a janela e o reconhecimento deles.
     pub reconhecimento: crate::reconhecimento::Reconhecimento,
     /// O que o Controle mensal guarda entre quadros.
@@ -347,6 +348,7 @@ impl Janela {
             decidir: None,
             ronda: None,
             ronda_lida: None,
+            rodada_vista: None,
             reconhecimento: crate::reconhecimento::Reconhecimento::default(),
             controle: crate::controle_ui::EstadoDoControle::novo(
                 sbf_planejamento::Data::hoje_em_sao_paulo(),
@@ -574,7 +576,13 @@ impl Janela {
             r.quando = nova.as_ref().map(|n| n.quando);
             r.achados = nova.as_ref().map(|n| n.achados.clone()).unwrap_or_default();
         }
+        let rodada = porta.rodada();
         self.ronda_lida = Some((std::time::Instant::now(), nova));
+        // Uma rodada nova do worker: as luzes e as perguntas valem pela anterior.
+        if self.rodada_vista.is_some_and(|vista| Some(vista) != rodada) {
+            self.controle.recarregar();
+        }
+        self.rodada_vista = rodada.or(self.rodada_vista);
     }
 
     /// Relê o rótulo das contas quando o planejamento mudou (a geração do Controle subiu: uma
@@ -2462,6 +2470,9 @@ impl Janela {
                         controle.ciclo.ronda.agora = true;
                         controle.ciclo.ronda.achados = nomes;
                         controle.mensagem = Some(match coleta {
+                            Some(Err(e)) if n > 0 => {
+                                (format!("{n} pagamento(s) achado(s) aqui. {e}"), true)
+                            }
                             Some(Err(e)) => (e, true),
                             _ if n == 1 => ("1 pagamento achado e conciliado.".to_owned(), false),
                             _ if n > 1 => (format!("{n} pagamentos achados e conciliados."), false),
