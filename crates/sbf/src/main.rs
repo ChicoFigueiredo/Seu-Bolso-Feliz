@@ -426,10 +426,7 @@ fn ligar_o_ciclo_de_demonstracao(janela: &mut Janela) {
     };
     janela.hoje_do_ciclo = Some(hoje);
     janela.ligar_planejamento(Box::new(PlanejamentoFicticio::do_ciclo(hoje)));
-    janela.controle.ciclo.ronda = sbf_janela::ciclo::Ronda {
-        achados: vec!["Música".to_owned(), "Filmes".to_owned()],
-        perguntas: 5,
-    };
+    janela.ligar_ronda(Box::new(sbf_janela::RondaFicticia::de_demonstracao(hoje)));
 }
 
 /// A primeira linha com alvo de uma área (para as cenas de captura).

@@ -10,7 +10,8 @@ use egui::{
     ScrollArea, Sense, Stroke, StrokeKind, Ui, UiBuilder, pos2, vec2,
 };
 use sbf_planejamento::{
-    AlvoDoDocumento, Controle, Data, Filtro, IdOcorrencia, Natureza, Ocorrencia, Planejamento,
+    AlvoDoDocumento, Controle, Data, Filtro, IdOcorrencia, Natureza, Ocorrencia, Periodo,
+    Planejamento,
 };
 
 use crate::ciclo::{self, GrupoDoCiclo, LinhaDoCiclo, Luz, Ronda};
@@ -59,18 +60,16 @@ pub(crate) struct VmDoCiclo {
 pub(crate) fn montar_vm(
     plan: &dyn Planejamento,
     c: &Controle,
-    inicio: Data,
-    fim: Data,
+    periodo: &Periodo,
     hoje: Data,
 ) -> VmDoCiclo {
+    let (inicio, fim) = (periodo.inicio(), periodo.fim());
     let atual = inicio <= hoje && hoje <= fim;
-    let coletas: HashMap<&str, Data> = c
-        .resumo
-        .disponivel_agora
-        .iter()
-        .filter_map(|s| Some((s.conta.as_str(), Data::de_iso(s.quando.get(..10)?)?)))
+    let motor: HashMap<IdOcorrencia, sbf_planejamento::Luzes> = plan
+        .luzes(periodo, hoje)
+        .unwrap_or_default()
+        .into_iter()
         .collect();
-    let mut do_compromisso: HashMap<String, bool> = HashMap::new();
     let mut linhas = Vec::new();
     let todas = c
         .linhas
@@ -78,22 +77,13 @@ pub(crate) fn montar_vm(
         .map(|o| (o, false))
         .chain(c.atrasadas_de_antes.iter().map(|o| (o, true)));
     for (o, de_antes) in todas {
-        let documento_do_compromisso = *do_compromisso
-            .entry(o.id.recorrente.clone())
-            .or_insert_with(|| {
-                plan.documentos(&AlvoDoDocumento::Recorrente {
-                    id: o.id.recorrente.clone(),
-                })
-                .is_ok_and(|d| !d.is_empty())
-            });
-        let indicios = ciclo::Indicios {
-            documento_da_ocorrencia: plan
+        let do_motor = motor.get(&o.id).copied();
+        // Só quem não tem motor pergunta pelos documentos aqui.
+        let documentado = do_motor.is_none()
+            && plan
                 .documentos(&AlvoDoDocumento::Ocorrencia { id: o.id.clone() })
-                .is_ok_and(|d| !d.is_empty()),
-            documento_do_compromisso,
-            coleta_da_conta: o.conta.as_deref().and_then(|c| coletas.get(c).copied()),
-        };
-        let luzes = ciclo::luzes_da_ocorrencia(o, &indicios, hoje);
+                .is_ok_and(|d| !d.is_empty());
+        let luzes = ciclo::luzes_da_ocorrencia(o, do_motor, documentado);
         let mut l = ciclo::linha(o, luzes, dia_do_pagamento(plan, o));
         l.de_antes = de_antes;
         linhas.push(l);
@@ -198,7 +188,7 @@ pub fn area(
             match (&c.controle, &c.ciclo) {
                 (Ok(controle), Some(vm)) => {
                     faixa(ui, estado, vm);
-                    faixa_da_ronda(ui, estado, pedidos);
+                    faixa_da_ronda(ui, estado, hoje, pedidos);
                     corpo(ui, estado, controle, c, vm, hoje, estreita, pedidos);
                 }
                 (Err(e), _) => {
@@ -501,10 +491,10 @@ fn manchete_e_total(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) {
 // A ronda
 // ---------------------------------------------------------------------------------------
 
-fn faixa_da_ronda(ui: &mut Ui, estado: &EstadoDoControle, pedidos: &mut Vec<Pedido>) {
+fn faixa_da_ronda(ui: &mut Ui, estado: &EstadoDoControle, hoje: Data, pedidos: &mut Vec<Pedido>) {
     let p = tema::paleta(ui.ctx());
     let c = &estado.ciclo;
-    let frase = c.ronda.frase();
+    let frase = c.ronda.frase(hoje);
     let decidir = c.decidir_disponivel && c.ronda.perguntas > 0;
     if frase.is_none() && !c.coletar_disponivel && !decidir {
         return;

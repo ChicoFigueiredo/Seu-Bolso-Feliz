@@ -8,6 +8,7 @@
 
 mod ciclo_de_demonstracao;
 mod extrato;
+mod vigias;
 
 pub use ciclo_de_demonstracao::HOJE_DO_CICLO;
 
@@ -61,6 +62,8 @@ pub struct PlanejamentoFicticio {
     inversos: Vec<(String, Inverso)>,
     contador: u64,
     hoje: Data,
+    /// Os vigias, o que foi recusado a eles e os documentos que chegaram.
+    vigias: vigias::EstadoDosVigias,
 }
 
 /// O que o [`Planejamento::desfazer`] fictício sabe inverter.
@@ -68,6 +71,10 @@ pub struct PlanejamentoFicticio {
 enum Inverso {
     Aplicar(Box<Alteracao>),
     ReativarPagamento(String),
+    /// O que o usuário recusou aos vigias volta a valer (o id da pergunta).
+    TirarRecusa(String),
+    /// Várias alterações de uma resposta só, desfeitas de trás para frente.
+    Varios(Vec<Inverso>),
 }
 
 fn versao(
@@ -118,6 +125,7 @@ impl PlanejamentoFicticio {
             inversos: Vec::new(),
             contador: 0,
             hoje,
+            vigias: vigias::EstadoDosVigias::default(),
         }
     }
 
@@ -1412,8 +1420,25 @@ impl Planejamento for PlanejamentoFicticio {
             Alteracao::DesfazerPagamento { pagamento } => {
                 Some(Inverso::ReativarPagamento(pagamento.clone()))
             }
+            Alteracao::DefinirVigias {
+                recorrente, desde, ..
+            } => Some(Inverso::Aplicar(Box::new(Alteracao::DefinirVigias {
+                recorrente: recorrente.clone(),
+                desde: *desde,
+                vigias: self
+                    .listas_de_vigias(recorrente)
+                    .into_iter()
+                    .find(|l| l.desde == *desde)
+                    .map(|l| l.vigias),
+            }))),
+            Alteracao::RecusarNoVigia { pergunta, .. } => {
+                Some(Inverso::TirarRecusa(pergunta.clone()))
+            }
             _ => None,
         };
+        let vincula = matches!(alteracao, Alteracao::VincularDocumento { .. });
+        let cria = matches!(alteracao, Alteracao::CriarRecorrente { .. });
+        let excecao = matches!(alteracao, Alteracao::Excecao { .. });
         let informa = matches!(alteracao, Alteracao::InformarPagamento { .. });
         let recibo = self.aplicar_interno(alteracao, autor)?;
         let inverso = if informa && !recibo.alteracao_id.is_empty() {
@@ -1421,6 +1446,22 @@ impl Planejamento for PlanejamentoFicticio {
                 Inverso::Aplicar(Box::new(Alteracao::DesfazerPagamento {
                     pagamento: p.id.clone(),
                 }))
+            })
+        } else if vincula {
+            self.documentos.last().map(|d| {
+                Inverso::Aplicar(Box::new(Alteracao::DesvincularDocumento {
+                    id: d.id.clone(),
+                }))
+            })
+        } else if cria {
+            Some(Inverso::Aplicar(Box::new(Alteracao::Excluir {
+                recorrente: recibo.alvo.clone(),
+                motivo: "desfeito".into(),
+                versao_base: recibo.versao_nova,
+            })))
+        } else if excecao {
+            self.excecoes.last().map(|e| {
+                Inverso::Aplicar(Box::new(Alteracao::DesfazerExcecao { id: e.id.clone() }))
             })
         } else {
             antes
@@ -1440,20 +1481,38 @@ impl Planejamento for PlanejamentoFicticio {
                 ErroDoPlanejamento::Invalida("essa alteração não pode mais ser desfeita".into())
             })?;
         let (_, inverso) = self.inversos.remove(i);
-        match inverso {
-            Inverso::Aplicar(a) => self.aplicar_interno(*a, autor),
-            Inverso::ReativarPagamento(pagamento) => {
-                let p = self
-                    .pagamentos
-                    .iter_mut()
-                    .find(|p| p.id == pagamento)
-                    .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(pagamento.clone()))?;
-                p.desfeito = false;
-                let rec = p.ocorrencia.recorrente.clone();
-                let alt = Alteracao::DesfazerPagamento { pagamento };
-                Ok(self.registrar(autor, &rec, "Refez um pagamento desfeito.".into(), &alt))
-            }
-        }
+        self.esquecer_resposta(alteracao_id);
+        self.inverter(inverso, autor)
+    }
+
+    fn vigias(&self, recorrente: &str) -> Resultado<Vec<sbf_planejamento::VigiasDoCompromisso>> {
+        Ok(self.listas_de_vigias(recorrente))
+    }
+
+    fn rodar_vigias(&mut self, hoje: Data) -> Resultado<sbf_planejamento::ResumoDaRodada> {
+        self.rodar(hoje)
+    }
+
+    fn perguntas(&self, hoje: Data) -> Resultado<Vec<sbf_planejamento::Pergunta>> {
+        Ok(self.perguntas_dos_vigias(hoje))
+    }
+
+    fn responder(
+        &mut self,
+        pergunta: &str,
+        resposta: sbf_planejamento::Resposta,
+        hoje: Data,
+        autor: &Autor,
+    ) -> Resultado<Recibo> {
+        self.responder_vigia(pergunta, resposta, hoje, autor)
+    }
+
+    fn luzes(
+        &self,
+        periodo: &Periodo,
+        hoje: Data,
+    ) -> Resultado<Vec<(IdOcorrencia, sbf_planejamento::Luzes)>> {
+        self.luzes_dos_vigias(periodo, hoje)
     }
 
     fn propor(&mut self, alteracao: Alteracao, origem: &str, chave: &str) -> Resultado<Proposta> {
@@ -1718,6 +1777,59 @@ fn comp_da(a: &Alteracao) -> Option<Competencia> {
 }
 
 impl PlanejamentoFicticio {
+    fn inverter(&mut self, inverso: Inverso, autor: Autor) -> Resultado<Recibo> {
+        match inverso {
+            Inverso::Aplicar(a) => self.aplicar_interno(*a, autor),
+            Inverso::ReativarPagamento(pagamento) => {
+                let p = self
+                    .pagamentos
+                    .iter_mut()
+                    .find(|p| p.id == pagamento)
+                    .ok_or_else(|| ErroDoPlanejamento::NaoEncontrado(pagamento.clone()))?;
+                p.desfeito = false;
+                let rec = p.ocorrencia.recorrente.clone();
+                let alt = Alteracao::DesfazerPagamento { pagamento };
+                Ok(self.registrar(autor, &rec, "Refez um pagamento desfeito.".into(), &alt))
+            }
+            Inverso::TirarRecusa(pergunta) => {
+                self.vigias.recusas.retain(|(p, _, _)| *p != pergunta);
+                let alt = Alteracao::RecusarNoVigia {
+                    pergunta,
+                    recorrente: None,
+                    ocorrencia: None,
+                    achados: Vec::new(),
+                };
+                Ok(self.registrar(autor, "vigias", "Desfez uma recusa.".into(), &alt))
+            }
+            Inverso::Varios(varios) => {
+                let mut ultimo = None;
+                for i in varios.into_iter().rev() {
+                    ultimo = Some(self.inverter(i, autor.clone())?);
+                }
+                ultimo.ok_or_else(|| ErroDoPlanejamento::Invalida("nada a desfazer".into()))
+            }
+        }
+    }
+
+    /// Junta o que desfaz várias alterações sob o id da primeira.
+    fn juntar_inversos(&mut self, recibos: &[Recibo]) {
+        let Some(primeiro) = recibos.first() else {
+            return;
+        };
+        let mut varios = Vec::new();
+        for r in recibos {
+            if let Some(i) = self
+                .inversos
+                .iter()
+                .position(|(id, _)| *id == r.alteracao_id)
+            {
+                varios.push(self.inversos.remove(i).1);
+            }
+        }
+        self.inversos
+            .push((primeiro.alteracao_id.clone(), Inverso::Varios(varios)));
+    }
+
     fn conferir_base(&self, id: &str, base: i64) -> Resultado<usize> {
         let i = self
             .recorrentes
@@ -2309,9 +2421,36 @@ impl PlanejamentoFicticio {
             | Alteracao::DefinirParametro { .. } => Err(ErroDoPlanejamento::Invalida(
                 "o conjunto fictício não tem modelos de compromisso".into(),
             )),
-            Alteracao::DefinirVigias { .. } | Alteracao::RecusarNoVigia { .. } => Err(
-                ErroDoPlanejamento::Invalida("o conjunto fictício não tem vigias".into()),
-            ),
+            Alteracao::DefinirVigias {
+                recorrente,
+                desde,
+                vigias,
+            } => {
+                if self.recorrente_interno(&recorrente).is_none() {
+                    return Err(ErroDoPlanejamento::NaoEncontrado(recorrente));
+                }
+                self.gravar_vigias(&recorrente, desde, vigias)?;
+                Ok(self.registrar(autor, &recorrente, "Definiu os vigias.".into(), &alt))
+            }
+            Alteracao::RecusarNoVigia {
+                pergunta,
+                recorrente,
+                ocorrencia,
+                achados,
+            } => {
+                let alvo = ocorrencia
+                    .as_ref()
+                    .map(|o| o.recorrente.clone())
+                    .or(recorrente)
+                    .unwrap_or_else(|| "vigias".to_owned());
+                self.vigias.recusas.push((pergunta, ocorrencia, achados));
+                Ok(self.registrar(
+                    autor,
+                    &alvo,
+                    "Recusou o que o vigia perguntou.".into(),
+                    &alt,
+                ))
+            }
         }
     }
 

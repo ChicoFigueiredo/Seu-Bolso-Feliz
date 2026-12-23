@@ -17,8 +17,8 @@ use sbf_inventario::consulta::Consulta;
 use sbf_planejamento::{
     Alteracao, AlvoDoDocumento, Assinatura, Autor, Competencia, Composicao, Conciliacao, Controle,
     Data, DocumentoVinculado, EntradaDoHistorico, ErroDoPlanejamento, EstadoDaProposta, Excecao,
-    Filtro, Grupo, IdOcorrencia, MovimentoCandidato, Natureza, Ocorrencia, Planejamento, Prazo,
-    Proposta, Recorrente, Simulacao,
+    Filtro, Grupo, IdOcorrencia, MovimentoCandidato, Natureza, Ocorrencia, Pergunta, Planejamento,
+    Prazo, Proposta, Recorrente, Simulacao, Vigia, vigentes,
 };
 
 use crate::ciclo::Luz;
@@ -205,6 +205,8 @@ pub(crate) struct DadosDoDetalhe {
     historico: Vec<EntradaDoHistorico>,
     excecoes: Vec<sbf_planejamento::ExcecaoGravada>,
     composicao: Option<Composicao>,
+    /// Os vigias que valem na competência da ocorrência.
+    pub(crate) vigias: Vec<Vigia>,
     /// Os documentos ligados só a esta ocorrência.
     pub(crate) docs_da_ocorrencia: Vec<DocumentoVinculado>,
     /// Os ligados ao compromisso inteiro.
@@ -314,6 +316,8 @@ pub struct EstadoDoControle {
     /// Quantos itens de Para resolver do planejamento estão abertos (geração em que foi lido).
     para_resolver: Option<(u64, usize)>,
     arquivados: Option<(u64, Vec<Recorrente>)>,
+    /// As perguntas dos vigias (geração e dia em que foram lidas).
+    perguntas: Option<(u64, Data, std::rc::Rc<Vec<Pergunta>>)>,
     selecao: Option<(IdOcorrencia, u64, Option<Recorrente>)>,
 }
 
@@ -366,6 +370,7 @@ impl EstadoDoControle {
             propostas: None,
             para_resolver: None,
             arquivados: None,
+            perguntas: None,
             selecao: None,
         }
     }
@@ -483,7 +488,21 @@ impl EstadoDoControle {
         }
     }
 
+    /// Lê as perguntas dos vigias, uma vez por geração e dia.
+    pub(crate) fn garantir_perguntas(&mut self, plan: &dyn Planejamento, hoje: Data) {
+        if self
+            .perguntas
+            .as_ref()
+            .is_none_or(|(g, d, _)| *g != self.geracao || *d != hoje)
+        {
+            let v = plan.perguntas(hoje).unwrap_or_default();
+            self.ciclo.ronda.perguntas = v.len();
+            self.perguntas = Some((self.geracao, hoje, std::rc::Rc::new(v)));
+        }
+    }
+
     pub(crate) fn garantir_cache(&mut self, plan: &dyn Planejamento, hoje: Data) {
+        self.garantir_perguntas(plan, hoje);
         self.navegador.atualizar_hoje(hoje);
         let chave = ChaveDoCache {
             periodo: self.navegador.periodo(),
@@ -503,9 +522,10 @@ impl EstadoDoControle {
             Ok(c) => (controle::montar_grade(c), controle::cartoes(c, hoje)),
             Err(_) => (Grade::default(), Vec::new()),
         };
-        let ciclo = controle.as_ref().ok().map(|c| {
-            ciclo_ui::montar_vm(plan, c, chave.periodo.inicio(), chave.periodo.fim(), hoje)
-        });
+        let ciclo = controle
+            .as_ref()
+            .ok()
+            .map(|c| ciclo_ui::montar_vm(plan, c, &chave.periodo, hoje));
         let mut avisos = HashMap::new();
         let mut do_cartao: Vec<(String, String)> = Vec::new();
         if let Ok(c) = &controle {
@@ -684,6 +704,8 @@ fn carregar_detalhe(
         .unwrap_or_default();
     let pagamentos = plan.pagamentos_informados(ocorrencia).unwrap_or_default();
     let assinatura = plan.assinatura(id).ok().flatten();
+    let listas = plan.vigias(id).unwrap_or_default();
+    let vigias = vigentes(&listas, id, ocorrencia.competencia).to_vec();
     let anteriores = plan
         .proximas(id, ocorrencia.competencia.somar_meses(-5), 5, hoje)
         .unwrap_or_default()
@@ -700,6 +722,7 @@ fn carregar_detalhe(
         .collect();
     Ok(DadosDoDetalhe {
         assinatura,
+        vigias,
         anteriores,
         sugestao,
         candidatos,

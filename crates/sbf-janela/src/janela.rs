@@ -195,6 +195,10 @@ pub struct Janela {
     /// O planejamento do controle mensal (spec 11). `None`: a área mostra o selo da fatia e
     /// a janela abre onde sempre abriu.
     pub planejamento: Option<crate::controle_ui::PlanejamentoLigado>,
+    /// Quem coleta as fontes e guarda o resumo da última rodada dos vigias.
+    ronda: Option<Box<dyn crate::ronda::RondaDosVigias>>,
+    /// O último resumo lido e quando: a porta lê um arquivo, não a cada quadro.
+    ronda_lida: Option<(std::time::Instant, Option<crate::ronda::ResumoDaRonda>)>,
     /// O arrastar de arquivos para a janela e o reconhecimento deles.
     pub reconhecimento: crate::reconhecimento::Reconhecimento,
     /// O que o Controle mensal guarda entre quadros.
@@ -332,6 +336,8 @@ impl Janela {
             perguntar: crate::analise::EstadoDePerguntar::default(),
             pontos: crate::analise::EstadoDePontos::default(),
             planejamento: None,
+            ronda: None,
+            ronda_lida: None,
             reconhecimento: crate::reconhecimento::Reconhecimento::default(),
             controle: crate::controle_ui::EstadoDoControle::novo(
                 sbf_planejamento::Data::hoje_em_sao_paulo(),
@@ -419,9 +425,43 @@ impl Janela {
         self.ligacoes.planejamento = true;
         let hoje = self.hoje_do_controle();
         self.controle = crate::controle_ui::EstadoDoControle::novo(hoje);
+        self.controle.ciclo.decidir_disponivel = true;
+        self.controle.ciclo.vigia_disponivel = true;
+        self.controle.ciclo.coletar_disponivel = self.ronda.is_some();
+        self.ronda_lida = None;
         self.rotulos_geracao = None;
         self.atualizar_rotulos();
         self.navegacao = Navegacao::nova(Destino::AreaFutura("controle"));
+    }
+
+    /// Liga quem coleta as fontes: aparece o "Coletar agora" e a frase da última rodada.
+    pub fn ligar_ronda(&mut self, ronda: Box<dyn crate::ronda::RondaDosVigias>) {
+        self.ronda = Some(ronda);
+        self.ronda_lida = None;
+        self.controle.ciclo.coletar_disponivel = true;
+    }
+
+    /// Traz o resumo novo da última rodada, se mudou (o worker grava de outro processo).
+    fn atualizar_a_ronda(&mut self) {
+        let Some(porta) = self.ronda.as_ref() else {
+            return;
+        };
+        if self
+            .ronda_lida
+            .as_ref()
+            .is_some_and(|(quando, _)| quando.elapsed() < std::time::Duration::from_secs(5))
+        {
+            return;
+        }
+        let nova = porta.ultima();
+        let mudou = self.ronda_lida.as_ref().map(|(_, r)| r) != Some(&nova);
+        if mudou {
+            let r = &mut self.controle.ciclo.ronda;
+            r.agora = false;
+            r.quando = nova.as_ref().map(|n| n.quando);
+            r.achados = nova.as_ref().map(|n| n.achados.clone()).unwrap_or_default();
+        }
+        self.ronda_lida = Some((std::time::Instant::now(), nova));
     }
 
     /// Relê o rótulo das contas quando o planejamento mudou (a geração do Controle subiu: uma
@@ -910,6 +950,7 @@ impl Janela {
         }
         self.sondar_triagem(ui.ctx());
         self.sincronizar_marcacao(ui.ctx());
+        self.atualizar_a_ronda();
         match vista {
             Some(v) => self.desenhar_destino_em(ui, consulta, destino, v),
             None => {
@@ -943,6 +984,7 @@ impl Janela {
             _ => None,
         };
         let banco = self.ferramentas.as_ref().map(|f| f.banco.clone());
+        self.atualizar_a_ronda();
         let descricao_do_filtro_atual = descricao_do_filtro(&filtro, &self.ciclo_atual());
         let hoje = self.hoje.clone();
         let estacao: Option<&dyn crate::dinheiro::EstacaoDoLivro> =
@@ -2355,8 +2397,39 @@ impl Janela {
                     Err(e) => (mensagem_de_erro(&e), true),
                 });
             }
+            // Coletar agora: os vigias olham o que já está aqui, e a coleta é pedida.
+            P::ColetarAgora => {
+                let resumo = plan.rodar_vigias(hoje);
+                let coleta = self.ronda.as_ref().map(|r| r.pedir_coleta());
+                controle.recarregar();
+                match resumo {
+                    Ok(r) => {
+                        let feitos = || r.conciliados.iter().chain(&r.vinculados);
+                        let mut nomes: Vec<String> = Vec::new();
+                        for f in feitos() {
+                            if !nomes.contains(&f.nome) {
+                                nomes.push(f.nome.clone());
+                            }
+                        }
+                        controle.desfazivel = feitos()
+                            .flat_map(|f| f.alteracoes.iter().cloned())
+                            .filter(|a| !a.is_empty())
+                            .collect();
+                        let n = nomes.len();
+                        controle.ciclo.ronda.agora = true;
+                        controle.ciclo.ronda.achados = nomes;
+                        controle.mensagem = Some(match coleta {
+                            Some(Err(e)) => (e, true),
+                            _ if n == 1 => ("1 pagamento achado e conciliado.".to_owned(), false),
+                            _ if n > 1 => (format!("{n} pagamentos achados e conciliados."), false),
+                            _ => ("Coleta pedida. Nada novo por enquanto.".to_owned(), false),
+                        });
+                    }
+                    Err(e) => controle.mensagem = Some((mensagem_de_erro(&e), true)),
+                }
+            }
             // Só chegam com o botão ligado pela integração.
-            P::ColetarAgora | P::Decidir | P::AjustarVigia { .. } => {
+            P::Decidir | P::AjustarVigia { .. } => {
                 controle.mensagem = Some(("Isto ainda não está ligado.".to_owned(), true));
             }
             P::FecharDialogo => controle.dialogo = None,

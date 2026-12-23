@@ -1,6 +1,8 @@
 //! O ciclo da demonstração da tela **Ciclo** (spec 19): o dinheiro acaba antes do salário, há
 //! um compromisso cego, provados e abertos. Pessoas, empresas e valores inventados.
 
+use sbf_planejamento::{EstadoDoVigia, Faixa, Procura, Quem, Vigia, VigiasDoCompromisso};
+
 use super::*;
 
 /// A conta corrente e o cartão fictícios.
@@ -334,7 +336,44 @@ impl PlanejamentoFicticio {
         ];
         s.semear_ciclo_pago(hoje);
         s.semear_documentos_do_ciclo(hoje);
+        s.semear_vigias(inicio);
         s
+    }
+
+    /// Cada compromisso com o vigia do banco e, se espera documento, o de documento.
+    fn semear_vigias(&mut self, desde: Competencia) {
+        for it in ITENS {
+            let faixa = Faixa {
+                de: Centavos(it.valor * 93 / 100 / 100 * 100),
+                ate: Centavos((it.valor * 107 / 100 + 99) / 100 * 100),
+            };
+            let quem = Quem {
+                nome: Some(it.fornecedor.into()),
+                ..Quem::default()
+            };
+            let mut vigias = vec![Vigia {
+                id: format!("vig_banco_{}", it.id),
+                estado: EstadoDoVigia::Ativo,
+                procura: Procura::Banco {
+                    conta: Some(it.conta.into()),
+                    quem: quem.clone(),
+                },
+                faixa: Some(faixa),
+            }];
+            if it.espera_documento {
+                vigias.push(Vigia {
+                    id: format!("vig_doc_{}", it.id),
+                    estado: EstadoDoVigia::Ativo,
+                    procura: Procura::Documento { tipo: None, quem },
+                    faixa: Some(faixa),
+                });
+            }
+            self.vigias.listas.push(VigiasDoCompromisso {
+                recorrente: it.id.into(),
+                desde,
+                vigias,
+            });
+        }
     }
 
     /// O passado (seis meses) e os três primeiros dias do ciclo estão conciliados.

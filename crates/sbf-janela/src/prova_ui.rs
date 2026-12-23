@@ -5,7 +5,7 @@ use egui::{
     Align2, CornerRadius, FontId, Frame, Margin, RichText, ScrollArea, Sense, Stroke, Ui, pos2,
     vec2,
 };
-use sbf_planejamento::{Data, TipoDeDocumento};
+use sbf_planejamento::{Data, EstadoDoVigia, Procura, TipoDeDocumento, Vigia};
 
 use crate::ciclo::{self, Fluxo, LinhaDoCiclo, Luz};
 use crate::ciclo_ui::{botao_primario, botao_secundario, com_alfa, luz, nome_da_luz};
@@ -224,6 +224,19 @@ fn banco(
                 ),
             )
         }
+        Luz::Procurando if dados.sugestao.is_none() && vigia_do_banco(dados).is_some() => {
+            let vigia = vigia_do_banco(dados);
+            let quem = vigia
+                .and_then(|v| nome_procurado(&v.procura))
+                .unwrap_or_else(|| fornecedor.to_owned());
+            let faixa = vigia.and_then(|v| v.faixa).map_or_else(String::new, |f| {
+                format!(", entre {} e {}", ciclo::reais(f.de), ciclo::reais(f.ate))
+            });
+            (
+                "Procurando no banco".to_owned(),
+                format!("Procura um {movimento} {quem}{faixa}."),
+            )
+        }
         Luz::Procurando => {
             let mut t = match dados.sugestao.as_ref() {
                 Some(s) => format!(
@@ -261,6 +274,20 @@ fn banco(
             "Este não passa pelo extrato.".to_owned(),
         ),
     }
+}
+
+/// O vigia ativo do banco desta ocorrência.
+fn vigia_do_banco(dados: &DadosDoDetalhe) -> Option<&Vigia> {
+    dados
+        .vigias
+        .iter()
+        .find(|v| v.estado == EstadoDoVigia::Ativo && matches!(v.procura, Procura::Banco { .. }))
+}
+
+/// Como o vigia chama quem procura: o nome ou o texto. O CPF/CNPJ não vai para a frase.
+fn nome_procurado(p: &Procura) -> Option<String> {
+    let quem = p.quem();
+    quem.nome.clone().or_else(|| quem.texto.clone())
 }
 
 fn documento(

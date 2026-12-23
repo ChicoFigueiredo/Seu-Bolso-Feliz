@@ -1,11 +1,12 @@
 //! O modelo da tela **Ciclo** (spec 19, §4), sem egui: as linhas do ciclo, o dinheiro dia a
 //! dia, a manchete, os grupos com subtotal e as luzes de cada prova.
 //!
-//! As luzes ainda saem do que o planejamento já sabe ([`luzes_da_ocorrencia`]); quando o
-//! motor de vigias (F2) chegar, só essa função troca. A ronda ([`Ronda`]) chega de fora.
+//! As luzes vêm do motor de vigias ([`luzes_da_ocorrencia`]). A ronda ([`Ronda`]) vem do
+//! resumo da última rodada ([`crate::ronda`]) e das perguntas abertas.
 
 use sbf_planejamento::{
-    Centavos, Data, EstadoDaOcorrencia, IdOcorrencia, Natureza, Ocorrencia, Saldo, Sentido,
+    Centavos, Data, EstadoDaOcorrencia, IdOcorrencia, LuzDaProva, Natureza, Ocorrencia, Saldo,
+    Sentido,
 };
 
 use crate::controle;
@@ -91,39 +92,30 @@ fn fluxo_de(n: Natureza) -> Fluxo {
     }
 }
 
-/// O que o planejamento atual sabe sobre as provas de uma ocorrência.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct Indicios {
-    /// Há documento ligado a esta ocorrência.
-    pub documento_da_ocorrencia: bool,
-    /// O compromisso costuma ter documento (há algum ligado a ele).
-    pub documento_do_compromisso: bool,
-    /// O dia da última coleta da conta da ocorrência, se a conta tem saldo coletado.
-    pub coleta_da_conta: Option<Data>,
-}
-
-/// As luzes deduzidas sem o motor de vigias. **A integração troca só esta função.**
-pub fn luzes_da_ocorrencia(o: &Ocorrencia, i: &Indicios, hoje: Data) -> Luzes {
-    let banco = if o.conciliado.is_some() {
-        Luz::Achou
-    } else if fluxo_de(o.natureza) == Fluxo::ForaDoCaixa {
-        Luz::SemVigia
-    } else {
-        match i.coleta_da_conta {
-            Some(c) if c.dias_ate(hoje) > 1 => Luz::Cega {
-                dias: u32::try_from(c.dias_ate(hoje)).ok(),
-            },
-            _ => Luz::Procurando,
-        }
+/// As luzes da linha: as que o motor de vigias calculou (spec 19 §3). Sem elas (um
+/// planejamento sem vigias), só o que já está provado acende.
+pub fn luzes_da_ocorrencia(
+    o: &Ocorrencia,
+    motor: Option<sbf_planejamento::Luzes>,
+    documentado: bool,
+) -> Luzes {
+    let de = |l: LuzDaProva| match l {
+        LuzDaProva::SemVigia => Luz::SemVigia,
+        LuzDaProva::Achou => Luz::Achou,
+        LuzDaProva::Procurando => Luz::Procurando,
+        LuzDaProva::Cega { dias } => Luz::Cega { dias },
     };
-    let documento = if i.documento_da_ocorrencia {
-        Luz::Achou
-    } else if i.documento_do_compromisso {
-        Luz::Procurando
-    } else {
-        Luz::SemVigia
-    };
-    Luzes { banco, documento }
+    let achou = |sim: bool| if sim { Luz::Achou } else { Luz::SemVigia };
+    match motor {
+        Some(l) => Luzes {
+            banco: de(l.banco),
+            documento: de(l.documento),
+        },
+        None => Luzes {
+            banco: achou(o.conciliado.is_some()),
+            documento: achou(documentado),
+        },
+    }
 }
 
 /// Monta a linha. `pago_em` é o dia da prova (conciliação) ou do pagamento informado.
@@ -400,18 +392,32 @@ pub fn grupos(linhas: &[LinhaDoCiclo]) -> Vec<GrupoDoCiclo> {
     v
 }
 
-/// O que os vigias trouxeram desde a última visita. Vem de fora; vazio enquanto não há motor.
+/// O que os vigias trouxeram na última rodada e o que ficou para o usuário decidir.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Ronda {
     /// Os nomes dos compromissos cujo pagamento foi achado.
     pub achados: Vec<String>,
+    /// O dia da rodada; `None` sem rodada conhecida.
+    pub quando: Option<Data>,
+    /// A rodada acabou de ser pedida por esta janela.
+    pub agora: bool,
     pub perguntas: usize,
 }
 
 impl Ronda {
     /// A frase da faixa; `None` sem nada a dizer.
-    pub fn frase(&self) -> Option<String> {
+    pub fn frase(&self, hoje: Data) -> Option<String> {
+        let desde = match self.quando {
+            _ if self.agora => "Agora mesmo".to_owned(),
+            None => "Desde a última visita".to_owned(),
+            Some(d) if d == hoje => "Hoje".to_owned(),
+            Some(d) if d.dias_ate(hoje) == 1 => "Desde ontem".to_owned(),
+            Some(d) => format!("Desde {}", dia_mes(d)),
+        };
         if self.achados.is_empty() {
+            if self.agora {
+                return Some("Nada novo no banco nem no e-mail desde a última coleta.".to_owned());
+            }
             return (self.perguntas > 0)
                 .then(|| "Os vigias não acharam nada novo desde a última visita.".to_owned());
         }
@@ -423,7 +429,7 @@ impl Ronda {
             None => String::new(),
         };
         Some(format!(
-            "Desde a última visita os vigias acharam {n} {pagamentos}: {nomes}."
+            "{desde} os vigias acharam {n} {pagamentos}: {nomes}."
         ))
     }
 }
@@ -606,23 +612,33 @@ mod testes {
     }
 
     #[test]
-    fn a_frase_da_ronda_diz_os_nomes() {
-        let r = Ronda {
+    fn a_frase_da_ronda_diz_os_nomes_e_desde_quando() {
+        let mut r = Ronda {
             achados: vec!["Música".into(), "Filmes".into()],
+            quando: Some(d("2026-12-22")),
+            agora: false,
             perguntas: 5,
         };
         assert_eq!(
-            r.frase().as_deref(),
-            Some("Desde a última visita os vigias acharam 2 pagamentos: Música e Filmes.")
+            r.frase(d(HOJE)).as_deref(),
+            Some("Desde ontem os vigias acharam 2 pagamentos: Música e Filmes.")
         );
-        assert_eq!(Ronda::default().frase(), None);
+        r.quando = Some(d("2026-12-19"));
+        r.achados.truncate(1);
+        assert_eq!(
+            r.frase(d(HOJE)).as_deref(),
+            Some("Desde 19/12 os vigias acharam 1 pagamento: Música.")
+        );
+        r.achados.clear();
+        r.agora = true;
+        assert!(r.frase(d(HOJE)).is_some_and(|f| f.starts_with("Nada novo")));
+        assert_eq!(Ronda::default().frase(d(HOJE)), None);
     }
 
     #[test]
-    fn luzes_cega_quando_a_conta_esta_parada() {
-        let o = crate::planejamento_ficticio::PlanejamentoFicticio::novo(d("2026-11-16"));
+    fn a_luz_do_motor_vale_e_sem_motor_so_o_provado_acende() {
         let c = sbf_planejamento::Planejamento::controle(
-            &o,
+            &crate::planejamento_ficticio::PlanejamentoFicticio::novo(d("2026-11-16")),
             &sbf_planejamento::Periodo::Ciclo(crate::planejamento_ficticio::ciclo_de(d(
                 "2026-11-16",
             ))),
@@ -634,14 +650,17 @@ mod testes {
         let aberta = c
             .linhas
             .iter()
-            .find(|o| o.conciliado.is_none() && o.natureza == Natureza::Saida)
+            .find(|o| o.conciliado.is_none())
             .expect("aberta");
-        let indicios = Indicios {
-            coleta_da_conta: Some(d("2026-11-08")),
-            ..Indicios::default()
+        let cega = sbf_planejamento::Luzes {
+            banco: LuzDaProva::Cega { dias: Some(8) },
+            documento: LuzDaProva::Procurando,
         };
-        let luzes = luzes_da_ocorrencia(aberta, &indicios, d("2026-11-16"));
+        let luzes = luzes_da_ocorrencia(aberta, Some(cega), true);
         assert_eq!(luzes.banco, Luz::Cega { dias: Some(8) });
-        assert_eq!(luzes.documento, Luz::SemVigia);
+        assert_eq!(luzes.documento, Luz::Procurando);
+        let sem = luzes_da_ocorrencia(aberta, None, true);
+        assert_eq!(sem.banco, Luz::SemVigia);
+        assert_eq!(sem.documento, Luz::Achou);
     }
 }
