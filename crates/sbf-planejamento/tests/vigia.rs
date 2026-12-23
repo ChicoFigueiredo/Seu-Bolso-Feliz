@@ -1175,3 +1175,32 @@ fn pagamento_atrasado_nao_empata_mas_o_sem_dono_e_o_de_outro_empatam() {
     let gemeos = [self::vigias("faxina", vigias.clone())];
     assert!(!testar(&gemeos, &historico, &movimentos).certeiro());
 }
+
+#[test]
+fn conta_que_nenhuma_coleta_mostra_vale_a_fonte_mais_parada() {
+    let coleta = |conta: &str, dia: u8| sbf_planejamento::ColetaDaFonte {
+        fonte: format!("pluggy:{conta}"),
+        conta_do_extrato: Some(conta.into()),
+        // Meio-dia UTC de novembro de 2026.
+        dado_ate: Some(1_793_534_400 + i64::from(dia - 1) * 86_400),
+        erro: None,
+    };
+    let coletas = [coleta("CARTAO · 1", HOJE.1), coleta("CARTAO · 2", 1)];
+    let banco_da = |conta: &str| {
+        let mut vigia = banco("v", "energia", None);
+        vigia.procura = Procura::Banco {
+            conta: Some(conta.into()),
+            quem: quem("energia"),
+        };
+        let hoje = data(HOJE.0, HOJE.1);
+        sbf_planejamento::luzes_da_ocorrencia(&[vigia], false, false, Some(&coletas), hoje).banco
+    };
+    assert_eq!(
+        banco_da("cartao · 1"),
+        sbf_planejamento::LuzDaProva::Procurando
+    );
+    assert!(matches!(
+        banco_da("CARTAO · 9"),
+        sbf_planejamento::LuzDaProva::Cega { dias: Some(_) }
+    ));
+}

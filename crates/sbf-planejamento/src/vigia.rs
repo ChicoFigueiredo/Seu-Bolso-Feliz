@@ -1694,7 +1694,8 @@ fn sem_dono(e: &EntradaDaRodada, provas: &HashSet<String>, perguntas: &mut Vec<P
 // ---------------------------------------------------------------------------------------
 
 /// A luz do banco sem prova achada: cega quando a conta do vigia (ou, sem conta, toda fonte
-/// de banco) está sem dado há mais de 2 dias. Sem saber das coletas, não se inventa cegueira.
+/// de banco; com uma conta que nenhuma coleta mostra, alguma delas) está sem dado há mais de 2
+/// dias. Sem saber das coletas, não se inventa cegueira.
 fn luz_sem_prova(conta: Option<&str>, coletas: Option<&[ColetaDaFonte]>, hoje: Data) -> LuzDaProva {
     let bancos: Vec<&ColetaDaFonte> = coletas
         .unwrap_or_default()
@@ -1714,6 +1715,9 @@ fn luz_sem_prova(conta: Option<&str>, coletas: Option<&[ColetaDaFonte]>, hoje: D
             })
         })
         .collect();
+    // A conta do vigia que nenhuma coleta mostra: vale a fonte mais parada, para não esconder
+    // uma conta sem dado atrás de outra em dia.
+    let sumida = conta.is_some() && da_conta.is_empty();
     let consideradas = if da_conta.is_empty() {
         bancos
     } else {
@@ -1722,8 +1726,9 @@ fn luz_sem_prova(conta: Option<&str>, coletas: Option<&[ColetaDaFonte]>, hoje: D
     if consideradas.is_empty() {
         return LuzDaProva::Procurando;
     }
-    let mais_novo = consideradas.iter().filter_map(|c| c.dado_ate).max();
-    match mais_novo.map(|s| Data::de_instante_em_sao_paulo(s).dias_ate(hoje)) {
+    let datas = consideradas.iter().filter_map(|c| c.dado_ate);
+    let ate = if sumida { datas.min() } else { datas.max() };
+    match ate.map(|s| Data::de_instante_em_sao_paulo(s).dias_ate(hoje)) {
         None => LuzDaProva::Cega { dias: None },
         Some(dias) if dias > DIAS_ATE_CEGAR => LuzDaProva::Cega {
             dias: u32::try_from(dias).ok(),
