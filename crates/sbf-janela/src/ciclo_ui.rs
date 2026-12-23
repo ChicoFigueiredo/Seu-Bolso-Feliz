@@ -62,6 +62,8 @@ pub(crate) struct VmDoCiclo {
     pub saldos: Option<Vec<sbf_planejamento::Centavos>>,
     pub saldo_de: Option<Data>,
     pub manchete: String,
+    /// As frases de baixo da manchete, cada uma com a linha a que leva.
+    pub avisos: Vec<(String, IdOcorrencia)>,
 }
 
 /// Lê o que as linhas precisam e monta o modelo. Uma vez por cache.
@@ -107,7 +109,15 @@ pub(crate) fn montar_vm(
     } else {
         "Este ciclo ainda não começou.".to_owned()
     };
+    let mut avisos = Vec::new();
+    if atual {
+        let entradas = ciclo::entradas_sem_prova(&linhas, hoje);
+        if let Some(t) = ciclo::falta_provar_entrada(&entradas) {
+            avisos.push((t, entradas[0].id.clone()));
+        }
+    }
     VmDoCiclo {
+        avisos,
         inicio,
         fim,
         hoje,
@@ -289,6 +299,7 @@ fn escolher(estado: &mut EstadoDoControle, l: &LinhaDoCiclo) {
     if l.provada() {
         estado.recolhidos.insert(chave_das_provadas(&l.grupo));
     }
+    estado.atrasadas_abertas |= l.de_antes;
     estado.selecionada = Some(l.id.clone());
     estado.ciclo.prova_aberta = true;
 }
@@ -341,6 +352,7 @@ fn seta(ui: &mut Ui, icone: &str, dica: &str, habilitada: bool, cor: Color32) ->
 fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
     let p = tema::paleta(ui.ctx());
     let mut clicado = None;
+    let mut do_aviso = None;
     Frame::new().fill(p.hero_fundo).show(ui, |ui| {
         ui.set_width(ui.available_width());
         ui.add_space(14.0);
@@ -390,6 +402,7 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
             });
             ui.add_space(4.0);
             manchete_e_total(ui, vm, &p);
+            do_aviso = avisos(ui, vm, &p);
             ui.add_space(8.0);
             clicado = ciclo_grafico::desenhar(
                 ui,
@@ -406,7 +419,7 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
         });
         ui.add_space(10.0);
     });
-    if let Some(id) = clicado
+    if let Some(id) = do_aviso.or(clicado)
         && let Some(l) = vm.linhas.iter().find(|l| l.id == id)
     {
         escolher(estado, l);
@@ -416,6 +429,23 @@ fn faixa(ui: &mut Ui, estado: &mut EstadoDoControle, vm: &VmDoCiclo) {
 
 pub(crate) fn com_alfa(c: Color32, a: u8) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), a)
+}
+
+/// As frases de baixo da manchete, em texto normal; o clique leva à linha.
+fn avisos(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) -> Option<IdOcorrencia> {
+    let mut clicado = None;
+    for (texto, id) in &vm.avisos {
+        ui.add_space(4.0);
+        let r = ui.add(
+            egui::Label::new(RichText::new(texto).size(16.0).color(p.hero_texto))
+                .wrap()
+                .sense(Sense::click()),
+        );
+        if r.on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            clicado = Some(id.clone());
+        }
+    }
+    clicado
 }
 
 fn manchete_e_total(ui: &mut Ui, vm: &VmDoCiclo, p: &Paleta) {

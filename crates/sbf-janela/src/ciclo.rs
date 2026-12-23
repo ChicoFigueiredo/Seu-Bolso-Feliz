@@ -167,7 +167,8 @@ fn com_sinal(f: Fluxo, v: Centavos) -> i64 {
 ///
 /// `saldo_inicial` é o que a última coleta viu, portanto já reflete o que está provado: o
 /// provado só reconstrói os dias passados e não desconta de novo. O informado e não provado
-/// ainda sai. O vencido e não pago entra em hoje.
+/// ainda sai. O vencido e não pago entra em hoje. A entrada que venceu sem prova não conta:
+/// se caiu no banco, o saldo já a tem; se não caiu, não é certa.
 pub fn saldo_por_dia(
     saldo_inicial: Centavos,
     linhas: &[LinhaDoCiclo],
@@ -183,6 +184,9 @@ pub fn saldo_por_dia(
         if l.provada() {
             let pago = (l.valor - l.a_pagar).ou_zero();
             refletidos.push((l.dia.min(hoje), com_sinal(l.fluxo, pago)));
+        }
+        if entrada_sem_prova(l, hoje) {
+            continue;
         }
         let informado = if l.informado && !l.provada() {
             (l.valor - l.a_pagar).ou_zero()
@@ -217,6 +221,36 @@ pub fn saldo_por_dia(
             Centavos(s)
         })
         .collect()
+}
+
+/// Entrada que já devia ter caído e ninguém provou.
+fn entrada_sem_prova(l: &LinhaDoCiclo, hoje: Data) -> bool {
+    l.fluxo == Fluxo::Entrada && !l.provada() && l.vencimento < hoje
+}
+
+/// As entradas vencidas sem prova, da mais antiga para a mais nova.
+pub fn entradas_sem_prova(linhas: &[LinhaDoCiclo], hoje: Data) -> Vec<&LinhaDoCiclo> {
+    let mut v: Vec<&LinhaDoCiclo> = linhas
+        .iter()
+        .filter(|l| {
+            l.pesa()
+                && entrada_sem_prova(l, hoje)
+                && (l.a_pagar.0 > 0 || l.informado || l.sem_valor)
+        })
+        .collect();
+    v.sort_by_key(|l| l.vencimento);
+    v
+}
+
+/// A frase sobre essas entradas; `None` sem nenhuma.
+pub fn falta_provar_entrada(entradas: &[&LinhaDoCiclo]) -> Option<String> {
+    let resto = match entradas {
+        [] => return None,
+        [a] => a.nome.clone(),
+        [a, b] => format!("{} e de {}", a.nome, b.nome),
+        [a, outras @ ..] => format!("{} e de mais {} entradas", a.nome, outras.len()),
+    };
+    Some(format!("Falta provar a entrada de {resto}."))
 }
 
 /// O que falta pagar neste ciclo (as saídas dele, sem o que veio de antes).
@@ -513,6 +547,29 @@ mod testes {
         let v = saldos(100_000, &[l("agua", "2026-12-21", 10_000, Fluxo::Saida)]);
         assert_eq!(no_dia(&v, "2026-12-22"), 100_000);
         assert_eq!(no_dia(&v, HOJE), 90_000);
+    }
+
+    #[test]
+    fn entrada_vencida_sem_prova_nao_conta_e_a_frase_a_nomeia() {
+        let salario = l("Salário", "2026-12-21", 500_000, Fluxo::Entrada);
+        let mut dito = l("Vaga", "2026-12-22", 35_000, Fluxo::Entrada);
+        dito.informado = true;
+        dito.a_pagar = Centavos::ZERO;
+        let de_hoje = l("Reembolso", HOJE, 1_000, Fluxo::Entrada);
+        let v = [dito, salario, de_hoje];
+        let s = saldos(100_000, &v);
+        assert_eq!(no_dia(&s, HOJE), 101_000, "só a de hoje ainda pode cair");
+        assert_eq!(no_dia(&s, FIM), 101_000);
+        let abertas = entradas_sem_prova(&v, d(HOJE));
+        assert_eq!(
+            falta_provar_entrada(&abertas).as_deref(),
+            Some("Falta provar a entrada de Salário e de Vaga.")
+        );
+        let provado = [provada(l("Salário", "2026-12-21", 500_000, Fluxo::Entrada))];
+        assert_eq!(
+            falta_provar_entrada(&entradas_sem_prova(&provado, d(HOJE))),
+            None
+        );
     }
 
     #[test]
