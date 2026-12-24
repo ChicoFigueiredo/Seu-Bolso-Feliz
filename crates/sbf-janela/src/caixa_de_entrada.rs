@@ -36,8 +36,16 @@ use crate::janela::{Janela, Mensagem};
 use crate::navegacao::Destino;
 use crate::reconhecimento::{Cartao, SituacaoDoCartao};
 
-/// De quanto em quanto tempo as listas são relidas (o worker grava de outro processo).
+/// O mínimo entre duas releituras das listas quando o worker gravou no inventário (ele grava
+/// de outro processo).
 const RELER_A_CADA: Duration = Duration::from_secs(2);
+
+/// Sem nenhuma gravação vista, as listas só são relidas de tempos em tempos (rede de
+/// segurança: o aviso de gravação vem de um sondador que pode falhar).
+const RELER_SEM_AVISO_A_CADA: Duration = Duration::from_secs(30);
+
+/// O que uma leitura das listas devolve: a Caixa, a seção Sem padrão e os contadores.
+type Lido = (Vec<Entrada>, Vec<Entrada>, Contagens);
 
 /// O que a janela lê e pede da Caixa de entrada.
 pub trait FonteDaCaixaDeEntrada: Send + Sync + std::fmt::Debug {
@@ -140,6 +148,14 @@ pub struct EstadoDaCaixaDeEntrada {
     /// O último erro de leitura ou de ação (sem conteúdo de documento).
     pub erro: Option<String>,
     ultima_leitura: Option<Instant>,
+    /// O worker gravou no inventário desde a última leitura: vale reler (numa thread).
+    suja: bool,
+    /// A releitura que roda numa thread: o desenho nunca abre o banco para isso.
+    lendo: Option<Receiver<Result<Lido, String>>>,
+    /// Quantas releituras foram feitas na thread do desenho (as pedidas pelo usuário e a
+    /// primeira) e quantas em segundo plano; os testes contam, não medem tempo.
+    leituras_no_desenho: u32,
+    leituras_em_segundo_plano: u32,
     pub pendentes: Vec<PedidoDaCaixaDeEntrada>,
     /// A seção de A triar está aberta.
     pub secao_aberta: bool,
@@ -174,6 +190,41 @@ impl EstadoDaCaixaDeEntrada {
     /// Pede uma releitura no próximo tique.
     pub fn recarregar(&mut self) {
         self.ultima_leitura = None;
+    }
+
+    /// O worker gravou no inventário: as listas podem ter mudado.
+    pub fn marcar_suja(&mut self) {
+        self.suja = true;
+    }
+
+    /// Quantas leituras rodaram na thread do desenho.
+    #[must_use]
+    pub fn leituras_no_desenho(&self) -> u32 {
+        self.leituras_no_desenho
+    }
+
+    /// Quantas leituras rodaram numa thread à parte.
+    #[must_use]
+    pub fn leituras_em_segundo_plano(&self) -> u32 {
+        self.leituras_em_segundo_plano
+    }
+
+    /// Uma leitura em segundo plano ainda não voltou.
+    #[must_use]
+    pub fn lendo(&self) -> bool {
+        self.lendo.is_some()
+    }
+
+    fn aplicar_leitura(&mut self, leitura: Result<Lido, String>) {
+        match leitura {
+            Ok((caixa, sem_padrao, contagens)) => {
+                self.caixa = caixa;
+                self.sem_padrao = sem_padrao;
+                self.contagens = contagens;
+                self.erro = None;
+            }
+            Err(e) => self.erro = Some(e),
+        }
     }
 
     /// O "Reconhecer de novo" deste conteúdo está rodando.
@@ -241,40 +292,71 @@ impl Janela {
     /// entrada ligada.
     pub fn contagens_da_caixa_de_entrada(&mut self) -> Option<Contagens> {
         self.caixa_de_entrada.fonte.as_ref()?;
-        self.reler_a_caixa_de_entrada(false);
+        self.reler_a_caixa_de_entrada(false, None);
         Some(self.caixa_de_entrada.contagens)
     }
 
-    fn reler_a_caixa_de_entrada(&mut self, forcar: bool) {
+    /// Relê as listas. `forcar` (o usuário pediu, a primeira vez, um "Reconhecer de novo"
+    /// terminou) lê na hora, na thread do desenho: a resposta tem de aparecer no mesmo quadro.
+    /// Sem `forcar`, o desenho só recolhe o que a thread trouxe; quem abre o banco é a thread,
+    /// e só quando o worker gravou (no máximo a cada [`RELER_A_CADA`]) ou, sem aviso nenhum,
+    /// a cada [`RELER_SEM_AVISO_A_CADA`].
+    fn reler_a_caixa_de_entrada(&mut self, forcar: bool, ctx: Option<&egui::Context>) {
         let Some(fonte) = self.caixa_de_entrada.fonte.clone() else {
             return;
         };
-        let velha = self
-            .caixa_de_entrada
-            .ultima_leitura
-            .is_none_or(|t| t.elapsed() >= RELER_A_CADA);
-        if !forcar && !velha {
+        if let Some(rx) = &self.caixa_de_entrada.lendo {
+            match rx.try_recv() {
+                Ok(leitura) if !forcar => {
+                    self.caixa_de_entrada.lendo = None;
+                    self.caixa_de_entrada.aplicar_leitura(leitura);
+                    if let Some(ctx) = ctx {
+                        ctx.request_repaint();
+                    }
+                    return;
+                }
+                // Uma leitura forçada vale mais que a que estava a caminho (é mais nova).
+                Ok(_) | Err(TryRecvError::Disconnected) => self.caixa_de_entrada.lendo = None,
+                Err(TryRecvError::Empty) if !forcar => return,
+                Err(TryRecvError::Empty) => self.caixa_de_entrada.lendo = None,
+            }
+        }
+        let c = &mut self.caixa_de_entrada;
+        let nunca = c.ultima_leitura.is_none();
+        let idade = c.ultima_leitura.map(|t| t.elapsed());
+        let hora = forcar
+            || nunca
+            || (c.suja && idade.is_some_and(|i| i >= RELER_A_CADA))
+            || idade.is_some_and(|i| i >= RELER_SEM_AVISO_A_CADA);
+        if !hora {
             return;
         }
-        self.caixa_de_entrada.ultima_leitura = Some(Instant::now());
-        let c = &self.caixa_de_entrada;
-        let leitura = (|| -> Result<_, String> {
+        c.ultima_leitura = Some(Instant::now());
+        c.suja = false;
+        let (caixa, sem_padrao) = (c.filtro_da_caixa(), c.filtro_sem_padrao());
+        let ler = move |fonte: &dyn FonteDaCaixaDeEntrada| -> Result<Lido, String> {
             Ok((
-                fonte.listar(&c.filtro_da_caixa())?,
-                fonte.listar(&c.filtro_sem_padrao())?,
+                fonte.listar(&caixa)?,
+                fonte.listar(&sem_padrao)?,
                 fonte.contagens()?,
             ))
-        })();
-        match leitura {
-            Ok((caixa, sem_padrao, contagens)) => {
-                let c = &mut self.caixa_de_entrada;
-                c.caixa = caixa;
-                c.sem_padrao = sem_padrao;
-                c.contagens = contagens;
-                c.erro = None;
-            }
-            Err(e) => self.caixa_de_entrada.erro = Some(e),
+        };
+        if forcar || nunca {
+            c.leituras_no_desenho += 1;
+            let leitura = ler(&*fonte);
+            c.aplicar_leitura(leitura);
+            return;
         }
+        c.leituras_em_segundo_plano += 1;
+        let (tx, rx) = channel();
+        c.lendo = Some(rx);
+        let ctx = ctx.cloned();
+        std::thread::spawn(move || {
+            let _ = tx.send(ler(&*fonte));
+            if let Some(ctx) = ctx {
+                ctx.request_repaint();
+            }
+        });
     }
 
     /// Chamada a cada quadro (por `arrastar_ui`): aplica o que a interface pediu, recolhe o
@@ -291,8 +373,8 @@ impl Janela {
         }
         let terminou = self.recolher_o_reconhecimento();
         self.resolver_se_acabou();
-        self.reler_a_caixa_de_entrada(mexeu || terminou);
-        self.caixa_de_entrada.reconhecendo.is_some()
+        self.reler_a_caixa_de_entrada(mexeu || terminou, ctx);
+        self.caixa_de_entrada.reconhecendo.is_some() || self.caixa_de_entrada.lendo.is_some()
     }
 
     fn aplicar_pedido_da_caixa_de_entrada(
@@ -702,5 +784,124 @@ mod testes {
         assert_eq!(chegada_em_texto("2026-03-01T02:00:00.000Z"), "28/02 23:00");
         assert_eq!(chegada_em_texto("2026-01-01T00:10:00.000Z"), "31/12 21:10");
         assert_eq!(chegada_em_texto("lixo"), "lixo");
+    }
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Uma Caixa que conta em que thread cada leitura aconteceu.
+    #[derive(Debug)]
+    struct Contada {
+        dono: std::thread::ThreadId,
+        no_desenho: AtomicUsize,
+        fora: AtomicUsize,
+    }
+
+    impl Contada {
+        fn nova() -> Arc<Self> {
+            Arc::new(Self {
+                dono: std::thread::current().id(),
+                no_desenho: AtomicUsize::new(0),
+                fora: AtomicUsize::new(0),
+            })
+        }
+        fn contar(&self) {
+            if std::thread::current().id() == self.dono {
+                self.no_desenho.fetch_add(1, Ordering::SeqCst);
+            } else {
+                self.fora.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    impl FonteDaCaixaDeEntrada for Contada {
+        fn listar(&self, _: &Filtro) -> Result<Vec<Entrada>, String> {
+            self.contar();
+            Ok(Vec::new())
+        }
+        fn contagens(&self) -> Result<Contagens, String> {
+            self.contar();
+            Ok(Contagens::default())
+        }
+        fn definir_situacao(&self, _: &str, _: Situacao) -> Result<(), String> {
+            Ok(())
+        }
+        fn cartao(&self, _: &str) -> Result<Resultado, String> {
+            Err("sem cartão".to_owned())
+        }
+        fn reconhecer_de_novo(&self, _: &str) -> Result<Resultado, String> {
+            Err("sem cartão".to_owned())
+        }
+    }
+
+    fn esperar_a_leitura(j: &mut Janela) {
+        let limite = Instant::now() + Duration::from_secs(10);
+        while j.caixa_de_entrada.lendo() {
+            assert!(
+                Instant::now() < limite,
+                "a leitura em segundo plano não voltou"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+            j.tique_da_caixa_de_entrada(None);
+        }
+    }
+
+    #[test]
+    fn sem_gravacao_o_desenho_nao_abre_o_banco_da_caixa() {
+        let fonte = Contada::nova();
+        let mut j = Janela::nova();
+        j.ligar_caixa_de_entrada(fonte.clone());
+        j.tique_da_caixa_de_entrada(None);
+        // A primeira leitura é na hora: 2 listas + contadores.
+        assert_eq!(fonte.no_desenho.load(Ordering::SeqCst), 3);
+        for _ in 0..200 {
+            // Mesmo com a leitura "velha" (passaram 5 s), sem aviso de gravação não relê.
+            j.caixa_de_entrada.ultima_leitura = Some(Instant::now() - Duration::from_secs(5));
+            j.tique_da_caixa_de_entrada(None);
+        }
+        assert_eq!(fonte.no_desenho.load(Ordering::SeqCst), 3);
+        assert_eq!(fonte.fora.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn gravacao_do_worker_releia_numa_thread_e_uma_vez_por_rajada() {
+        let fonte = Contada::nova();
+        let mut j = Janela::nova();
+        j.ligar_caixa_de_entrada(fonte.clone());
+        j.tique_da_caixa_de_entrada(None);
+        let base = fonte.no_desenho.load(Ordering::SeqCst);
+        // Uma rajada: várias gravações antes de o intervalo passar.
+        for _ in 0..50 {
+            j.caixa_de_entrada.marcar_suja();
+            j.tique_da_caixa_de_entrada(None);
+        }
+        assert_eq!(
+            fonte.fora.load(Ordering::SeqCst),
+            0,
+            "ainda dentro do intervalo"
+        );
+        j.caixa_de_entrada.ultima_leitura = Some(Instant::now() - Duration::from_secs(3));
+        j.tique_da_caixa_de_entrada(None);
+        esperar_a_leitura(&mut j);
+        assert_eq!(
+            fonte.fora.load(Ordering::SeqCst),
+            3,
+            "uma releitura, em segundo plano"
+        );
+        assert_eq!(fonte.no_desenho.load(Ordering::SeqCst), base);
+        assert_eq!(j.caixa_de_entrada.leituras_em_segundo_plano(), 1);
+    }
+
+    #[test]
+    fn o_pedido_do_usuario_le_na_hora() {
+        let fonte = Contada::nova();
+        let mut j = Janela::nova();
+        j.ligar_caixa_de_entrada(fonte.clone());
+        j.tique_da_caixa_de_entrada(None);
+        j.caixa_de_entrada
+            .pendentes
+            .push(PedidoDaCaixaDeEntrada::Recarregar);
+        j.tique_da_caixa_de_entrada(None);
+        assert_eq!(fonte.no_desenho.load(Ordering::SeqCst), 6);
+        assert_eq!(fonte.fora.load(Ordering::SeqCst), 0);
     }
 }

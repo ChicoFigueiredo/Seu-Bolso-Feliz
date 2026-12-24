@@ -25,6 +25,9 @@ pub struct CaixaDeEntradaDoCofre {
     /// reconhecer de novo (extrai e atualiza a linha).
     para_o_cartao: Mutex<Option<ReconhecedorDoCofre>>,
     para_reconhecer: Mutex<Option<ReconhecedorDoCofre>>,
+    /// Uma conexão que fica: abrir uma por leitura custava três aberturas (com o `PRAGMA
+    /// journal_mode`) a cada releitura das listas.
+    conexao: Mutex<Option<Connection>>,
 }
 
 impl std::fmt::Debug for CaixaDeEntradaDoCofre {
@@ -47,11 +50,36 @@ impl CaixaDeEntradaDoCofre {
             chaveiro,
             para_o_cartao: Mutex::new(None),
             para_reconhecer: Mutex::new(None),
+            conexao: Mutex::new(None),
         }
     }
 
     fn conexao(&self) -> Result<Connection, String> {
         sbf_worker::banco::abrir(&self.cofre.join("inventario.sqlite")).map_err(motivo)
+    }
+
+    /// Roda `f` na conexão que fica guardada (abre na primeira vez; se `f` falha, a conexão é
+    /// descartada e a próxima chamada abre outra).
+    fn com_conexao<T>(
+        &self,
+        f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
+        erro: impl FnOnce(rusqlite::Error) -> String,
+    ) -> Result<T, String> {
+        let mut guardada = self
+            .conexao
+            .lock()
+            .map_err(|_| "a conexão da Caixa de entrada travou".to_owned())?;
+        if guardada.is_none() {
+            *guardada = Some(self.conexao()?);
+        }
+        let Some(conn) = guardada.as_ref() else {
+            return Err("a conexão da Caixa de entrada não abriu".to_owned());
+        };
+        let r = f(conn);
+        if r.is_err() {
+            *guardada = None;
+        }
+        r.map_err(erro)
     }
 
     fn reconhecer(
@@ -81,14 +109,15 @@ impl CaixaDeEntradaDoCofre {
 
 impl FonteDaCaixaDeEntrada for CaixaDeEntradaDoCofre {
     fn listar(&self, filtro: &Filtro) -> Result<Vec<Entrada>, String> {
-        caixa_de_entrada::listar(&self.conexao()?, filtro).map_err(motivo)
+        self.com_conexao(|c| caixa_de_entrada::listar(c, filtro), motivo)
     }
 
     fn contagens(&self) -> Result<Contagens, String> {
-        caixa_de_entrada::contagens(&self.conexao()?).map_err(motivo)
+        self.com_conexao(caixa_de_entrada::contagens, motivo)
     }
 
     fn definir_situacao(&self, sha256: &str, situacao: Situacao) -> Result<(), String> {
+        // Uma decisão do usuário é rara: conexão própria, sem disputar a das leituras.
         caixa_de_entrada::decidir(&self.conexao()?, sha256, situacao)
             .map(|_| ())
             .map_err(|e| e.to_string())
