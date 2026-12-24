@@ -96,8 +96,8 @@ impl App {
         if let Ok(t) = std::env::var("SBF_TEMA") {
             config.tema_inicial = t;
         }
-        let mut casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
-        sbf_janela::lugares::arrumar(&mut casca);
+        // Abre no menu clássico, completo; o enxuto (F10) vem das preferências, se escolhido.
+        let casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
         Ok(Self {
             casca,
             estacao: None,

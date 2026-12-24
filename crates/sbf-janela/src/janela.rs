@@ -198,7 +198,7 @@ pub struct Janela {
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
-    /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
+    /// No arranjo enxuto (os quatro lugares, sem o menu clássico): a casca está no Modo Foco.
     pub enxuta: bool,
     /// A Oficina: as fontes do worker e os vigias.
     pub oficina: crate::oficina::Oficina,
@@ -575,7 +575,11 @@ impl Janela {
     ) -> crate::preferencias_da_janela::PreferenciasDaJanela {
         let lidas = self.guardador.ligar(arquivo);
         self.controle.aplicar_preferencias(&lidas.controle);
-        self.casca_guardada = lidas.casca.clone();
+        // O que a casca vai mostrar, não o que estava no arquivo: a migração do arranjo muda o
+        // `modo_foco` na abertura, e a casca só avisa de mudanças depois disso. Guardar o
+        // `lidas.casca` cru gravaria a versão nova do arranjo com o `modo_foco` velho (foi o
+        // que fez o arquivo dizer "clássico" enquanto a tela mostrava o enxuto).
+        self.casca_guardada = lidas.casca_para_aplicar();
         self.largura_da_lateral = lidas.largura_valida();
         self.estado_da_janela = lidas.janela;
         self.conexoes.definir_aba(&lidas.conexoes.aba);
