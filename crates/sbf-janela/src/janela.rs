@@ -496,7 +496,12 @@ impl Janela {
                     }
                 }
                 Err(TryRecvError::Empty) => return,
-                Err(TryRecvError::Disconnected) => self.releitura.em_andamento = None,
+                // A thread acabou sem resposta (o banco não abriu): tenta de novo no próximo
+                // intervalo, para a tela não ficar com o dado velho.
+                Err(TryRecvError::Disconnected) => {
+                    self.releitura.em_andamento = None;
+                    self.releitura.pendente = true;
+                }
             }
         }
         if !self.releitura.pendente {
@@ -525,7 +530,11 @@ impl Janela {
         self.releitura.em_andamento = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let Ok(consulta) = fabrica() else { return };
+            let Ok(consulta) = fabrica() else {
+                drop(tx);
+                ctx.request_repaint();
+                return;
+            };
             let respostas = pedido
                 .leituras
                 .into_iter()
@@ -4435,6 +4444,39 @@ mod testes {
             desenhar(&mut j, &c),
             base,
             "a resposta de antes da escrita não entra"
+        );
+    }
+
+    /// O banco não abriu na thread: a releitura fica pendente e a tentativa seguinte traz o
+    /// número novo, sem o desenho ir ao banco.
+    #[test]
+    fn releitura_que_falha_e_tentada_de_novo() {
+        let ctx = Context::default();
+        let (mut j, c, quadro, fundo) = janela_com_releitura();
+        let tentativas = Arc::new(AtomicUsize::new(0));
+        let (t, f) = (Arc::clone(&tentativas), Arc::clone(&fundo));
+        j.ligar_leitura_de_fundo(Arc::new(move || {
+            if t.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("o banco não abriu".to_owned());
+            }
+            Ok(Box::new(Contada::nova(&f, 1000)) as Box<dyn Consulta>)
+        }));
+        let antes = desenhar(&mut j, &c);
+        j.cache.proximo_quadro();
+        j.inventario_mudou_por_fora();
+        esperar_a_releitura(&mut j, &ctx);
+        assert!(j.releitura_pendente(), "a falha não esquece a escrita");
+        assert_eq!(desenhar(&mut j, &c), antes);
+
+        j.definir_intervalo_da_releitura(std::time::Duration::ZERO);
+        j.tocar_a_releitura(&ctx);
+        esperar_a_releitura(&mut j, &ctx);
+        assert_eq!(tentativas.load(Ordering::SeqCst), 2);
+        assert_eq!(desenhar(&mut j, &c), antes + 1000, "o número novo entrou");
+        assert_eq!(
+            quadro.load(Ordering::SeqCst),
+            2,
+            "e o desenho não foi ao banco"
         );
     }
 
