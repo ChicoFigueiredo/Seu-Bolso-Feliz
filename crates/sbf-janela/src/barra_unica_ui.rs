@@ -41,14 +41,24 @@ pub(crate) fn telas() -> Vec<(String, String)> {
     v
 }
 
-/// As Ações da casca que o menu escondido tinha.
-const DA_CASCA: [(&str, &str); 5] = [
-    ("casca.painel.rita", "Rita: padrão deste documento"),
-    (ids::MODO_FOCO, "Menu clássico (F10)"),
-    (ids::TELA_CHEIA, "Tela cheia (F11)"),
-    (ids::DENSIDADE_COMPACTA, "Densidade compacta"),
-    (ids::MAPA_DE_ATALHOS, "Mapa de atalhos"),
-];
+/// As Ações da casca que o menu escondido tinha. O F10 troca entre o menu clássico (o padrão)
+/// e o arranjo enxuto: o rótulo diz para onde ele leva.
+fn da_casca(enxuta: bool) -> [(&'static str, &'static str); 5] {
+    [
+        ("casca.painel.rita", "Rita: padrão deste documento"),
+        (
+            ids::MODO_FOCO,
+            if enxuta {
+                "Voltar ao menu clássico (F10)"
+            } else {
+                "Arranjo enxuto, só os quatro lugares (F10)"
+            },
+        ),
+        (ids::TELA_CHEIA, "Tela cheia (F11)"),
+        (ids::DENSIDADE_COMPACTA, "Densidade compacta"),
+        (ids::MAPA_DE_ATALHOS, "Mapa de atalhos"),
+    ]
+}
 
 impl AppSbf {
     fn indice(&mut self) -> Indice {
@@ -69,7 +79,8 @@ impl AppSbf {
             .filter(|a| a.esta_habilitada() && a.menu.is_empty())
             .map(|a| (a.id, a.rotulo))
             .collect();
-        acoes.extend(DA_CASCA.map(|(a, b)| (a.to_owned(), b.to_owned())));
+        let enxuta = self.janela.get_mut().enxuta;
+        acoes.extend(da_casca(enxuta).map(|(a, b)| (a.to_owned(), b.to_owned())));
         let j = self.janela.get_mut();
         let compromissos = j
             .linhas_de_agora()

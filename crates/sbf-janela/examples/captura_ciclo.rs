@@ -183,7 +183,7 @@ fn main() -> std::process::ExitCode {
     config.tema_inicial = tema.clone();
     let casca = match Casca::nova(app, config) {
         Ok(mut c) => {
-            sbf_janela::lugares::arrumar(&mut c);
+            sbf_janela::lugares::enxugar(&mut c);
             c
         }
         Err(e) => {

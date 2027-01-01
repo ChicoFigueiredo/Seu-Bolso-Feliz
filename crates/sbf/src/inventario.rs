@@ -45,7 +45,7 @@ pub struct AppDoInventario {
     inventario: Option<Inventario>,
     pasta: PathBuf,
     tela: Tela,
-    janela: Option<crate::App>,
+    pub(crate) janela: Option<crate::App>,
 }
 
 /// Abre o banco da pasta do cofre sem gravar nada.
@@ -294,6 +294,9 @@ impl AppDoInventario {
                     crate::triagem::resolver_claude(),
                 );
                 janela.pre_carregar_visao_geral(inventario.caminho().to_path_buf());
+                // O worker escreve em rajadas: a janela relê o que mostra numa thread, com
+                // outra conexão, e a tela segue com o que tinha até a resposta chegar.
+                janela.ligar_leitura_de_fundo_do_banco(inventario.caminho().to_path_buf());
                 if let Some(t) = aviso {
                     janela.mensagem = Some(sbf_janela::janela::Mensagem {
                         texto: t,

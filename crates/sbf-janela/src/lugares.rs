@@ -1,10 +1,13 @@
 //! Os quatro lugares da janela (spec 19, §6): Ciclo, Sem dono, Dinheiro e Oficina, na barra
 //! verde do alto, com a barra "Procurar ou mandar" à direita.
 //!
-//! O arranjo enxuto é o Modo Foco da casca: sem Ribbon, menu lateral, dock nem barra de
-//! status. F10 (ou o menu "⋮") traz o menu clássico de volta, e a casca lembra a escolha. A
-//! barra de título da casca e a trilha da tela Ciclo ficam por baixo da barra verde: a janela é
-//! desenhada um pouco mais acima e a barra é pintada por cima.
+//! O padrão da janela é o **menu clássico**, completo: Ribbon, menu lateral, dock e barra de
+//! status, com todas as telas (o Ciclo é o "Controle mensal" do menu, e o Sem dono está em
+//! Documentos). O arranjo enxuto é uma opção: o Modo Foco da casca, sem Ribbon, menu lateral,
+//! dock nem barra de status, só com os quatro lugares. F10 (ou o menu "⋮" do enxuto) troca de um
+//! para o outro, e a escolha fica guardada nas preferências, nos dois sentidos. A barra de
+//! título da casca e a trilha da tela Ciclo ficam por baixo da barra verde: a janela é desenhada
+//! um pouco mais acima e a barra é pintada por cima.
 
 use bancada_casca::{Casca, egui::emath::TSTransform};
 use egui::{
@@ -107,9 +110,10 @@ pub fn lugar_da_rota(rota: &str) -> Lugar {
     }
 }
 
-/// Deixa a casca no arranjo de quatro lugares. Quem já tem preferências gravadas passa por
-/// elas depois (a migração do arranjo fica em `preferencias_da_janela`).
-pub fn arrumar(casca: &mut Casca<AppSbf>) {
+/// Deixa a casca no arranjo enxuto, de quatro lugares. A janela **não** abre assim: o padrão é
+/// o menu clássico (o que a casca já faz sozinha). Serve às capturas e aos testes do enxuto, e
+/// a quem escolheu o enxuto (a escolha vem das preferências, por `aplicar_preferencias`).
+pub fn enxugar(casca: &mut Casca<AppSbf>) {
     casca.estado.modo_foco = true;
 }
 
@@ -230,7 +234,7 @@ fn barra_do_alto(casca: &mut Casca<AppSbf>, ui: &mut Ui, rect: Rect) {
                 bancada_casca::executar(ui.ctx(), bancada_casca::ids::VOLTAR);
                 ui.close();
             }
-            if ui.button("Menu clássico (F10)").clicked() {
+            if ui.button("Voltar ao menu clássico (F10)").clicked() {
                 bancada_casca::executar(ui.ctx(), bancada_casca::ids::MODO_FOCO);
                 ui.close();
             }

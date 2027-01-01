@@ -38,6 +38,8 @@ mod hub_envio;
 mod hub_ordens;
 mod inventario;
 mod mcp;
+#[cfg(test)]
+mod medicao;
 mod ocr;
 mod padroes;
 mod planejamento;
@@ -47,6 +49,8 @@ mod ponta_a_ponta;
 mod rag;
 mod reconhecer;
 mod regras;
+#[cfg(test)]
+mod releitura;
 mod rita;
 mod rita_ordem;
 mod roteiros;
@@ -92,8 +96,8 @@ impl App {
         if let Ok(t) = std::env::var("SBF_TEMA") {
             config.tema_inicial = t;
         }
-        let mut casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
-        sbf_janela::lugares::arrumar(&mut casca);
+        // Abre no menu clássico, completo; o enxuto (F10) vem das preferências, se escolhido.
+        let casca = Casca::nova(app, config).map_err(|e| e.to_string())?;
         Ok(Self {
             casca,
             estacao: None,
@@ -114,6 +118,18 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let inicio = std::time::Instant::now();
+        self.desenhar(ui);
+        if std::env::var_os("SBF_DEPURAR").is_some() {
+            eprintln!("quadro em {:?}", inicio.elapsed());
+        }
+        self.captura_de_tela(ui);
+    }
+}
+
+impl App {
+    /// O que o app faz em cada quadro, sem a captura de tela (os testes de medição chamam
+    /// isto sem o `eframe::Frame`).
+    pub(crate) fn desenhar(&mut self, ui: &mut egui::Ui) {
         if let Some(estacao) = self.estacao.as_mut() {
             if estacao.tique() {
                 // Uma troca terminou ou houve escrita local: os números e as tabelas
@@ -143,9 +159,10 @@ impl eframe::App for App {
         if let Some(p) = self.casca.app.tomar_preferencias_da_casca() {
             self.casca.aplicar_preferencias(&p);
         }
-        if std::env::var_os("SBF_DEPURAR").is_some() {
-            eprintln!("quadro em {:?}", inicio.elapsed());
-        }
+    }
+
+    /// `SBF_CAPTURA`: pede a captura da tela e sai quando ela chega.
+    fn captura_de_tela(&mut self, ui: &mut egui::Ui) {
         let Some(caminho) = self.captura.clone() else {
             return;
         };

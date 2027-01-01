@@ -196,9 +196,11 @@ pub struct PreferenciasDaJanela {
     pub arranjo: u8,
 }
 
-/// O arranjo de quatro lugares. Quem tem preferências de antes entra nele uma vez; depois
-/// disso vale o que o usuário escolher (F10).
-pub const ARRANJO_ATUAL: u8 = 1;
+/// A versão do arranjo da janela. O padrão é o **menu clássico**, completo; o arranjo enxuto de
+/// quatro lugares é opção (F10). A versão 1 abria no enxuto por padrão e gravou
+/// `modo_foco: false` junto de `arranjo: 1` mesmo quando mostrava o enxuto; quem tem arquivo de
+/// antes da versão 2 entra no menu clássico uma vez só, e depois disso vale o que escolher.
+pub const ARRANJO_ATUAL: u8 = 2;
 
 /// Onde moram as preferências da janela: na pasta de dados do app, nunca dentro do cofre.
 /// `None` sem pasta de dados ou com ela dentro do cofre.
@@ -250,7 +252,7 @@ impl PreferenciasDaJanela {
             p.escala = z;
         }
         if self.arranjo < ARRANJO_ATUAL {
-            p.modo_foco = true;
+            p.modo_foco = false;
         }
         Some(p)
     }
@@ -393,19 +395,55 @@ mod testes {
         assert_eq!(g.descarregar(), Ok(false));
     }
 
-    #[test]
-    fn arranjo_antigo_entra_no_de_quatro_lugares_uma_vez_so() {
-        let antigo = PreferenciasDaJanela {
-            casca: Some(bancada_casca::Preferencias::default()),
+    fn com_casca(arranjo: u8, modo_foco: bool) -> PreferenciasDaJanela {
+        PreferenciasDaJanela {
+            casca: Some(bancada_casca::Preferencias {
+                modo_foco,
+                ..Default::default()
+            }),
+            arranjo,
             ..Default::default()
-        };
-        assert!(antigo.casca_para_aplicar().expect("casca").modo_foco);
-        // Já no arranjo novo, o menu clássico escolhido pelo usuário fica.
-        let novo = PreferenciasDaJanela {
-            arranjo: ARRANJO_ATUAL,
-            ..antigo
-        };
-        assert!(!novo.casca_para_aplicar().expect("casca").modo_foco);
+        }
+    }
+
+    /// O padrão é o menu clássico. Quem tem arquivo de antes da versão 2 (a que abria no
+    /// enxuto por padrão, ou a anterior, de menu clássico) entra no menu clássico uma vez só,
+    /// seja qual for o `modo_foco` gravado; do arranjo 2 em diante vale a escolha do usuário.
+    #[test]
+    fn arranjo_antigo_entra_no_menu_classico_uma_vez_so() {
+        for arranjo in [0, 1] {
+            for modo_foco in [false, true] {
+                let p = com_casca(arranjo, modo_foco);
+                assert!(
+                    !p.casca_para_aplicar().expect("casca").modo_foco,
+                    "arranjo {arranjo}, modo_foco {modo_foco}: abre no menu clássico"
+                );
+            }
+        }
+        assert!(
+            com_casca(ARRANJO_ATUAL, true)
+                .casca_para_aplicar()
+                .expect("casca")
+                .modo_foco,
+            "no arranjo atual, o enxuto escolhido fica"
+        );
+        assert!(
+            !com_casca(ARRANJO_ATUAL, false)
+                .casca_para_aplicar()
+                .expect("casca")
+                .modo_foco
+        );
+    }
+
+    /// Sem preferências nenhuma, nada se aplica: a casca abre no menu clássico, o padrão dela.
+    #[test]
+    fn sem_preferencias_nao_se_aplica_arranjo_nenhum() {
+        assert!(
+            PreferenciasDaJanela::default()
+                .casca_para_aplicar()
+                .is_none()
+        );
+        assert!(!bancada_casca::Preferencias::default().modo_foco);
     }
 
     fn caminho() -> (tempfile::TempDir, PathBuf) {
@@ -574,6 +612,88 @@ mod testes {
         assert_eq!(p.casca_para_aplicar().unwrap().escala, 1.25);
         p.casca = None;
         assert!(p.casca_para_aplicar().is_none());
+    }
+
+    /// O arquivo que já está na máquina do usuário: gravado pela versão em que o enxuto era o
+    /// padrão (`arranjo: 1`, `modo_foco: false`). A janela abre no menu clássico e o que ela
+    /// grava de volta diz o mesmo (versão 2, `modo_foco: false`), sem trocar de arranjo sozinha
+    /// na abertura seguinte.
+    #[test]
+    fn o_arquivo_da_versao_do_enxuto_abre_e_fica_no_menu_classico() {
+        let (_t, a) = caminho();
+        com_casca(1, false).salvar(&a).unwrap();
+        let texto = std::fs::read_to_string(&a).unwrap();
+        assert!(texto.contains("\"arranjo\": 1") && texto.contains("\"modo_foco\": false"));
+        let mut janela = crate::Janela::nova();
+        janela.restaurar(Some(a.clone()));
+        let atual = janela.preferencias_atuais();
+        assert_eq!(atual.arranjo, ARRANJO_ATUAL);
+        assert!(!atual.casca.expect("casca").modo_foco);
+        assert_eq!(
+            janela.guardador.quadro(&janela.preferencias_atuais()),
+            Ok(true)
+        );
+        let gravado = PreferenciasDaJanela::carregar(&a);
+        assert_eq!(gravado.arranjo, ARRANJO_ATUAL);
+        assert!(!gravado.casca_para_aplicar().expect("casca").modo_foco);
+    }
+
+    /// O arquivo de uma sessão do enxuto gravada pela versão 1 (`modo_foco: true`) também passa
+    /// ao menu clássico, e o que fica gravado é o que a tela mostra.
+    #[test]
+    fn a_migracao_e_gravada_como_a_tela_mostra() {
+        let (_t, a) = caminho();
+        com_casca(1, true).salvar(&a).unwrap();
+        let mut janela = crate::Janela::nova();
+        let lidas = janela.restaurar(Some(a.clone()));
+        assert!(
+            lidas.casca.expect("casca").modo_foco,
+            "o arquivo diz enxuto"
+        );
+        assert!(!janela.preferencias_atuais().casca.expect("casca").modo_foco);
+    }
+
+    /// A escolha do F10 (ou do "⋮") fica entre aberturas, nos dois sentidos: a casca avisa a
+    /// mudança (`ao_mudar_preferencias`), a janela guarda e o arquivo lido na abertura
+    /// seguinte devolve a escolha.
+    #[test]
+    fn a_escolha_do_f10_persiste_nos_dois_sentidos() {
+        use bancada_casca::AppCasca;
+        let (_t, a) = caminho();
+        // Primeira abertura, sem arquivo: menu clássico.
+        let mut app = crate::AppSbf::novo(
+            crate::Janela::nova(),
+            Box::new(crate::demonstracao::nova().0),
+            Box::new(crate::demonstracao::nova().1),
+            crate::EstadoDaBarra::default(),
+        );
+        assert!(app.janela().restaurar(Some(a.clone())).casca.is_none());
+        let abrir = |a: &std::path::Path| {
+            let mut j = crate::Janela::nova();
+            j.restaurar(Some(a.to_owned()))
+                .casca_para_aplicar()
+                .map(|c| c.modo_foco)
+        };
+        // O usuário aperta F10: o enxuto.
+        app.ao_mudar_preferencias(&bancada_casca::Preferencias {
+            modo_foco: true,
+            ..Default::default()
+        });
+        let atual = app.janela().preferencias_atuais();
+        assert_eq!(app.janela().guardador.quadro(&atual), Ok(true));
+        assert_eq!(
+            abrir(&a),
+            Some(true),
+            "o enxuto escolhido volta na abertura"
+        );
+        // E aperta F10 de novo: o menu clássico.
+        app.ao_mudar_preferencias(&bancada_casca::Preferencias {
+            modo_foco: false,
+            ..Default::default()
+        });
+        let atual = app.janela().preferencias_atuais();
+        assert_eq!(app.janela().guardador.quadro(&atual), Ok(true));
+        assert_eq!(abrir(&a), Some(false), "e a volta ao clássico também");
     }
 
     #[test]

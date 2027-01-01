@@ -227,7 +227,7 @@ fn o_worker_acha_e_a_janela_mostra_e_desfaz() {
         EstadoDaBarra::default(),
     );
     let mut casca = Casca::nova(app, sbf_janela::config_da_casca()).expect("temas");
-    lugares::arrumar(&mut casca);
+    lugares::enxugar(&mut casca);
     let mut tela = Tela {
         ctx,
         casca,

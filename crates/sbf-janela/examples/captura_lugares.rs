@@ -127,7 +127,7 @@ fn main() -> std::process::ExitCode {
         .ligar(Box::new(sbf_janela::rita_barra::RitaFicticia));
     let casca = match Casca::nova(app, config) {
         Ok(mut c) => {
-            sbf_janela::lugares::arrumar(&mut c);
+            sbf_janela::lugares::enxugar(&mut c);
             c
         }
         Err(e) => {

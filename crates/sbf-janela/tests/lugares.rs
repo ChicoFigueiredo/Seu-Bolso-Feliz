@@ -28,6 +28,18 @@ impl Banco {
     }
 
     fn com(plano: PlanejamentoFicticio) -> Self {
+        Self::montar(plano, true)
+    }
+
+    /// A janela como abre: o menu clássico, completo.
+    fn classico() -> Self {
+        Self::montar(
+            PlanejamentoFicticio::do_ciclo(Data::de_iso(HOJE_DO_CICLO).expect("data")),
+            false,
+        )
+    }
+
+    fn montar(plano: PlanejamentoFicticio, enxuto: bool) -> Self {
         let (consulta, comandos) = demonstracao::nova();
         let ctx = egui::Context::default();
         sbf_janela::tema::instalar_fontes(&ctx);
@@ -48,7 +60,9 @@ impl Banco {
             .rita
             .ligar(Box::new(sbf_janela::rita_barra::RitaFicticia));
         let mut casca = Casca::nova(app, sbf_janela::config_da_casca()).expect("temas");
-        lugares::arrumar(&mut casca);
+        if enxuto {
+            lugares::enxugar(&mut casca);
+        }
         let mut b = Self {
             ctx,
             casca,
@@ -356,4 +370,76 @@ fn ciclo_cheio_nao_empurra_a_planilha_e_o_mais_n_leva_a_linha() {
         "{}",
         b.selecionada()
     );
+}
+
+/// O padrão é o menu clássico, completo, e cada tela do menu abre. As novas (Ciclo e Sem dono)
+/// estão nele: o Ciclo como "Controle mensal", o Sem dono em Documentos.
+#[test]
+fn a_janela_abre_no_menu_classico_e_cada_tela_do_menu_abre() {
+    use bancada_casca::AppCasca;
+    let mut b = Banco::classico();
+    assert!(!b.casca.estado.modo_foco, "o padrão é o menu clássico");
+    assert!(!b.casca.app.janela().enxuta);
+
+    let grupos = b.casca.app.navegacao();
+    let itens: Vec<(String, String, bool)> = grupos
+        .iter()
+        .flat_map(|g| g.itens.iter())
+        .map(|i| {
+            (
+                i.rota.to_string(),
+                i.rotulo.clone(),
+                i.indisponivel.is_some(),
+            )
+        })
+        .collect();
+    let rotas: Vec<&str> = itens.iter().map(|(r, _, _)| r.as_str()).collect();
+    for esperada in [
+        lugares::ROTA_DO_CICLO,
+        sbf_janela::sem_dono_ui::ROTA,
+        lugares::ROTA_DA_OFICINA,
+        "conexoes",
+        "roteiros",
+    ] {
+        assert!(rotas.contains(&esperada), "{esperada} no menu: {rotas:?}");
+    }
+    // Os três do Dinheiro e o que se abre de dentro de Movimentações também.
+    for (area, _) in lugares::ABAS_DO_DINHEIRO {
+        let rota = sbf_janela::Destino::Area(area).rota();
+        assert!(rotas.contains(&rota.as_str()), "{rota} no menu: {rotas:?}");
+    }
+
+    // Cada item que não está marcado como "chega depois" abre, no centro, sem travar.
+    let mut abertas = 0;
+    for (rota, rotulo, indisponivel) in &itens {
+        if *indisponivel {
+            continue;
+        }
+        bancada_casca::abrir(&b.ctx, rota.clone());
+        b.quadros(4);
+        assert_eq!(&b.rota(), rota, "{rotulo} abre");
+        assert!(
+            !b.casca.estado.modo_foco,
+            "{rotulo}: segue no menu clássico"
+        );
+        abertas += 1;
+    }
+    assert!(abertas >= 15, "só {abertas} telas abriram: {itens:?}");
+}
+
+/// F10 troca entre o menu clássico e o enxuto, e a janela guarda a escolha para gravar.
+#[test]
+fn o_f10_troca_de_arranjo_e_a_janela_guarda_a_escolha() {
+    let mut b = Banco::classico();
+    assert!(b.casca.app.janela().casca_guardada.is_none());
+    b.tecla(egui::Key::F10, egui::Modifiers::NONE);
+    assert!(b.casca.estado.modo_foco, "F10 leva ao enxuto");
+    let guardada = b.casca.app.janela().casca_guardada.clone();
+    assert!(guardada.expect("guardada").modo_foco);
+    b.quadros(2);
+    assert!(b.casca.app.janela().enxuta);
+    b.tecla(egui::Key::F10, egui::Modifiers::NONE);
+    assert!(!b.casca.estado.modo_foco, "F10 de novo volta ao clássico");
+    let guardada = b.casca.app.janela().casca_guardada.clone();
+    assert!(!guardada.expect("guardada").modo_foco);
 }

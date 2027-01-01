@@ -112,6 +112,50 @@ pub enum Dialogo {
     },
 }
 
+/// Abre uma leitura nova do inventário. Roda **dentro** da thread da releitura (a leitura
+/// criada fica lá, por isso não precisa ser `Send`).
+pub type FabricaDeLeitura =
+    std::sync::Arc<dyn Fn() -> Result<Box<dyn Consulta>, String> + Send + Sync>;
+
+type RespostaDaReleitura = (u64, Vec<(String, crate::leitura::Resposta)>);
+
+/// De quanto em quanto tempo, no máximo, o inventário é relido por escrita de fora.
+pub const INTERVALO_DA_RELEITURA: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// O estado da releitura em segundo plano.
+struct Releitura {
+    fabrica: Option<FabricaDeLeitura>,
+    /// O inventário mudou por fora e ainda não foi relido.
+    pendente: bool,
+    em_andamento: Option<std::sync::mpsc::Receiver<RespostaDaReleitura>>,
+    ultimo_inicio: Option<std::time::Instant>,
+    intervalo: std::time::Duration,
+    /// Quantas releituras começaram (testes e medição).
+    comecadas: u64,
+}
+
+impl Default for Releitura {
+    fn default() -> Self {
+        Self {
+            fabrica: None,
+            pendente: false,
+            em_andamento: None,
+            ultimo_inicio: None,
+            intervalo: INTERVALO_DA_RELEITURA,
+            comecadas: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for Releitura {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Releitura")
+            .field("pendente", &self.pendente)
+            .field("em_andamento", &self.em_andamento.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// A janela do SBF.
 #[derive(Debug)]
 pub struct Janela {
@@ -119,6 +163,8 @@ pub struct Janela {
     pub centro: Vista,
     flutuantes: HashMap<u64, Vista>,
     cache: Cache,
+    /// A releitura em segundo plano do que o worker mudou no inventário.
+    releitura: Releitura,
     /// O rótulo das contas de agora; a `ConsultaRotulada` do app o lê.
     pub rotulos: crate::rotulos::RotulosDasContas,
     /// A geração do Controle em que `rotulos` foi lido.
@@ -152,7 +198,7 @@ pub struct Janela {
     /// Dentro da `bancada-casca`: a navegação é da casca, e os pedidos de navegação vão
     /// para a fila dela.
     pub na_casca: bool,
-    /// Sem o menu clássico (os quatro lugares): a casca está no Modo Foco.
+    /// No arranjo enxuto (os quatro lugares, sem o menu clássico): a casca está no Modo Foco.
     pub enxuta: bool,
     /// A Oficina: as fontes do worker e os vigias.
     pub oficina: crate::oficina::Oficina,
@@ -296,6 +342,7 @@ impl Janela {
             centro: Vista::default(),
             flutuantes: HashMap::new(),
             cache: Cache::default(),
+            releitura: Releitura::default(),
             rotulos: crate::rotulos::RotulosDasContas::default(),
             rotulos_geracao: None,
             pesquisa: String::new(),
@@ -362,6 +409,11 @@ impl Janela {
         }
     }
 
+    /// Quantas vezes cada leitura foi à `Consulta` em vez do cache (testes e medição).
+    pub fn faltas_do_cache(&self) -> std::collections::BTreeMap<&'static str, u64> {
+        self.cache.faltas()
+    }
+
     /// Vigia os bancos do cofre (`planejamento`, `regras` e `inventario`): quando outro
     /// processo escreve num deles, a janela relê o que mostra.
     pub fn vigiar_cofre(&mut self, cofre: &std::path::Path) {
@@ -373,14 +425,124 @@ impl Janela {
     /// rolagem (o egui guarda a rolagem pelo id; aqui só se esquece o que foi lido).
     fn reler_o_que_mudou(&mut self, ctx: &Context) {
         use crate::mudancas::Banco;
+        // O desenho do quadro acabou: o que ele leu conta como "desenhado agora há pouco".
+        self.cache.proximo_quadro();
         for banco in self.mudancas.mudaram(ctx) {
             self.ligacoes_dos_registros.clear();
             match banco {
                 Banco::Planejamento => self.controle.recarregar(),
                 Banco::Regras => self.regras.recarregar_de_fora(),
-                Banco::Inventario => self.cache.limpar(),
+                Banco::Inventario => self.inventario_mudou_por_fora(),
             }
         }
+        self.tocar_a_releitura(ctx);
+    }
+
+    /// Liga a releitura em segundo plano: `fabrica` abre uma leitura nova do inventário
+    /// (outra conexão, para a thread). Sem ela, uma escrita de fora esvazia o cache.
+    pub fn ligar_leitura_de_fundo(&mut self, fabrica: FabricaDeLeitura) {
+        self.releitura.fabrica = Some(fabrica);
+    }
+
+    /// Liga a releitura em segundo plano com o banco do inventário (conexão só de leitura).
+    pub fn ligar_leitura_de_fundo_do_banco(&mut self, banco: std::path::PathBuf) {
+        self.ligar_leitura_de_fundo(std::sync::Arc::new(move || {
+            sbf_inventario::leitor::LeitorSqlite::abrir(&banco)
+                .map(|l| Box::new(l) as Box<dyn Consulta>)
+                .map_err(|e| e.to_string())
+        }));
+    }
+
+    /// Outro intervalo mínimo entre releituras (os testes usam um curto).
+    pub fn definir_intervalo_da_releitura(&mut self, intervalo: std::time::Duration) {
+        self.releitura.intervalo = intervalo;
+    }
+
+    /// Quantas releituras em segundo plano já começaram.
+    pub fn releituras_comecadas(&self) -> u64 {
+        self.releitura.comecadas
+    }
+
+    /// Há uma releitura rodando na thread?
+    pub fn releitura_ocupada(&self) -> bool {
+        self.releitura.em_andamento.is_some()
+    }
+
+    /// Há escrita de fora esperando a hora de ser relida?
+    pub fn releitura_pendente(&self) -> bool {
+        self.releitura.pendente
+    }
+
+    /// O worker (ou outro processo) escreveu no inventário.
+    pub(crate) fn inventario_mudou_por_fora(&mut self) {
+        self.caixa_de_entrada.marcar_suja();
+        if self.releitura.fabrica.is_some() {
+            self.releitura.pendente = true;
+        } else {
+            self.cache.limpar();
+        }
+    }
+
+    /// Recebe o que a thread releu e, se há o que reler e já passou o intervalo, começa outra.
+    /// Uma rajada de escritas vira uma releitura só por intervalo.
+    fn tocar_a_releitura(&mut self, ctx: &Context) {
+        use std::sync::mpsc::TryRecvError;
+        if let Some(rx) = &self.releitura.em_andamento {
+            match rx.try_recv() {
+                Ok((geracao, respostas)) => {
+                    self.releitura.em_andamento = None;
+                    if self.cache.aplicar(geracao, respostas) > 0 {
+                        ctx.request_repaint();
+                    }
+                }
+                Err(TryRecvError::Empty) => return,
+                // A thread acabou sem resposta (o banco não abriu): tenta de novo no próximo
+                // intervalo, para a tela não ficar com o dado velho.
+                Err(TryRecvError::Disconnected) => {
+                    self.releitura.em_andamento = None;
+                    self.releitura.pendente = true;
+                }
+            }
+        }
+        if !self.releitura.pendente {
+            return;
+        }
+        let Some(fabrica) = self.releitura.fabrica.clone() else {
+            self.releitura.pendente = false;
+            self.cache.limpar();
+            return;
+        };
+        if let Some(inicio) = self.releitura.ultimo_inicio {
+            let falta = self.releitura.intervalo.saturating_sub(inicio.elapsed());
+            if !falta.is_zero() {
+                ctx.request_repaint_after(falta);
+                return;
+            }
+        }
+        self.releitura.pendente = false;
+        self.releitura.ultimo_inicio = Some(std::time::Instant::now());
+        self.releitura.comecadas += 1;
+        let pedido = self.cache.para_reler();
+        if pedido.leituras.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.releitura.em_andamento = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let Ok(consulta) = fabrica() else {
+                drop(tx);
+                ctx.request_repaint();
+                return;
+            };
+            let respostas = pedido
+                .leituras
+                .into_iter()
+                .map(|(chave, leitura, linhas)| (chave, leitura.ler(consulta.as_ref(), linhas)))
+                .collect();
+            let _ = tx.send((pedido.geracao, respostas));
+            ctx.request_repaint();
+        });
     }
 
     /// As preferências de agora: o jeito do Controle, a casca (com o zoom na escala) etc.
@@ -422,7 +584,11 @@ impl Janela {
     ) -> crate::preferencias_da_janela::PreferenciasDaJanela {
         let lidas = self.guardador.ligar(arquivo);
         self.controle.aplicar_preferencias(&lidas.controle);
-        self.casca_guardada = lidas.casca.clone();
+        // O que a casca vai mostrar, não o que estava no arquivo: a migração do arranjo muda o
+        // `modo_foco` na abertura, e a casca só avisa de mudanças depois disso. Guardar o
+        // `lidas.casca` cru gravaria a versão nova do arranjo com o `modo_foco` velho (foi o
+        // que fez o arquivo dizer "clássico" enquanto a tela mostrava o enxuto).
+        self.casca_guardada = lidas.casca_para_aplicar();
         self.largura_da_lateral = lidas.largura_valida();
         self.estado_da_janela = lidas.janela;
         self.conexoes.definir_aba(&lidas.conexoes.aba);
@@ -4056,5 +4222,318 @@ mod testes {
         j.mensagem = None;
         j.sondar_triagem(&ctx);
         assert!(j.mensagem.is_none());
+    }
+
+    // ------------------------------------------------------------ releitura em segundo plano
+
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// A `Consulta` da demonstração que conta as idas e soma `mais` aos achados (para provar de
+    /// qual leitura veio o número que a tela mostra).
+    struct Contada {
+        dentro: crate::demonstracao::ConsultaDemonstracao,
+        idas: Arc<AtomicUsize>,
+        mais: i64,
+    }
+
+    impl Contada {
+        fn nova(idas: &Arc<AtomicUsize>, mais: i64) -> Self {
+            Self {
+                dentro: crate::demonstracao::nova().0,
+                idas: Arc::clone(idas),
+                mais,
+            }
+        }
+        fn ir(&self) {
+            self.idas.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    impl Consulta for Contada {
+        fn tabela(
+            &self,
+            p: &PedidoDeTabela,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<sbf_inventario::consulta::Tabela>
+        {
+            self.ir();
+            self.dentro.tabela(p)
+        }
+        fn tabela_paginada(
+            &self,
+            p: &PedidoDeTabela,
+            i: usize,
+            l: usize,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<sbf_inventario::consulta::PaginaDeTabela>
+        {
+            self.ir();
+            self.dentro.tabela_paginada(p, i, l)
+        }
+        fn item(
+            &self,
+            a: &Ref,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<Option<sbf_inventario::consulta::Item>>
+        {
+            self.ir();
+            self.dentro.item(a)
+        }
+        fn rastro(
+            &self,
+            a: &Ref,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<sbf_inventario::consulta::Rastro>
+        {
+            self.ir();
+            self.dentro.rastro(a)
+        }
+        fn por_ciclo(
+            &self,
+            a: &Ref,
+            f: sbf_inventario::consulta::Fonte,
+            n: usize,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<
+            Vec<sbf_inventario::consulta::TotalDoCiclo>,
+        > {
+            self.ir();
+            self.dentro.por_ciclo(a, f, n)
+        }
+        fn visao_geral(
+            &self,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<sbf_inventario::consulta::Painel>
+        {
+            self.ir();
+            self.dentro.visao_geral()
+        }
+        fn relatorio(
+            &self,
+            p: sbf_inventario::consulta::Pergunta,
+            f: sbf_inventario::consulta::Fonte,
+            filtro: &Filtro,
+        ) -> sbf_inventario::consulta::ResultadoDeConsulta<sbf_inventario::consulta::Painel>
+        {
+            self.ir();
+            self.dentro.relatorio(p, f, filtro)
+        }
+        fn contagens(&self) -> sbf_inventario::consulta::ResultadoDeConsulta<Contagens> {
+            self.ir();
+            let mut c = self.dentro.contagens()?;
+            c.achados += self.mais;
+            Ok(c)
+        }
+        fn texto(&self, a: &Ref) -> sbf_inventario::consulta::ResultadoDeConsulta<Option<String>> {
+            self.ir();
+            self.dentro.texto(a)
+        }
+    }
+
+    /// Uma janela com a releitura ligada: a leitura do quadro (`idas_do_quadro`) e a da thread
+    /// (`idas_de_fundo`, que soma 1000 aos achados).
+    fn janela_com_releitura() -> (Janela, Contada, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let idas_do_quadro = Arc::new(AtomicUsize::new(0));
+        let idas_de_fundo = Arc::new(AtomicUsize::new(0));
+        let mut j = Janela::nova();
+        let de_fundo = Arc::clone(&idas_de_fundo);
+        j.ligar_leitura_de_fundo(Arc::new(move || {
+            Ok(Box::new(Contada::nova(&de_fundo, 1000)) as Box<dyn Consulta>)
+        }));
+        j.definir_intervalo_da_releitura(std::time::Duration::from_secs(3600));
+        let consulta = Contada::nova(&idas_do_quadro, 0);
+        (j, consulta, idas_do_quadro, idas_de_fundo)
+    }
+
+    fn pedido_da_area(area: Area) -> PedidoDeTabela {
+        PedidoDeTabela::Area {
+            area,
+            filtro: Filtro::default(),
+        }
+    }
+
+    /// O que a tela usa: as contagens da barra e o primeiro pedaço da área.
+    fn desenhar(j: &mut Janela, c: &Contada) -> i64 {
+        let achados = j.contagens(c).expect("contagens").achados;
+        j.primeiras(c, &pedido_da_area(Area::ATriar), 0)
+            .expect("tabela");
+        achados
+    }
+
+    /// Dá tempo à thread da releitura e aplica o que ela trouxe.
+    fn esperar_a_releitura(j: &mut Janela, ctx: &Context) {
+        for _ in 0..500 {
+            j.tocar_a_releitura(ctx);
+            if !j.releitura_ocupada() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("a releitura não terminou");
+    }
+
+    /// O conserto da lentidão: o worker escreve em rajada e a thread do desenho não vai ao
+    /// banco nenhuma vez. A tela continua com o que tinha; a thread relê uma vez só, e o número
+    /// novo entra depois.
+    #[test]
+    fn escrita_de_fora_nao_faz_a_thread_do_desenho_reler_nada() {
+        let ctx = Context::default();
+        let (mut j, c, quadro, fundo) = janela_com_releitura();
+        let antes = desenhar(&mut j, &c);
+        assert_eq!(quadro.load(Ordering::SeqCst), 2, "contagens e o pedaço");
+        j.cache.proximo_quadro();
+
+        // Uma rajada de escritas do worker, cada uma com seus quadros.
+        for _ in 0..10 {
+            j.inventario_mudou_por_fora();
+            j.tocar_a_releitura(&ctx);
+            assert_eq!(desenhar(&mut j, &c), antes, "a tela segue com o que tinha");
+            j.cache.proximo_quadro();
+        }
+        esperar_a_releitura(&mut j, &ctx);
+
+        assert_eq!(
+            quadro.load(Ordering::SeqCst),
+            2,
+            "o desenho não foi ao banco depois da abertura"
+        );
+        assert_eq!(j.releituras_comecadas(), 1, "a rajada virou uma releitura");
+        assert_eq!(fundo.load(Ordering::SeqCst), 2, "a thread releu as duas");
+        assert_eq!(desenhar(&mut j, &c), antes + 1000, "o número novo entrou");
+        assert_eq!(quadro.load(Ordering::SeqCst), 2, "e sem ir ao banco");
+    }
+
+    /// Quanto mais escritas, mais releituras só depois do intervalo.
+    #[test]
+    fn a_releitura_respeita_o_intervalo_minimo() {
+        let ctx = Context::default();
+        let (mut j, c, _quadro, _fundo) = janela_com_releitura();
+        j.definir_intervalo_da_releitura(std::time::Duration::from_millis(150));
+        desenhar(&mut j, &c);
+        j.cache.proximo_quadro();
+        j.inventario_mudou_por_fora();
+        esperar_a_releitura(&mut j, &ctx);
+        assert_eq!(j.releituras_comecadas(), 1);
+        desenhar(&mut j, &c);
+        j.cache.proximo_quadro();
+        j.inventario_mudou_por_fora();
+        j.tocar_a_releitura(&ctx);
+        assert_eq!(j.releituras_comecadas(), 1, "ainda dentro do intervalo");
+        assert!(j.releitura_pendente(), "e a escrita não foi esquecida");
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        esperar_a_releitura(&mut j, &ctx);
+        assert_eq!(j.releituras_comecadas(), 2);
+    }
+
+    /// Escrita do próprio usuário (`limpar`) continua valendo na hora, e uma releitura que
+    /// estava a caminho não a desfaz com dado de antes.
+    #[test]
+    fn escrita_do_usuario_limpa_na_hora_e_a_releitura_antiga_nao_volta() {
+        let ctx = Context::default();
+        let (mut j, c, quadro, _fundo) = janela_com_releitura();
+        let base = desenhar(&mut j, &c);
+        j.cache.proximo_quadro();
+        j.inventario_mudou_por_fora();
+        j.tocar_a_releitura(&ctx);
+        // O usuário decide algo antes de a thread responder.
+        j.atualizar();
+        let antes = quadro.load(Ordering::SeqCst);
+        assert_eq!(
+            desenhar(&mut j, &c),
+            base,
+            "a leitura é nova, do banco, na hora"
+        );
+        assert_eq!(quadro.load(Ordering::SeqCst), antes + 2);
+        esperar_a_releitura(&mut j, &ctx);
+        assert_eq!(
+            desenhar(&mut j, &c),
+            base,
+            "a resposta de antes da escrita não entra"
+        );
+    }
+
+    /// O banco não abriu na thread: a releitura fica pendente e a tentativa seguinte traz o
+    /// número novo, sem o desenho ir ao banco.
+    #[test]
+    fn releitura_que_falha_e_tentada_de_novo() {
+        let ctx = Context::default();
+        let (mut j, c, quadro, fundo) = janela_com_releitura();
+        let tentativas = Arc::new(AtomicUsize::new(0));
+        let (t, f) = (Arc::clone(&tentativas), Arc::clone(&fundo));
+        j.ligar_leitura_de_fundo(Arc::new(move || {
+            if t.fetch_add(1, Ordering::SeqCst) == 0 {
+                return Err("o banco não abriu".to_owned());
+            }
+            Ok(Box::new(Contada::nova(&f, 1000)) as Box<dyn Consulta>)
+        }));
+        let antes = desenhar(&mut j, &c);
+        j.cache.proximo_quadro();
+        j.inventario_mudou_por_fora();
+        esperar_a_releitura(&mut j, &ctx);
+        assert!(j.releitura_pendente(), "a falha não esquece a escrita");
+        assert_eq!(desenhar(&mut j, &c), antes);
+
+        j.definir_intervalo_da_releitura(std::time::Duration::ZERO);
+        j.tocar_a_releitura(&ctx);
+        esperar_a_releitura(&mut j, &ctx);
+        assert_eq!(tentativas.load(Ordering::SeqCst), 2);
+        assert_eq!(desenhar(&mut j, &c), antes + 1000, "o número novo entrou");
+        assert_eq!(
+            quadro.load(Ordering::SeqCst),
+            2,
+            "e o desenho não foi ao banco"
+        );
+    }
+
+    /// Sem a leitura de fundo (demonstração, testes), a escrita de fora esvazia o cache.
+    #[test]
+    fn sem_leitura_de_fundo_a_escrita_de_fora_esvazia_o_cache() {
+        let idas = Arc::new(AtomicUsize::new(0));
+        let mut j = Janela::nova();
+        let c = Contada::nova(&idas, 0);
+        desenhar(&mut j, &c);
+        j.inventario_mudou_por_fora();
+        desenhar(&mut j, &c);
+        assert_eq!(idas.load(Ordering::SeqCst), 4);
+    }
+
+    /// O que só é do livro-caixa não é tocado por escrita no inventário; o que é das duas
+    /// fontes é esquecido; o que ninguém desenhou há dois quadros sai.
+    #[test]
+    fn so_o_que_depende_do_inventario_e_refeito() {
+        use crate::leitura::{Dependencia, Leitura};
+        assert_eq!(
+            Leitura::PainelDaArea(Area::ContasECartoes, Filtro::default()).dependencia(),
+            Dependencia::Livro
+        );
+        assert_eq!(
+            Leitura::Item(Ref::nova(Tipo::Conta, "Conta Exemplo")).dependencia(),
+            Dependencia::Ambas
+        );
+        assert_eq!(Leitura::Contagens.dependencia(), Dependencia::Inventario);
+
+        let mut cache = Cache::default();
+        let idas = Arc::new(AtomicUsize::new(0));
+        let c = Contada::nova(&idas, 0);
+        {
+            let mut l = Leitor::novo(&c, &mut cache);
+            let _ = l.contagens();
+            let _ = l.item(&Ref::nova(Tipo::Conta, "Conta Exemplo"));
+            let _ = l.painel_da_area(Area::ContasECartoes, &Filtro::default());
+        }
+        cache.proximo_quadro();
+        {
+            // Só as contagens e o painel continuam sendo desenhados.
+            let mut l = Leitor::novo(&c, &mut cache);
+            let _ = l.contagens();
+            let _ = l.painel_da_area(Area::ContasECartoes, &Filtro::default());
+        }
+        cache.proximo_quadro();
+        cache.proximo_quadro();
+        {
+            let mut l = Leitor::novo(&c, &mut cache);
+            let _ = l.contagens();
+        }
+        cache.proximo_quadro();
+        let pedido = cache.para_reler();
+        let nomes: Vec<_> = pedido.leituras.iter().map(|(_, l, _)| l.nome()).collect();
+        assert_eq!(nomes, ["contagens"]);
+        // O painel do livro ficou no cache (não é refeito, não é esquecido).
+        assert_eq!(cache.tamanho(), 2);
     }
 }
